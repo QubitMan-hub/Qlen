@@ -87,9 +87,12 @@ All UI surfaces and native components MUST import or mirror `ui/tokens.css`. Nev
 
 ---
 
-## 5. Accessibility & Polish Checklist
+## 5. Accessibility, Polish & Zero AI-Slop Rules
 
-- All primary text meets WCAG AA+ contrast (`#F4F4F5` on `#111318` is `16.8:1`; `#A1A1AA` on `#111318` is `7.2:1`).
-- Every primary action has a keyboard shortcut (`Space` play/pause, `I`/`O` set trim in/out, `M` bookmark, `Y` YouTube, `F` fullscreen, `Esc` close popover).
-- Respect `prefers-reduced-motion` (disable pulse animations when requested).
-- Consistent `120ms` micro-transitions; zero bouncy or sluggish animations.
+- **Zero nested cards:** Never place bordered cards inside bordered cards. Use flat surface elevation (`#0B0C10` vs `#111318`) and crisp `1px` hairline dividers (`rgba(255,255,255,0.07)`).
+- **Zero decorative badge/pill spam:** Never stamp marketing pills (e.g. `NVENC Zero-Copy`, `CLIP`, `HDR10`) onto titlebars or thumbnail corners. Use quiet monochrome metadata (`1440p · 60fps · 48 MB`) and a single bottom-right duration tag.
+- **Authored SVG icons only:** Never use Unicode arrows, stars, or emojis (`←`, `★`, `▾`, `▸`) as UI icons. Use a single consistent `1.65px`-stroke SVG icon set.
+- **Native list menus over mini-card grids:** Popovers (Share, Audio Mix, Tray) use flat vertical rows with subtle hover tint, keyboard `Esc` dismissal, and zero clipping inside `overflow: hidden` containers.
+- **Browser surface polish:** Style `::selection`, `:focus-visible`, hairline range sliders, and `tabular-nums` timers from `ui/tokens.css`.
+- **Contrast & shortcuts:** All text meets WCAG AA+ contrast (`#F4F4F5` on `#111318` is `16.8:1`; `#A1A1AA` on `#111318` is `7.2:1`). Every primary action has a keyboard shortcut (`Space` play/pause, `I`/`O` trim in/out, `M` bookmark, `Y` YouTube, `F` fullscreen, `Esc` close popover).
+- **Motion discipline:** Respect `prefers-reduced-motion`. Use crisp `120ms` state transitions; zero decorative bounce or pulsing gradients.
