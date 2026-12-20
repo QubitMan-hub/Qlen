@@ -1,0 +1,37 @@
+# Build outputs
+/target/
+/dist/
+/build/
+/bin/
+/obj/
+*.exe
+*.dll
+*.so
+*.dylib
+*.app/
+*.dmg
+*.AppImage
+*.msi
+*.pdb
+
+# Node / UI build artifacts (if used)
+node_modules/
+.vite/
+.cache/
+
+# Logs, temp & local test media
+*.log
+*.tmp
+*.partial
+*.mp4
+*.mkv
+*.ts
+*.wav
+*.png.tmp
+.DS_Store
+Thumbs.db
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
