@@ -4,14 +4,18 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use qlen_audio::{
+    default_backend as default_audio_backend, AudioSourceSpec, SoftKneeLimiter, TARGET_SAMPLE_RATE,
+};
 use qlen_capture::{
     default_backend as default_capture_backend, CaptureError, CaptureSessionConfig, CaptureTarget,
     CapturedFrame,
 };
 use qlen_core::{
     inspect_mp4, repair_fmp4_in_place, sidecar_path_for_clip, write_fast_start_mp4,
-    write_fast_start_mp4_to_path, BitstreamFormat, CaptureModeKind, ClipSidecar, EncodedPacket,
-    EncodedPacketRing, Fmp4Writer, HdrMode, MarkerKind, MediaKind, VideoCodec, VideoTrackConfig,
+    write_fast_start_mp4_to_path, AudioTrackConfig, BitstreamFormat, CaptureModeKind, ClipSidecar,
+    EncodedPacket, EncodedPacketRing, Fmp4Writer, HdrMode, MarkerKind, MediaKind, VideoCodec,
+    VideoTrackConfig,
 };
 use qlen_encode::{default_backend as default_encode_backend, VideoEncoderConfig};
 
@@ -67,6 +71,27 @@ pub fn run_probe() -> ExitCode {
             }
         }
         Err(err) => println!("Encoders: unavailable ({err})"),
+    }
+
+    let aud = default_audio_backend();
+    println!("Audio backend: {}", aud.name());
+    match aud.list_devices() {
+        Ok(devs) => {
+            println!("Audio Devices ({}):", devs.len());
+            for d in &devs {
+                let kind = if d.is_input { "MIC" } else { "OUT" };
+                let def = if d.is_default { " *default" } else { "" };
+                let bt = if d.is_bluetooth { " [BT]" } else { "" };
+                println!(
+                    "  - [{kind}] {} ({} Hz, {} ch, {:?}){bt}{def}",
+                    d.name, d.native_sample_rate_hz, d.native_channels, d.layout
+                );
+            }
+            if let Some(warn_msg) = aud.bluetooth_headset_warning() {
+                println!("  ! WARNING: {warn_msg}");
+            }
+        }
+        Err(err) => println!("Audio Devices: unavailable ({err})"),
     }
 
     ExitCode::SUCCESS
@@ -137,8 +162,9 @@ pub fn run_selftest_core() -> ExitCode {
 pub fn run_selftest_live(args: &[String]) -> ExitCode {
     let mut duration_secs: u64 = 4;
     let mut codec = VideoCodec::H264;
-    let mut out_path = env::temp_dir().join("qlen_m1_live_selftest.mp4");
+    let mut out_path = env::temp_dir().join("qlen_m2_live_selftest.mp4");
     let mut window_id: Option<u64> = None;
+    let mut enable_audio = true;
 
     let mut i = 0;
     while i < args.len() {
@@ -163,6 +189,10 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
                 }
                 i += 2;
             }
+            "--no-audio" => {
+                enable_audio = false;
+                i += 1;
+            }
             "--out" if i + 1 < args.len() => {
                 out_path = PathBuf::from(&args[i + 1]);
                 i += 2;
@@ -177,6 +207,7 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
 
     let cap_backend = default_capture_backend();
     let enc_backend = default_encode_backend();
+    let aud_backend = default_audio_backend();
 
     let (target, capture_mode) = match window_id {
         Some(id) => (CaptureTarget::WindowId(id), CaptureModeKind::Window),
@@ -214,6 +245,24 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
         }
     };
 
+    // Optional live WASAPI loopback + in-process MF AAC-LC track (track 1: System Mix).
+    let mut audio_stream = if enable_audio {
+        aud_backend
+            .start_capture(AudioSourceSpec::SystemLoopback, false, false, false)
+            .ok()
+    } else {
+        None
+    };
+    let mut aac_encoder = if audio_stream.is_some() {
+        aud_backend
+            .create_aac_encoder(1, "Mix", TARGET_SAMPLE_RATE, 192_000)
+            .ok()
+    } else {
+        None
+    };
+    let mix_limiter = SoftKneeLimiter::default();
+    let mut audio_packets_encoded = 0u64;
+
     let mut latest_frame: CapturedFrame = match stream.next_frame(2000) {
         Ok(f) => f,
         Err(err) => {
@@ -232,6 +281,11 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
         }
     };
 
+    // Drain any initial audio backlog before timing steady-state recording.
+    if let Some(ref mut astream) = audio_stream {
+        let _ = astream.drain_packets();
+    }
+
     let mut ring = EncodedPacketRing::new(120, 160);
     for p in warmup_pkts {
         ring.push(p);
@@ -242,6 +296,7 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
     let frame_period = Duration::from_nanos(16_666_667);
     let total_frames = duration_secs * 60;
     let mut new_wgc_frames = 1u64;
+    let mut audio_pts_cursor_us = 0i64;
 
     for frame_idx in 1..total_frames {
         let target_time = bench_start + frame_period.saturating_mul(frame_idx as u32);
@@ -277,6 +332,37 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+
+        // Drain live WASAPI loopback packets, apply soft-knee Mix limiter, encode AAC-LC into RAM ring.
+        if let (Some(ref mut astream), Some(ref mut aenc)) = (&mut audio_stream, &mut aac_encoder) {
+            let chunks = astream.drain_packets();
+            if chunks.is_empty() {
+                // Feed silent 16.67 ms (800 stereo frames @ 48 kHz) when desktop playback is silent
+                // so WASAPI loopback keeps continuous A/V timeline parity.
+                let silence = vec![0.0f32; 800 * 2];
+                if let Ok(apks) = aenc.encode_stereo_f32(&silence, audio_pts_cursor_us) {
+                    audio_packets_encoded += apks.len() as u64;
+                    for p in apks {
+                        ring.push(p);
+                    }
+                }
+                audio_pts_cursor_us += 16_667;
+            } else {
+                for mut chunk in chunks {
+                    mix_limiter.process_in_place(&mut chunk.stereo_f32);
+                    let frames = chunk.stereo_f32.len() / 2;
+                    if let Ok(apks) = aenc.encode_stereo_f32(&chunk.stereo_f32, audio_pts_cursor_us)
+                    {
+                        audio_packets_encoded += apks.len() as u64;
+                        for p in apks {
+                            ring.push(p);
+                        }
+                    }
+                    audio_pts_cursor_us +=
+                        ((frames as i64) * 1_000_000) / i64::from(TARGET_SAMPLE_RATE);
+                }
+            }
+        }
     }
 
     match encoder.flush() {
@@ -289,6 +375,17 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
             eprintln!("LIVE SELFTEST FAILED (encoder flush): {err}");
             return ExitCode::FAILURE;
         }
+    }
+    if let Some(ref mut aenc) = aac_encoder {
+        if let Ok(tail) = aenc.flush() {
+            audio_packets_encoded += tail.len() as u64;
+            for p in tail {
+                ring.push(p);
+            }
+        }
+    }
+    if let Some(ref mut astream) = audio_stream {
+        astream.stop();
     }
 
     let bench_elapsed = bench_start.elapsed();
@@ -306,13 +403,18 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
         }
     };
     let track_cfg = encoder.track_config();
-    let mux_report = match write_fast_start_mp4_to_path(&out_path, &track_cfg, &[], &snap.packets) {
-        Ok(r) => r,
-        Err(err) => {
-            eprintln!("LIVE SELFTEST FAILED (MP4 mux): {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let audio_cfgs: Vec<AudioTrackConfig> = aac_encoder
+        .as_ref()
+        .map(|e| vec![e.track_config()])
+        .unwrap_or_default();
+    let mux_report =
+        match write_fast_start_mp4_to_path(&out_path, &track_cfg, &audio_cfgs, &snap.packets) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("LIVE SELFTEST FAILED (MP4 mux): {err}");
+                return ExitCode::FAILURE;
+            }
+        };
     let save_ms = save_start.elapsed().as_secs_f64() * 1000.0;
 
     // 2. Write versioned `.qlen.json` sidecar with a sample Alt+M marker (Stage 1 #2).
@@ -391,7 +493,7 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
         .io_write_bytes
         .saturating_sub(metrics_start.io_write_bytes);
 
-    println!("=== Qlen M1 Live Zero-Copy GPU Benchmark ===");
+    println!("=== Qlen M2 Live Zero-Copy GPU + Multi-Track Audio Benchmark ===");
     println!(
         "Idle Process RAM : {:.2} MB working set / {:.2} MB private (before GPU init; target <10 MB)",
         idle_ram_mb, idle_private_mb
@@ -404,6 +506,10 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
     println!(
         "Resolution / FPS : {}x{} @ 60 fps ({} encoded samples, {} compositor presents)",
         width, height, mux_report.video_samples, new_wgc_frames
+    );
+    println!(
+        "Audio Track      : {} tracks ({} AAC-LC 48 kHz stereo packets muxed in-process)",
+        mux_report.audio_tracks, audio_packets_encoded
     );
     println!(
         "Keyframes        : {} (sample 1 IDR = {})",

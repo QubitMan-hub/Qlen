@@ -8,20 +8,22 @@ use qlen_core::{
 use tracing::{debug, warn};
 use windows::core::{IUnknown, Interface};
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High, CODECAPI_AVEncCommonMeanBitRate,
-    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
-    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
-    ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFSample, IMFTransform,
+    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_10,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
+    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFSample, IMFTransform,
     METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
     MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_EVENT_FLAG_NONE, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+    MFVideoFormat_P010, MFVideoInterlace_Progressive, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_EVENT_FLAG_NONE,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows_core::GUID;
@@ -118,9 +120,13 @@ impl WinMfVideoEncoder {
         gpu: &WinGpuFrame,
         src_w: u32,
         src_h: u32,
+        src_color_space: ColorSpace,
     ) -> EncodeResult<()> {
         let out_w = (self.config.width & !1).max(16);
         let out_h = (self.config.height & !1).max(16);
+        let want_10bit_hdr = src_color_space.is_hdr()
+            && self.config.hdr_mode == qlen_core::HdrMode::PreserveHdr10
+            && matches!(self.config.codec, VideoCodec::Hevc | VideoCodec::Av1);
 
         let transform: IMFTransform = unsafe {
             self.activate
@@ -232,25 +238,28 @@ impl WinMfVideoEncoder {
                 .map_err(mf_err("out par"))?;
             if self.config.codec == VideoCodec::H264 {
                 let _ = out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32);
+            } else if want_10bit_hdr && self.config.codec == VideoCodec::Hevc {
+                let _ = out_mt.SetUINT32(
+                    &MF_MT_MPEG2_PROFILE,
+                    eAVEncH265VProfile_Main_420_10.0 as u32,
+                );
             }
             transform
                 .SetOutputType(output_stream_id, &out_mt, 0)
                 .map_err(mf_err("SetOutputType"))?;
         }
 
-        // Configure input uncompressed NV12 GPU media type.
+        // Configure input uncompressed GPU media type (P010 for native 10-bit HDR, NV12 for SDR).
         let in_mt = unsafe {
             MFCreateMediaType().map_err(|e| {
                 EncodeError::InitFailed(format!("MFCreateMediaType(in) failed: {e}"))
             })?
         };
+        let mut using_10bit_p010 = false;
         unsafe {
             in_mt
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
                 .map_err(mf_err("in major"))?;
-            in_mt
-                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
-                .map_err(mf_err("in subtype NV12"))?;
             in_mt
                 .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                 .map_err(mf_err("in interlace"))?;
@@ -263,9 +272,22 @@ impl WinMfVideoEncoder {
             in_mt
                 .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, par)
                 .map_err(mf_err("in par"))?;
-            transform
-                .SetInputType(input_stream_id, &in_mt, 0)
-                .map_err(mf_err("SetInputType(NV12)"))?;
+
+            if want_10bit_hdr {
+                let _ = in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_P010);
+                if transform.SetInputType(input_stream_id, &in_mt, 0).is_ok() {
+                    using_10bit_p010 = true;
+                    self.track_config.color_space = ColorSpace::Hdr10PqRec2020;
+                }
+            }
+            if !using_10bit_p010 {
+                in_mt
+                    .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+                    .map_err(mf_err("in subtype NV12"))?;
+                transform
+                    .SetInputType(input_stream_id, &in_mt, 0)
+                    .map_err(mf_err("SetInputType(NV12)"))?;
+            }
         }
 
         // Configure ICodecAPI for crisp low-latency zero-B-frame CBR encoding with regular IDR keyframes.
@@ -324,6 +346,7 @@ impl WinMfVideoEncoder {
             src_h,
             out_w,
             out_h,
+            using_10bit_p010,
         )?;
 
         debug!(
@@ -424,7 +447,7 @@ impl VideoEncoder for WinMfVideoEncoder {
         };
 
         if self.pipeline.is_none() {
-            self.init_pipeline_for_frame(gpu_frame, frame.width, frame.height)?;
+            self.init_pipeline_for_frame(gpu_frame, frame.width, frame.height, frame.color_space)?;
         }
 
         let pipe = self

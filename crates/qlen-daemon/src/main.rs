@@ -1,12 +1,13 @@
 use std::env;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::Arc;
 
 use qlen_core::{repair_fmp4_in_place, AppConfig};
-use qlen_daemon::ipc::{default_ipc_discovery_path, DaemonRuntime, IpcServer};
+use qlen_daemon::ipc::{default_ipc_discovery_path, DaemonRuntime, IpcCommand, IpcServer};
 use qlen_daemon::selftest::{run_probe, run_selftest_core, run_selftest_live};
-use tracing::info;
+use qlen_hotkey::{plan_combat_tolerant_registrations, HotkeyAction, KeyCombo};
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> ExitCode {
@@ -39,7 +40,7 @@ fn main() -> ExitCode {
             println!("  qlen-daemon status");
             println!("  qlen-daemon probe");
             println!("  qlen-daemon repair <file.mp4>");
-            println!("  qlen-daemon selftest [--live] [--secs N] [--codec h264|hevc|av1] [--window HWND] [--out FILE]");
+            println!("  qlen-daemon selftest [--live] [--secs N] [--codec h264|hevc|av1] [--window HWND] [--no-audio] [--out FILE]");
             ExitCode::SUCCESS
         }
         other => {
@@ -61,6 +62,24 @@ fn cmd_serve() -> ExitCode {
         }
     }
 
+    // Build cross-platform combat-modifier-tolerant hotkey registration plan (Lesson #18).
+    let mut bindings = Vec::new();
+    if let Ok(c) = KeyCombo::parse(&cfg.hotkeys.save_replay) {
+        bindings.push((HotkeyAction::SaveReplay, c));
+    }
+    if let Ok(c) = KeyCombo::parse(&cfg.hotkeys.toggle_record) {
+        bindings.push((HotkeyAction::ToggleRecord, c));
+    }
+    if let Ok(c) = KeyCombo::parse(&cfg.hotkeys.add_bookmark) {
+        bindings.push((HotkeyAction::AddBookmark, c));
+    }
+    let hotkey_plan =
+        plan_combat_tolerant_registrations(&bindings, cfg.hotkeys.combat_modifier_tolerance);
+    info!(
+        registrations = hotkey_plan.len(),
+        "Prepared global hotkey plan"
+    );
+
     let disc_path = default_ipc_discovery_path();
     let server = match IpcServer::bind(disc_path.clone(), Arc::clone(&runtime)) {
         Ok(s) => s,
@@ -68,6 +87,91 @@ fn cmd_serve() -> ExitCode {
             eprintln!("Failed to start loopback IPC server: {err}");
             return ExitCode::FAILURE;
         }
+    };
+
+    #[cfg(target_os = "windows")]
+    let (_tray, _hud, _hotkeys) = {
+        use qlen_daemon::hud::{win::FloatingHud, HudMode};
+        use qlen_daemon::icons::TrayVisualState;
+        use qlen_daemon::tray::{win::NativeTray, TrayAction};
+
+        let hud = Arc::new(FloatingHud::start());
+        if cfg.show_hud_pill && cfg.instant_replay_enabled {
+            hud.set_mode(HudMode::Armed);
+        }
+
+        let initial_visual = if cfg.instant_replay_enabled {
+            TrayVisualState::Armed
+        } else {
+            TrayVisualState::Idle
+        };
+        let initial_label = if cfg.instant_replay_enabled {
+            format!("Qlen  ·  Replay Armed ({}s)", cfg.replay_duration_secs)
+        } else {
+            "Qlen  ·  Idle".to_string()
+        };
+
+        let rt_tray = Arc::clone(&runtime);
+        let hud_tray = Arc::clone(&hud);
+        let tray = NativeTray::start(initial_visual, initial_label, move |action| match action {
+            TrayAction::SaveReplay => {
+                let _ = rt_tray.handle_command(IpcCommand::SaveClip {
+                    duration_secs: None,
+                    out_path: None,
+                });
+                hud_tray.set_mode(HudMode::SavedToast {
+                    message: "Saved clip".into(),
+                });
+            }
+            TrayAction::ToggleRecord => {
+                let resp = rt_tray.handle_command(IpcCommand::RecordStart { out_path: None });
+                if resp.ok {
+                    hud_tray.set_mode(HudMode::Recording { elapsed_secs: 0 });
+                } else {
+                    let _ = rt_tray.handle_command(IpcCommand::RecordStop);
+                    hud_tray.set_mode(HudMode::Armed);
+                }
+            }
+            TrayAction::DropBookmark => {
+                let _ = rt_tray.handle_command(IpcCommand::Mark { label: None });
+            }
+            TrayAction::OpenLibrary | TrayAction::OpenSettings => {
+                spawn_ui_shell_on_demand(matches!(action, TrayAction::OpenSettings));
+            }
+            TrayAction::Quit => {
+                let _ = rt_tray.handle_command(IpcCommand::Shutdown);
+            }
+        });
+
+        let rt_hk = Arc::clone(&runtime);
+        let hud_hk = Arc::clone(&hud);
+        let hotkeys =
+            qlen_hotkey::win::WinHotkeyService::start(hotkey_plan, move |action| match action {
+                HotkeyAction::SaveReplay => {
+                    let _ = rt_hk.handle_command(IpcCommand::SaveClip {
+                        duration_secs: None,
+                        out_path: None,
+                    });
+                    hud_hk.set_mode(HudMode::SavedToast {
+                        message: "Saved clip".into(),
+                    });
+                }
+                HotkeyAction::ToggleRecord => {
+                    let resp = rt_hk.handle_command(IpcCommand::RecordStart { out_path: None });
+                    if resp.ok {
+                        hud_hk.set_mode(HudMode::Recording { elapsed_secs: 0 });
+                    } else {
+                        let _ = rt_hk.handle_command(IpcCommand::RecordStop);
+                        hud_hk.set_mode(HudMode::Armed);
+                    }
+                }
+                HotkeyAction::AddBookmark => {
+                    let _ = rt_hk.handle_command(IpcCommand::Mark { label: None });
+                }
+            })
+            .ok();
+
+        (tray, hud, hotkeys)
     };
 
     info!(
@@ -82,6 +186,26 @@ fn cmd_serve() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn spawn_ui_shell_on_demand(open_settings: bool) {
+    let Ok(exe) = env::current_exe() else {
+        return;
+    };
+    let bin_name = if cfg!(target_os = "windows") {
+        "qlen-ui-shell.exe"
+    } else {
+        "qlen-ui-shell"
+    };
+    let ui_exe = exe.with_file_name(bin_name);
+    let mut cmd = Command::new(&ui_exe);
+    if open_settings {
+        cmd.arg("--settings");
+    }
+    if let Err(err) = cmd.spawn() {
+        warn!(path = %ui_exe.display(), error = %err, "Failed to spawn on-demand qlen-ui-shell");
+    }
 }
 
 fn cmd_status() -> ExitCode {

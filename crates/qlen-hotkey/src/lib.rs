@@ -1,3 +1,6 @@
+#[cfg(target_os = "windows")]
+pub mod win;
+
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};

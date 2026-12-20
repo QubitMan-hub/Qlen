@@ -42,6 +42,8 @@ qlen-core = { path = "crates/qlen-core" }
 qlen-capture = { path = "crates/qlen-capture" }
 qlen-encode = { path = "crates/qlen-encode" }
 qlen-export = { path = "crates/qlen-export" }
+qlen-audio = { path = "crates/qlen-audio" }
+qlen-hotkey = { path = "crates/qlen-hotkey" }
 
 [profile.release]
 opt-level = 3

@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
 };
 
 use crate::{EncodeError, EncodeResult};
@@ -103,9 +103,15 @@ impl GpuNv12Converter {
         src_height: u32,
         out_width: u32,
         out_height: u32,
+        ten_bit_p010: bool,
     ) -> EncodeResult<Self> {
-        let out_width = out_width & !1; // NV12 requires even dimensions
+        let out_width = out_width & !1; // NV12/P010 require even dimensions
         let out_height = out_height & !1;
+        let out_format = if ten_bit_p010 {
+            DXGI_FORMAT_P010
+        } else {
+            DXGI_FORMAT_NV12
+        };
 
         let video_device: ID3D11VideoDevice = device
             .cast()
@@ -144,7 +150,7 @@ impl GpuNv12Converter {
             Height: out_height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
+            Format: out_format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,

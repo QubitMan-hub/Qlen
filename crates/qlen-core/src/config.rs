@@ -51,6 +51,9 @@ pub struct AudioConfig {
     pub capture_system_mix: bool,
     pub mic_mode: MicInputMode,
     pub mic_gate_enabled: bool,
+    /// Optional 1-click pure-Rust RNNoise (`nnnoiseless`) mic cleanup (Stage 2 #7; false = strict bypass).
+    #[serde(default)]
+    pub clean_mic_rnnoise: bool,
     pub mix_limiter_enabled: bool,
     pub xlr_auto_center: bool,
     pub sample_rate_hz: u32,
@@ -65,6 +68,7 @@ impl Default for AudioConfig {
             capture_system_mix: true,
             mic_mode: MicInputMode::AutoSafe,
             mic_gate_enabled: true,
+            clean_mic_rnnoise: false,
             mix_limiter_enabled: true,
             xlr_auto_center: true,
             sample_rate_hz: 48_000,
