@@ -1,0 +1,833 @@
+use bytes::Bytes;
+use qlen_capture::win::WinGpuFrame;
+use qlen_capture::{CapturedFrame, FrameSurface};
+use qlen_core::{
+    split_annex_b_nals, BitstreamFormat, ColorSpace, EncodedPacket, MediaKind, VideoCodec,
+    VideoTrackConfig,
+};
+use tracing::{debug, warn};
+use windows::core::{IUnknown, Interface};
+use windows::Win32::Media::MediaFoundation::{
+    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High, CODECAPI_AVEncCommonMeanBitRate,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+    ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFSample, IMFTransform,
+    METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_EVENT_FLAG_NONE, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+};
+use windows::Win32::System::Variant::VARIANT;
+use windows_core::GUID;
+
+use super::gpu_convert::GpuNv12Converter;
+use super::probe::{
+    codec_to_mf_subtype, detect_vendor, ensure_mf_started, enumerate_hw_activates, friendly_name,
+};
+use crate::{EncodeError, EncodeResult, EncoderCapability, VideoEncoder, VideoEncoderConfig};
+
+struct ActiveMftPipeline {
+    transform: IMFTransform,
+    codec_api: Option<ICodecAPI>,
+    event_gen: Option<IMFMediaEventGenerator>,
+    _dxgi_manager: IMFDXGIDeviceManager,
+    converter: GpuNv12Converter,
+    mft_provides_samples: bool,
+    output_buf_size: u32,
+    pending_need_inputs: u32,
+    is_async: bool,
+    input_stream_id: u32,
+    output_stream_id: u32,
+}
+
+/// Zero-copy Windows Media Foundation Hardware MFT encoder (Intel QSV / NVIDIA NVENC / AMD AMF).
+///
+/// Shares the exact `ID3D11Device` from `WgcCaptureStream` via `IMFDXGIDeviceManager` so
+/// captured textures are color-converted/tone-mapped on GPU and encoded directly from VRAM.
+pub struct WinMfVideoEncoder {
+    config: VideoEncoderConfig,
+    activate: IMFActivate,
+    capability: EncoderCapability,
+    track_config: VideoTrackConfig,
+    pipeline: Option<ActiveMftPipeline>,
+    default_frame_duration_hns: i64,
+    frames_submitted: u64,
+}
+
+// SAFETY: `WinMfVideoEncoder` is owned and driven exclusively via `&mut self` on the encoder thread,
+// with COM initialized MTA and D3D11 multithread protection enabled.
+unsafe impl Send for WinMfVideoEncoder {}
+
+impl WinMfVideoEncoder {
+    pub fn new(config: VideoEncoderConfig) -> EncodeResult<Self> {
+        ensure_mf_started()?;
+        let activates = enumerate_hw_activates(config.codec)?;
+        let activate = activates
+            .into_iter()
+            .next()
+            .ok_or(EncodeError::NoEncoderAvailable(config.codec))?;
+
+        let display_name =
+            friendly_name(&activate).unwrap_or_else(|| format!("Hardware {:?} MFT", config.codec));
+        let vendor = detect_vendor(&display_name);
+        let capability = EncoderCapability {
+            codec: config.codec,
+            display_name,
+            vendor,
+            hardware_accelerated: true,
+            zero_copy_gpu: true,
+            supports_hdr10: matches!(config.codec, VideoCodec::Hevc | VideoCodec::Av1),
+            max_width: 4096,
+            max_height: 2160,
+        };
+
+        let even_w = (config.width & !1).max(16);
+        let even_h = (config.height & !1).max(16);
+        let mut track_config = VideoTrackConfig::new_h264(
+            even_w,
+            even_h,
+            config.fps_num.max(1),
+            config.fps_den.max(1),
+        );
+        track_config.codec = config.codec;
+        track_config.color_space = ColorSpace::SdrRec709;
+
+        let fps_num = i64::from(config.fps_num.max(1));
+        let fps_den = i64::from(config.fps_den.max(1));
+        let default_frame_duration_hns = (10_000_000i64 * fps_den) / fps_num;
+
+        Ok(Self {
+            config,
+            activate,
+            capability,
+            track_config,
+            pipeline: None,
+            default_frame_duration_hns,
+            frames_submitted: 0,
+        })
+    }
+
+    fn init_pipeline_for_frame(
+        &mut self,
+        gpu: &WinGpuFrame,
+        src_w: u32,
+        src_h: u32,
+    ) -> EncodeResult<()> {
+        let out_w = (self.config.width & !1).max(16);
+        let out_h = (self.config.height & !1).max(16);
+
+        let transform: IMFTransform = unsafe {
+            self.activate
+                .ActivateObject()
+                .map_err(|e| EncodeError::InitFailed(format!("ActivateObject(MFT) failed: {e}")))?
+        };
+
+        // Check if this hardware MFT is asynchronous (Intel QSV, NVENC, AMF all are!) and unlock it.
+        let is_async = unsafe {
+            transform
+                .GetAttributes()
+                .ok()
+                .and_then(|attrs| attrs.GetUINT32(&MF_TRANSFORM_ASYNC).ok())
+                .unwrap_or(0)
+                != 0
+        };
+        if is_async {
+            let attrs = unsafe {
+                transform.GetAttributes().map_err(|e| {
+                    EncodeError::InitFailed(format!("MFT GetAttributes failed: {e}"))
+                })?
+            };
+            unsafe {
+                attrs
+                    .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
+                    .map_err(|e| {
+                        EncodeError::InitFailed(format!("MF_TRANSFORM_ASYNC_UNLOCK failed: {e}"))
+                    })?;
+            }
+        }
+
+        // Bind the capture stream's exact ID3D11Device BEFORE setting media types!
+        let mut reset_token: u32 = 0;
+        let mut dxgi_manager: Option<IMFDXGIDeviceManager> = None;
+        unsafe {
+            MFCreateDXGIDeviceManager(&mut reset_token, &mut dxgi_manager).map_err(|e| {
+                EncodeError::InitFailed(format!("MFCreateDXGIDeviceManager failed: {e}"))
+            })?;
+        }
+        let dxgi_manager =
+            dxgi_manager.ok_or_else(|| EncodeError::InitFailed("null DXGIDeviceManager".into()))?;
+        let dev_unk: IUnknown = gpu
+            .device
+            .cast()
+            .map_err(|e| EncodeError::InitFailed(format!("ID3D11Device->IUnknown failed: {e}")))?;
+        unsafe {
+            dxgi_manager
+                .ResetDevice(&dev_unk, reset_token)
+                .map_err(|e| EncodeError::InitFailed(format!("ResetDevice failed: {e}")))?;
+            // Pass the IMFDXGIDeviceManager raw COM pointer to MFT_MESSAGE_SET_D3D_MANAGER.
+            let mgr_unk: IUnknown = dxgi_manager.cast().map_err(|e| {
+                EncodeError::InitFailed(format!("DXGIDeviceManager->IUnknown failed: {e}"))
+            })?;
+            if let Err(e) =
+                transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_unk.as_raw() as usize)
+            {
+                warn!(error = %e, "MFT_MESSAGE_SET_D3D_MANAGER returned error; hardware zero-copy may degrade");
+            }
+        }
+
+        // Query stream IDs (usually 0/0, but querying handles vendor quirks safely).
+        let (input_stream_id, output_stream_id) = unsafe {
+            let mut in_id = 0u32;
+            let mut out_id = 0u32;
+            if transform
+                .GetStreamIDs(
+                    std::slice::from_mut(&mut in_id),
+                    std::slice::from_mut(&mut out_id),
+                )
+                .is_ok()
+            {
+                (in_id, out_id)
+            } else {
+                (0, 0)
+            }
+        };
+
+        // Configure output compressed media type first (MF encoder requirement).
+        let out_mt = unsafe {
+            MFCreateMediaType().map_err(|e| {
+                EncodeError::InitFailed(format!("MFCreateMediaType(out) failed: {e}"))
+            })?
+        };
+        let frame_size = pack_u32_pair(out_w, out_h);
+        let frame_rate = pack_u32_pair(self.config.fps_num.max(1), self.config.fps_den.max(1));
+        let par = pack_u32_pair(1, 1);
+
+        unsafe {
+            out_mt
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(mf_err("out major"))?;
+            out_mt
+                .SetGUID(&MF_MT_SUBTYPE, &codec_to_mf_subtype(self.config.codec))
+                .map_err(mf_err("out subtype"))?;
+            out_mt
+                .SetUINT32(&MF_MT_AVG_BITRATE, self.config.bitrate_bps)
+                .map_err(mf_err("out bitrate"))?;
+            out_mt
+                .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                .map_err(mf_err("out interlace"))?;
+            out_mt
+                .SetUINT64(&MF_MT_FRAME_SIZE, frame_size)
+                .map_err(mf_err("out frame size"))?;
+            out_mt
+                .SetUINT64(&MF_MT_FRAME_RATE, frame_rate)
+                .map_err(mf_err("out frame rate"))?;
+            out_mt
+                .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, par)
+                .map_err(mf_err("out par"))?;
+            if self.config.codec == VideoCodec::H264 {
+                let _ = out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32);
+            }
+            transform
+                .SetOutputType(output_stream_id, &out_mt, 0)
+                .map_err(mf_err("SetOutputType"))?;
+        }
+
+        // Configure input uncompressed NV12 GPU media type.
+        let in_mt = unsafe {
+            MFCreateMediaType().map_err(|e| {
+                EncodeError::InitFailed(format!("MFCreateMediaType(in) failed: {e}"))
+            })?
+        };
+        unsafe {
+            in_mt
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(mf_err("in major"))?;
+            in_mt
+                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+                .map_err(mf_err("in subtype NV12"))?;
+            in_mt
+                .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                .map_err(mf_err("in interlace"))?;
+            in_mt
+                .SetUINT64(&MF_MT_FRAME_SIZE, frame_size)
+                .map_err(mf_err("in frame size"))?;
+            in_mt
+                .SetUINT64(&MF_MT_FRAME_RATE, frame_rate)
+                .map_err(mf_err("in frame rate"))?;
+            in_mt
+                .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, par)
+                .map_err(mf_err("in par"))?;
+            transform
+                .SetInputType(input_stream_id, &in_mt, 0)
+                .map_err(mf_err("SetInputType(NV12)"))?;
+        }
+
+        // Configure ICodecAPI for crisp low-latency zero-B-frame CBR encoding with regular IDR keyframes.
+        let codec_api = transform.cast::<ICodecAPI>().ok();
+        if let Some(api) = &codec_api {
+            let gop_frames = (self.config.fps_num.max(1) / self.config.fps_den.max(1))
+                .saturating_mul(self.config.keyframe_interval_secs.max(1))
+                .max(15);
+            set_codec_u32(
+                api,
+                &CODECAPI_AVEncCommonRateControlMode,
+                eAVEncCommonRateControlMode_CBR.0 as u32,
+            );
+            set_codec_u32(
+                api,
+                &CODECAPI_AVEncCommonMeanBitRate,
+                self.config.bitrate_bps,
+            );
+            set_codec_u32(api, &CODECAPI_AVEncMPVGOPSize, gop_frames);
+            set_codec_u32(api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+            set_codec_bool(api, &CODECAPI_AVLowLatencyMode, true);
+        }
+
+        // Extract optional sequence header (SPS/PPS) if encoder already exposes it on output type.
+        self.try_extract_sequence_header(&transform, output_stream_id);
+
+        let stream_info = unsafe {
+            transform
+                .GetOutputStreamInfo(output_stream_id)
+                .map_err(mf_err("GetOutputStreamInfo"))?
+        };
+        let provides_mask =
+            (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+        let mft_provides_samples = (stream_info.dwFlags & provides_mask) != 0;
+        let output_buf_size = stream_info.cbSize.max(512 * 1024);
+
+        let event_gen = if is_async {
+            Some(
+                transform
+                    .cast::<IMFMediaEventGenerator>()
+                    .map_err(mf_err("QI IMFMediaEventGenerator"))?,
+            )
+        } else {
+            None
+        };
+
+        unsafe {
+            let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        }
+
+        let converter = GpuNv12Converter::new(
+            gpu.device.clone(),
+            gpu.context.clone(),
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+        )?;
+
+        debug!(
+            encoder = %self.capability.display_name,
+            vendor = %self.capability.vendor,
+            async_mft = is_async,
+            provides_samples = mft_provides_samples,
+            width = out_w,
+            height = out_h,
+            "Initialized zero-copy D3D11 Media Foundation Hardware MFT"
+        );
+
+        self.pipeline = Some(ActiveMftPipeline {
+            transform,
+            codec_api,
+            event_gen,
+            _dxgi_manager: dxgi_manager,
+            converter,
+            mft_provides_samples,
+            output_buf_size,
+            pending_need_inputs: 0,
+            is_async,
+            input_stream_id,
+            output_stream_id,
+        });
+
+        Ok(())
+    }
+
+    fn try_extract_sequence_header(&mut self, transform: &IMFTransform, output_stream_id: u32) {
+        if let Ok(cur_out) = unsafe { transform.GetOutputCurrentType(output_stream_id) } {
+            if let Ok(len) = unsafe { cur_out.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) } {
+                if len > 0 {
+                    let mut blob = vec![0u8; len as usize];
+                    if unsafe {
+                        cur_out
+                            .GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob, None)
+                            .is_ok()
+                    } {
+                        for nal in split_annex_b_nals(&blob) {
+                            if nal.is_empty() {
+                                continue;
+                            }
+                            match self.config.codec {
+                                VideoCodec::H264 => {
+                                    let t = nal[0] & 0x1F;
+                                    if t == 7 && self.track_config.sps.is_empty() {
+                                        self.track_config.sps.push(nal.to_vec());
+                                    } else if t == 8 && self.track_config.pps.is_empty() {
+                                        self.track_config.pps.push(nal.to_vec());
+                                    }
+                                }
+                                VideoCodec::Hevc if nal.len() >= 2 => {
+                                    let t = (nal[0] >> 1) & 0x3F;
+                                    if t == 32 && self.track_config.vps.is_empty() {
+                                        self.track_config.vps.push(nal.to_vec());
+                                    } else if t == 33 && self.track_config.sps.is_empty() {
+                                        self.track_config.sps.push(nal.to_vec());
+                                    } else if t == 34 && self.track_config.pps.is_empty() {
+                                        self.track_config.pps.push(nal.to_vec());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl VideoEncoder for WinMfVideoEncoder {
+    fn capability(&self) -> &EncoderCapability {
+        &self.capability
+    }
+
+    fn track_config(&self) -> VideoTrackConfig {
+        self.track_config.clone()
+    }
+
+    fn encode(
+        &mut self,
+        frame: &CapturedFrame,
+        force_keyframe: bool,
+    ) -> EncodeResult<Vec<EncodedPacket>> {
+        let gpu_frame = match &frame.surface {
+            FrameSurface::NativeGpu(any_arc) => {
+                any_arc.downcast_ref::<WinGpuFrame>().ok_or_else(|| {
+                    EncodeError::EncodeFailed("NativeGpu surface is not a WinGpuFrame".into())
+                })?
+            }
+            FrameSurface::CpuBgra8 { .. } => {
+                return Err(EncodeError::EncodeFailed(
+                    "WinMfVideoEncoder requires zero-copy NativeGpu WinGpuFrame".into(),
+                ));
+            }
+        };
+
+        if self.pipeline.is_none() {
+            self.init_pipeline_for_frame(gpu_frame, frame.width, frame.height)?;
+        }
+
+        let pipe = self
+            .pipeline
+            .as_mut()
+            .ok_or_else(|| EncodeError::EncodeFailed("pipeline uninitialized".into()))?;
+
+        // 1. Convert BGRA8 / HDR RGBA16F -> NV12 strictly in GPU VRAM (0% CPU).
+        let nv12_tex = pipe.converter.convert_to_nv12(
+            &gpu_frame.texture,
+            frame.color_space,
+            self.config.hdr_mode,
+            gpu_frame.crop_rect,
+        )?;
+
+        // 2. Wrap the VRAM NV12 ID3D11Texture2D directly in an IMFSample via MFCreateDXGISurfaceBuffer.
+        let sample = create_dxgi_mf_sample(
+            &nv12_tex,
+            frame.pts_us.saturating_mul(10),
+            self.default_frame_duration_hns,
+        )?;
+
+        let mut emitted = Vec::new();
+        let codec = self.config.codec;
+        let default_dur_us = (self.default_frame_duration_hns / 10).max(1) as u32;
+
+        // 3. Pump Async or Sync MFT cleanly.
+        if pipe.is_async {
+            let ev_gen = pipe
+                .event_gen
+                .as_ref()
+                .ok_or_else(|| EncodeError::EncodeFailed("missing event generator".into()))?;
+
+            // Wait until the MFT requests input, draining any output events that arrive first.
+            let mut safety = 0u32;
+            while pipe.pending_need_inputs == 0 {
+                safety += 1;
+                if safety > 64 {
+                    warn!("Async MFT did not emit METransformNeedInput after 64 events");
+                    break;
+                }
+                let ev = unsafe {
+                    ev_gen
+                        .GetEvent(MF_EVENT_FLAG_NONE)
+                        .map_err(mf_err("GetEvent"))?
+                };
+                let ev_type = unsafe { ev.GetType().map_err(mf_err("Event::GetType"))? };
+                if ev_type == METransformNeedInput.0 as u32 {
+                    pipe.pending_need_inputs += 1;
+                } else if ev_type == METransformHaveOutput.0 as u32 {
+                    if let Some(pkt) = pull_mft_output(
+                        &pipe.transform,
+                        pipe.output_stream_id,
+                        pipe.mft_provides_samples,
+                        pipe.output_buf_size,
+                        codec,
+                        default_dur_us,
+                    )? {
+                        emitted.push(pkt);
+                    }
+                }
+            }
+
+            if force_keyframe || self.frames_submitted == 0 {
+                if let Some(api) = &pipe.codec_api {
+                    set_codec_u32(api, &CODECAPI_AVEncVideoForceKeyFrame, 1);
+                }
+            }
+
+            if pipe.pending_need_inputs > 0 {
+                unsafe {
+                    pipe.transform
+                        .ProcessInput(pipe.input_stream_id, &sample, 0)
+                        .map_err(mf_err("ProcessInput(async)"))?;
+                }
+                pipe.pending_need_inputs -= 1;
+                self.frames_submitted += 1;
+            }
+
+            // Non-blocking drain of any already-ready events (output or next input credit).
+            while let Ok(ev) = unsafe {
+                ev_gen.GetEvent(windows::Win32::Media::MediaFoundation::MF_EVENT_FLAG_NO_WAIT)
+            } {
+                let ev_type = unsafe { ev.GetType().map_err(mf_err("Event::GetType"))? };
+                if ev_type == METransformNeedInput.0 as u32 {
+                    pipe.pending_need_inputs += 1;
+                } else if ev_type == METransformHaveOutput.0 as u32 {
+                    if let Some(pkt) = pull_mft_output(
+                        &pipe.transform,
+                        pipe.output_stream_id,
+                        pipe.mft_provides_samples,
+                        pipe.output_buf_size,
+                        codec,
+                        default_dur_us,
+                    )? {
+                        emitted.push(pkt);
+                    }
+                }
+            }
+        } else {
+            if force_keyframe || self.frames_submitted == 0 {
+                if let Some(api) = &pipe.codec_api {
+                    set_codec_u32(api, &CODECAPI_AVEncVideoForceKeyFrame, 1);
+                }
+            }
+            unsafe {
+                pipe.transform
+                    .ProcessInput(pipe.input_stream_id, &sample, 0)
+                    .map_err(mf_err("ProcessInput(sync)"))?;
+            }
+            self.frames_submitted += 1;
+
+            loop {
+                match pull_mft_output(
+                    &pipe.transform,
+                    pipe.output_stream_id,
+                    pipe.mft_provides_samples,
+                    pipe.output_buf_size,
+                    codec,
+                    default_dur_us,
+                ) {
+                    Ok(Some(pkt)) => emitted.push(pkt),
+                    Ok(None) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        // Capture SPS/PPS from first keyframe if MF didn't expose MF_MT_MPEG_SEQUENCE_HEADER up front.
+        for pkt in &emitted {
+            if pkt.is_keyframe && self.track_config.sps.is_empty() {
+                extract_param_sets_into_config(codec, &pkt.data, &mut self.track_config);
+            }
+        }
+
+        Ok(emitted)
+    }
+
+    fn flush(&mut self) -> EncodeResult<Vec<EncodedPacket>> {
+        let Some(pipe) = self.pipeline.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let codec = self.config.codec;
+        let default_dur_us = (self.default_frame_duration_hns / 10).max(1) as u32;
+        let mut emitted = Vec::new();
+
+        unsafe {
+            let _ = pipe
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = pipe.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+        }
+
+        if pipe.is_async {
+            if let Some(ev_gen) = &pipe.event_gen {
+                for _ in 0..256 {
+                    let Ok(ev) = (unsafe { ev_gen.GetEvent(MF_EVENT_FLAG_NONE) }) else {
+                        break;
+                    };
+                    let Ok(ev_type) = (unsafe { ev.GetType() }) else {
+                        break;
+                    };
+                    if ev_type == METransformHaveOutput.0 as u32 {
+                        if let Some(pkt) = pull_mft_output(
+                            &pipe.transform,
+                            pipe.output_stream_id,
+                            pipe.mft_provides_samples,
+                            pipe.output_buf_size,
+                            codec,
+                            default_dur_us,
+                        )? {
+                            emitted.push(pkt);
+                        }
+                    } else if ev_type == METransformDrainComplete.0 as u32 {
+                        break;
+                    }
+                }
+            }
+        } else {
+            for _ in 0..128 {
+                match pull_mft_output(
+                    &pipe.transform,
+                    pipe.output_stream_id,
+                    pipe.mft_provides_samples,
+                    pipe.output_buf_size,
+                    codec,
+                    default_dur_us,
+                )? {
+                    Some(pkt) => emitted.push(pkt),
+                    None => break,
+                }
+            }
+        }
+
+        for pkt in &emitted {
+            if pkt.is_keyframe && self.track_config.sps.is_empty() {
+                extract_param_sets_into_config(codec, &pkt.data, &mut self.track_config);
+            }
+        }
+
+        Ok(emitted)
+    }
+}
+
+fn create_dxgi_mf_sample(
+    tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    pts_hns: i64,
+    dur_hns: i64,
+) -> EncodeResult<IMFSample> {
+    let tex_unk: IUnknown = tex
+        .cast()
+        .map_err(|e| EncodeError::EncodeFailed(format!("NV12->IUnknown failed: {e}")))?;
+    let buffer = unsafe {
+        MFCreateDXGISurfaceBuffer(&D3D11_TEXTURE2D_GUID, &tex_unk, 0, false)
+            .map_err(mf_err("MFCreateDXGISurfaceBuffer"))?
+    };
+    let sample = unsafe { MFCreateSample().map_err(mf_err("MFCreateSample"))? };
+    unsafe {
+        sample.AddBuffer(&buffer).map_err(mf_err("AddBuffer"))?;
+        sample
+            .SetSampleTime(pts_hns)
+            .map_err(mf_err("SetSampleTime"))?;
+        sample
+            .SetSampleDuration(dur_hns)
+            .map_err(mf_err("SetSampleDuration"))?;
+    }
+    Ok(sample)
+}
+
+const D3D11_TEXTURE2D_GUID: GUID =
+    <windows::Win32::Graphics::Direct3D11::ID3D11Texture2D as Interface>::IID;
+
+fn pull_mft_output(
+    transform: &IMFTransform,
+    output_stream_id: u32,
+    mft_provides_samples: bool,
+    output_buf_size: u32,
+    codec: VideoCodec,
+    default_dur_us: u32,
+) -> EncodeResult<Option<EncodedPacket>> {
+    let prealloc_sample = if mft_provides_samples {
+        None
+    } else {
+        let s = unsafe { MFCreateSample().map_err(mf_err("MFCreateSample(out)"))? };
+        let b = unsafe {
+            MFCreateMemoryBuffer(output_buf_size).map_err(mf_err("MFCreateMemoryBuffer"))?
+        };
+        unsafe {
+            s.AddBuffer(&b).map_err(mf_err("AddBuffer(out)"))?;
+        }
+        Some(s)
+    };
+
+    let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
+        dwStreamID: output_stream_id,
+        pSample: std::mem::ManuallyDrop::new(prealloc_sample),
+        dwStatus: 0,
+        pEvents: std::mem::ManuallyDrop::new(None),
+    };
+    let mut status: u32 = 0;
+
+    let res =
+        unsafe { transform.ProcessOutput(0, std::slice::from_mut(&mut out_buf), &mut status) };
+
+    // Always reclaim ManuallyDrop COM references so zero COM handles ever leak!
+    let sample_opt = std::mem::ManuallyDrop::into_inner(out_buf.pSample);
+    let _events_opt = std::mem::ManuallyDrop::into_inner(out_buf.pEvents);
+
+    if let Err(err) = res {
+        if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT {
+            return Ok(None);
+        }
+        if err.code() == MF_E_TRANSFORM_STREAM_CHANGE {
+            // Re-accept new output type transparently.
+            if let Ok(new_type) = unsafe { transform.GetOutputAvailableType(output_stream_id, 0) } {
+                let _ = unsafe { transform.SetOutputType(output_stream_id, &new_type, 0) };
+            }
+            return Ok(None);
+        }
+        return Err(EncodeError::EncodeFailed(format!(
+            "ProcessOutput failed: {err}"
+        )));
+    }
+
+    let Some(sample) = sample_opt else {
+        return Ok(None);
+    };
+
+    let media_buf = unsafe {
+        sample
+            .ConvertToContiguousBuffer()
+            .map_err(mf_err("ConvertToContiguousBuffer"))?
+    };
+
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let mut cur_len: u32 = 0;
+    unsafe {
+        media_buf
+            .Lock(&mut ptr, None, Some(&mut cur_len))
+            .map_err(mf_err("IMFMediaBuffer::Lock"))?;
+    }
+    let data_vec = if !ptr.is_null() && cur_len > 0 {
+        unsafe { std::slice::from_raw_parts(ptr, cur_len as usize).to_vec() }
+    } else {
+        Vec::new()
+    };
+    unsafe {
+        let _ = media_buf.Unlock();
+    }
+
+    if data_vec.is_empty() {
+        return Ok(None);
+    }
+
+    let pts_us = unsafe { sample.GetSampleTime().unwrap_or(0) } / 10;
+    let dur_us = {
+        let hns = unsafe { sample.GetSampleDuration().unwrap_or(0) };
+        if hns > 0 {
+            (hns / 10).max(1) as u32
+        } else {
+            default_dur_us
+        }
+    };
+
+    // Lesson #1: Explicit keyframe flag directly from MF hardware encoder + IDR NAL verification.
+    let clean_point = unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) } != 0;
+    let is_keyframe = clean_point || bitstream_contains_idr(codec, &data_vec);
+    let format = match codec {
+        VideoCodec::H264 | VideoCodec::Hevc => BitstreamFormat::AnnexB,
+        VideoCodec::Av1 => BitstreamFormat::Raw,
+    };
+
+    Ok(Some(EncodedPacket {
+        track_id: 0,
+        media: MediaKind::Video,
+        pts_us,
+        dts_us: pts_us,
+        duration_us: dur_us,
+        is_keyframe,
+        format,
+        data: Bytes::from(data_vec),
+    }))
+}
+
+fn bitstream_contains_idr(codec: VideoCodec, data: &[u8]) -> bool {
+    match codec {
+        VideoCodec::H264 => split_annex_b_nals(data)
+            .iter()
+            .any(|nal| !nal.is_empty() && (nal[0] & 0x1F) == 5),
+        VideoCodec::Hevc => split_annex_b_nals(data).iter().any(|nal| {
+            if nal.len() < 2 {
+                return false;
+            }
+            let t = (nal[0] >> 1) & 0x3F;
+            t == 19 || t == 20 || t == 21
+        }),
+        VideoCodec::Av1 => false,
+    }
+}
+
+fn extract_param_sets_into_config(codec: VideoCodec, data: &[u8], cfg: &mut VideoTrackConfig) {
+    for nal in split_annex_b_nals(data) {
+        if nal.is_empty() {
+            continue;
+        }
+        match codec {
+            VideoCodec::H264 => {
+                let t = nal[0] & 0x1F;
+                if t == 7 && cfg.sps.is_empty() {
+                    cfg.sps.push(nal.to_vec());
+                } else if t == 8 && cfg.pps.is_empty() {
+                    cfg.pps.push(nal.to_vec());
+                }
+            }
+            VideoCodec::Hevc if nal.len() >= 2 => {
+                let t = (nal[0] >> 1) & 0x3F;
+                if t == 32 && cfg.vps.is_empty() {
+                    cfg.vps.push(nal.to_vec());
+                } else if t == 33 && cfg.sps.is_empty() {
+                    cfg.sps.push(nal.to_vec());
+                } else if t == 34 && cfg.pps.is_empty() {
+                    cfg.pps.push(nal.to_vec());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn set_codec_u32(api: &ICodecAPI, key: &GUID, val: u32) {
+    let v = VARIANT::from(val);
+    let _ = unsafe { api.SetValue(key, &v) };
+}
+
+fn set_codec_bool(api: &ICodecAPI, key: &GUID, val: bool) {
+    let v = VARIANT::from(val);
+    let _ = unsafe { api.SetValue(key, &v) };
+}
+
+fn pack_u32_pair(high: u32, low: u32) -> u64 {
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+fn mf_err(ctx: &'static str) -> impl FnOnce(windows::core::Error) -> EncodeError {
+    move |e| EncodeError::EncodeFailed(format!("{ctx}: {e}"))
+}

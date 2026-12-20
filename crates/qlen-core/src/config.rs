@@ -86,10 +86,21 @@ impl Default for HotkeyConfig {
         Self {
             save_replay: "Alt+F10".to_string(),
             toggle_record: "Alt+F9".to_string(),
-            add_bookmark: "Alt+F8".to_string(),
+            add_bookmark: "Alt+M".to_string(),
             combat_modifier_tolerance: true,
         }
     }
+}
+
+/// Replay buffer backing storage (Stage 1 #3: RAM default with 0 SSD wear, optional bounded disk ring).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "backend", rename_all = "snake_case")]
+pub enum ReplayStorageMode {
+    #[default]
+    Ram,
+    Disk {
+        max_mb: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +110,8 @@ pub struct AppConfig {
     pub instant_replay_enabled: bool,
     pub replay_duration_secs: u32,
     pub replay_max_ram_mb: u32,
+    #[serde(default)]
+    pub replay_storage: ReplayStorageMode,
     pub video_codec: VideoCodec,
     pub fps: u32,
     pub video_bitrate_kbps: u32,
@@ -120,6 +133,7 @@ impl Default for AppConfig {
             instant_replay_enabled: true,
             replay_duration_secs: 120,
             replay_max_ram_mb: 160,
+            replay_storage: ReplayStorageMode::Ram,
             video_codec: VideoCodec::H264,
             fps: 60,
             video_bitrate_kbps: 16_000,

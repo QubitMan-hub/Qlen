@@ -40,5 +40,7 @@ jobs:
       - name: Run workspace unit & integration tests
         run: cargo test --workspace --all-targets
 
-      - name: Run daemon core selftest
-        run: cargo run --bin qlen-daemon -- selftest
+      - name: Run daemon core selftest & CLI smoke
+        run: |
+          cargo run --bin qlen-daemon -- selftest
+          cargo run --bin qlen -- help

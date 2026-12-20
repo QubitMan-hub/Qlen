@@ -1,0 +1,58 @@
+/* Qlen Design System Tokens (Obsidian / Snow / Vermilion)
+ * Authoritative palette for qlen-ui-shell, overlay HUD, and web/docs surfaces.
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* Surfaces (Matte Obsidian Elevation Scale) */
+  --qlen-bg-canvas: #0B0C10;        /* Window backdrop / video letterbox */
+  --qlen-bg-surface: #111318;       /* Primary panels, sidebar, library grid */
+  --qlen-bg-elevated: #171A21;      /* Cards, popovers, dropdowns, floating HUD */
+  --qlen-bg-hover: #1E222B;         /* Hover state on interactive surfaces */
+  --qlen-bg-active: #252A36;        /* Pressed / selected state */
+
+  /* Hairline Borders & Rim Highlights */
+  --qlen-border-subtle: rgba(255, 255, 255, 0.06);
+  --qlen-border-default: rgba(255, 255, 255, 0.10);
+  --qlen-border-strong: rgba(255, 255, 255, 0.18);
+  --qlen-rim-top: rgba(255, 255, 255, 0.16);
+
+  /* Text / Foreground Hierarchy */
+  --qlen-text-primary: #F4F4F5;     /* Crisp snow white (primary labels, headings) */
+  --qlen-text-secondary: #A1A1AA;   /* Cool neutral gray (metadata, captions) */
+  --qlen-text-muted: #71717A;       /* Hints, keyboard shortcuts, disabled copy */
+
+  /* Brand & Semantic Accents */
+  --qlen-accent: #FF3B30;           /* Vermilion Signal Red (Record, primary CTA, active trim) */
+  --qlen-accent-hover: #FF5147;
+  --qlen-accent-soft: rgba(255, 59, 48, 0.14);
+  --qlen-accent-ring: rgba(255, 59, 48, 0.40);
+
+  --qlen-status-armed: #F59E0B;     /* Warm Amber (Replay buffer armed / ready) */
+  --qlen-status-armed-soft: rgba(245, 158, 11, 0.14);
+
+  --qlen-status-saved: #22C55E;     /* Calm Emerald (Clip saved / copied to clipboard) */
+  --qlen-status-saved-soft: rgba(34, 197, 94, 0.14);
+
+  --qlen-status-idle: #A1A1AA;
+
+  /* Typography */
+  --qlen-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", Inter, Roboto, sans-serif;
+  --qlen-font-mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+
+  /* Radii (Swiss / Hardware Precision) */
+  --qlen-radius-sm: 6px;
+  --qlen-radius-md: 10px;
+  --qlen-radius-lg: 14px;
+  --qlen-radius-pill: 9999px;
+
+  /* Shadows */
+  --qlen-shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--qlen-border-default);
+  --qlen-shadow-hud: 0 8px 24px rgba(0, 0, 0, 0.65), inset 0 1px 0 var(--qlen-rim-top);
+
+  /* Motion */
+  --qlen-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --qlen-dur-fast: 120ms;
+  --qlen-dur-med: 200ms;
+}

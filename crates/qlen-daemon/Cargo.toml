@@ -8,10 +8,32 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[[bin]]
+name = "qlen-daemon"
+path = "src/main.rs"
+
+[[bin]]
+name = "qlen"
+path = "src/bin/qlen.rs"
+
 [dependencies]
 bytes.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 qlen-capture.workspace = true
 qlen-core.workspace = true
 qlen-encode.workspace = true
+qlen-export.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }

@@ -169,13 +169,9 @@ pub fn write_fast_start_mp4_to_path(
 
     let report = {
         let file = File::create(&tmp_path)?;
-        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
         let report = write_fast_start_mp4(&mut writer, video_cfg, audio_cfgs, packets)?;
         writer.flush()?;
-        writer
-            .into_inner()
-            .map_err(|e| CoreError::Io(e.into_error()))?
-            .sync_all()?;
         report
     };
 

@@ -41,6 +41,7 @@ tempfile = "3.19"
 qlen-core = { path = "crates/qlen-core" }
 qlen-capture = { path = "crates/qlen-capture" }
 qlen-encode = { path = "crates/qlen-encode" }
+qlen-export = { path = "crates/qlen-export" }
 
 [profile.release]
 opt-level = 3

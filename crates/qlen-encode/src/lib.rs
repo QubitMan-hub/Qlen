@@ -1,5 +1,8 @@
 use qlen_capture::CapturedFrame;
 use qlen_core::{EncodedPacket, HdrMode, VideoCodec, VideoTrackConfig};
+#[cfg(target_os = "windows")]
+pub mod win;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -116,7 +119,14 @@ impl EncodeBackend for StubEncodeBackend {
 }
 
 pub fn default_backend() -> Box<dyn EncodeBackend> {
-    Box::new(StubEncodeBackend)
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(win::WinEncodeBackend)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Box::new(StubEncodeBackend)
+    }
 }
 
 #[cfg(test)]

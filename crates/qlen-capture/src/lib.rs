@@ -1,3 +1,6 @@
+#[cfg(target_os = "windows")]
+pub mod win;
+
 use std::any::Any;
 use std::sync::Arc;
 
@@ -240,7 +243,14 @@ impl CaptureBackend for StubCaptureBackend {
 
 /// Returns the default native capture backend for the current OS.
 pub fn default_backend() -> Box<dyn CaptureBackend> {
-    Box::new(StubCaptureBackend)
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(win::WinCaptureBackend)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Box::new(StubCaptureBackend)
+    }
 }
 
 #[cfg(test)]

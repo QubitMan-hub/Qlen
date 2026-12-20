@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="qlen-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1A1D24" />
+      <stop offset="55%" stop-color="#111318" />
+      <stop offset="100%" stop-color="#0B0C10" />
+    </linearGradient>
+    <linearGradient id="qlen-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.20" />
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03" />
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#qlen-bg)" stroke="url(#qlen-rim)" stroke-width="4" />
+  <circle cx="242" cy="242" r="132" fill="none" stroke="#F4F4F5" stroke-width="64" />
+  <rect x="254" y="306" width="168" height="64" rx="32" transform="rotate(45 338 338)" fill="#FF3B30" />
+</svg>

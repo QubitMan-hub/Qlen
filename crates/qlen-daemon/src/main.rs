@@ -1,14 +1,11 @@
 use std::env;
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::sync::Arc;
 
-use bytes::Bytes;
-use qlen_capture::default_backend as default_capture_backend;
-use qlen_core::{
-    inspect_mp4, write_fast_start_mp4, AppConfig, BitstreamFormat, EncodedPacket,
-    EncodedPacketRing, MediaKind, VideoTrackConfig,
-};
-use qlen_encode::default_backend as default_encode_backend;
+use qlen_core::{repair_fmp4_in_place, AppConfig};
+use qlen_daemon::ipc::{default_ipc_discovery_path, DaemonRuntime, IpcServer};
+use qlen_daemon::selftest::{run_probe, run_selftest_core, run_selftest_live};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -24,20 +21,67 @@ fn main() -> ExitCode {
     let cmd = args.first().map(String::as_str).unwrap_or("status");
 
     match cmd {
+        "serve" => cmd_serve(),
         "status" => cmd_status(),
-        "probe" => cmd_probe(),
-        "selftest" => cmd_selftest(),
+        "probe" => run_probe(),
+        "repair" => cmd_repair(&args[1..]),
+        "selftest" => {
+            if args.iter().any(|a| a == "--live") {
+                run_selftest_live(&args[1..])
+            } else {
+                run_selftest_core()
+            }
+        }
         "--help" | "-h" | "help" => {
             println!("qlen-daemon {}", env!("CARGO_PKG_VERSION"));
-            println!("Usage: qlen-daemon <status|probe|selftest>");
+            println!("Usage:");
+            println!("  qlen-daemon serve");
+            println!("  qlen-daemon status");
+            println!("  qlen-daemon probe");
+            println!("  qlen-daemon repair <file.mp4>");
+            println!("  qlen-daemon selftest [--live] [--secs N] [--codec h264|hevc|av1] [--window HWND] [--out FILE]");
             ExitCode::SUCCESS
         }
         other => {
             eprintln!("Unknown subcommand: {other}");
-            eprintln!("Usage: qlen-daemon <status|probe|selftest>");
             ExitCode::FAILURE
         }
     }
+}
+
+fn cmd_serve() -> ExitCode {
+    let cfg = AppConfig::default();
+    let runtime = Arc::new(DaemonRuntime::new(cfg.clone()));
+
+    // Startup crash recovery: repair any unfinalized fMP4 in output_dir in place (Stage 1 #1).
+    if let Some(ref out_dir) = cfg.output_dir {
+        let repaired = runtime.repair_unfinalized_in_dir(out_dir);
+        if repaired > 0 {
+            info!(repaired, "Startup crash-recovery completed");
+        }
+    }
+
+    let disc_path = default_ipc_discovery_path();
+    let server = match IpcServer::bind(disc_path.clone(), Arc::clone(&runtime)) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Failed to start loopback IPC server: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    info!(
+        port = server.endpoint.port,
+        discovery = %disc_path.display(),
+        "Qlen headless daemon listening on 127.0.0.1"
+    );
+
+    if let Err(err) = server.run_until_shutdown() {
+        eprintln!("IPC server terminated with error: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    ExitCode::SUCCESS
 }
 
 fn cmd_status() -> ExitCode {
@@ -52,106 +96,27 @@ fn cmd_status() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_probe() -> ExitCode {
-    let cap = default_capture_backend();
-    let enc = default_encode_backend();
-
-    println!("OS: {} ({})", std::env::consts::OS, std::env::consts::ARCH);
-    println!("Capture backend: {}", cap.name());
-
-    match cap.enumerate_monitors() {
-        Ok(monitors) => {
-            println!("Monitors ({}):", monitors.len());
-            for m in monitors {
-                println!(
-                    "  - {} [{}x{} @ {} Hz, primary={}, hdr={}]",
-                    m.name, m.width, m.height, m.refresh_hz, m.is_primary, m.is_hdr
-                );
-            }
-        }
-        Err(err) => println!("Monitors: unavailable ({err})"),
-    }
-
-    match enc.probe_capabilities() {
-        Ok(caps) => {
-            println!("Encoders ({}):", caps.len());
-            for c in caps {
-                println!(
-                    "  - {:?}: {} (hw={}, zero_copy={}, hdr10={})",
-                    c.codec,
-                    c.display_name,
-                    c.hardware_accelerated,
-                    c.zero_copy_gpu,
-                    c.supports_hdr10
-                );
-            }
-        }
-        Err(err) => println!("Encoders: unavailable ({err})"),
-    }
-
-    ExitCode::SUCCESS
-}
-
-fn cmd_selftest() -> ExitCode {
-    // Platform-agnostic core pipeline verification (ring buffer + fast-start MP4 mux latency).
-    let mut ring = EncodedPacketRing::new(120, 160);
-    let idr: Vec<u8> = vec![
-        0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x29, 0xAC, 0xD9, 0x00, 0x00, 0x00, 0x01, 0x68,
-        0xEE, 0x3C, 0xB0, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xA0,
-    ];
-    let p_frame: Vec<u8> = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x24, 0x6C];
-
-    // Simulate 10 seconds of 60 fps encoded packets (~600 frames).
-    for i in 0..600i64 {
-        let is_kf = i % 120 == 0;
-        let pts_us = i * 16_667;
-        ring.push(EncodedPacket {
-            track_id: 0,
-            media: MediaKind::Video,
-            pts_us,
-            dts_us: pts_us,
-            duration_us: 16_667,
-            is_keyframe: is_kf,
-            format: BitstreamFormat::AnnexB,
-            data: Bytes::from(if is_kf { idr.clone() } else { p_frame.clone() }),
-        });
-    }
-
-    let t0 = Instant::now();
-    let snap = match ring.snapshot_replay(Some(5)) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("selftest failed on snapshot: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let vcfg = VideoTrackConfig::new_h264(1920, 1080, 60, 1);
-    let mut out = Vec::new();
-    let report = match write_fast_start_mp4(&mut out, &vcfg, &[], &snap.packets) {
-        Ok(r) => r,
-        Err(err) => {
-            eprintln!("selftest failed on mux: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    let info = match inspect_mp4(&out) {
-        Ok(i) => i,
-        Err(err) => {
-            eprintln!("selftest failed on inspect: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    if !info.fast_start || info.first_video_sync_sample != Some(1) {
-        eprintln!("selftest invariant violation: {info:?}");
+fn cmd_repair(args: &[String]) -> ExitCode {
+    let Some(path_str) = args.first() else {
+        eprintln!("Usage: qlen-daemon repair <file.mp4>");
         return ExitCode::FAILURE;
+    };
+    let path = PathBuf::from(path_str);
+    match repair_fmp4_in_place(&path) {
+        Ok(rep) => {
+            println!(
+                "Repaired {}: modified={}, fragments={}, truncated={} bytes, duration={} ms",
+                path.display(),
+                rep.was_modified,
+                rep.valid_fragments,
+                rep.truncated_bytes,
+                rep.duration_ms
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("Repair failed: {err}");
+            ExitCode::FAILURE
+        }
     }
-
-    println!(
-        "PASS core selftest: {} samples ({} KFs), {} ms duration, {} bytes muxed in {:.2} ms (fast_start=true, sample1=IDR)",
-        report.video_samples, report.video_keyframes, report.duration_ms, report.bytes_written, elapsed_ms
-    );
-    ExitCode::SUCCESS
 }

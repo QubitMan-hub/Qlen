@@ -19,4 +19,6 @@ Successor to [ZergVOD](https://github.com/QubitMan-hub/ZergVOD) (an Albion Onlin
 
 - [Market & User Pain-Point Research](docs/MARKET_RESEARCH.md): Findings across Reddit (`r/pcmasterrace`, `r/obs`, `r/linux_gaming`, `r/macgaming`, `r/macapps`, `r/opensource`) and Hacker News.
 - [Architecture & ZergVOD Battle-Tested Lessons](docs/ARCHITECTURE_AND_LESSONS.md): Cross-platform zero-copy Rust design plus every real-world bug and hardware quirk learned across 41 releases of ZergVOD.
+- [Competitive Adoptions & Staged Spec](docs/COMPETITIVE_ADOPTIONS.md): Staged engineering adoptions (crash-safe fMP4 + in-place repair, `.qlen.json` sidecar, hybrid RAM/disk replay ring, isolated capture, scriptable CLI).
+- [Design System](docs/DESIGN.md): Minimal UI visual language, typography, color tokens, and icon kit.
 - [Session Kickoff Prompt](docs/KICKOFF_PROMPT.md): Master kickoff specification used to bootstrap development.
