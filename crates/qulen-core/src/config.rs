@@ -1,0 +1,298 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+use crate::codec::{HdrMode, VideoCodec};
+use crate::error::CoreResult;
+
+/// Current configuration schema version (Lesson #21: corrupt configs reset directly to this).
+pub const CURRENT_CONFIG_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum CaptureTargetConfig {
+    #[default]
+    AutoActiveGame,
+    PrimaryMonitor,
+    Monitor {
+        id: String,
+    },
+    Window {
+        title_hint: String,
+    },
+    Region {
+        monitor_id: String,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MicInputMode {
+    /// Capture default microphone unless it shares a Bluetooth HFP endpoint with playback.
+    #[default]
+    AutoSafe,
+    /// Capture a specific named/ID device.
+    Specific(String),
+    /// Disable microphone capture completely (Lesson #16: preserves Bluetooth A2DP Hi-Fi).
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioConfig {
+    pub capture_game_track: bool,
+    pub capture_comms_track: bool,
+    pub capture_system_mix: bool,
+    pub mic_mode: MicInputMode,
+    pub mic_gate_enabled: bool,
+    pub mix_limiter_enabled: bool,
+    pub xlr_auto_center: bool,
+    pub sample_rate_hz: u32,
+    pub bitrate_kbps: u32,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            capture_game_track: true,
+            capture_comms_track: true,
+            capture_system_mix: true,
+            mic_mode: MicInputMode::AutoSafe,
+            mic_gate_enabled: true,
+            mix_limiter_enabled: true,
+            xlr_auto_center: true,
+            sample_rate_hz: 48_000,
+            bitrate_kbps: 192,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyConfig {
+    pub save_replay: String,
+    pub toggle_record: String,
+    pub add_bookmark: String,
+    pub combat_modifier_tolerance: bool,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            save_replay: "Alt+F10".to_string(),
+            toggle_record: "Alt+F9".to_string(),
+            add_bookmark: "Alt+F8".to_string(),
+            combat_modifier_tolerance: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub version: u32,
+    /// Lesson #19: Instant Replay is ON by default (0% CPU when idle/no target active).
+    pub instant_replay_enabled: bool,
+    pub replay_duration_secs: u32,
+    pub replay_max_ram_mb: u32,
+    pub video_codec: VideoCodec,
+    pub fps: u32,
+    pub video_bitrate_kbps: u32,
+    pub keyframe_interval_secs: u32,
+    pub hdr_mode: HdrMode,
+    pub show_hud_pill: bool,
+    pub capture_cursor: bool,
+    pub capture_target: CaptureTargetConfig,
+    pub output_dir: Option<PathBuf>,
+    pub retention_max_gb: u32,
+    pub audio: AudioConfig,
+    pub hotkeys: HotkeyConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            version: CURRENT_CONFIG_VERSION,
+            instant_replay_enabled: true,
+            replay_duration_secs: 120,
+            replay_max_ram_mb: 160,
+            video_codec: VideoCodec::H264,
+            fps: 60,
+            video_bitrate_kbps: 16_000,
+            keyframe_interval_secs: 2,
+            hdr_mode: HdrMode::ToneMapSdr,
+            show_hud_pill: true,
+            capture_cursor: true,
+            capture_target: CaptureTargetConfig::default(),
+            output_dir: None,
+            retention_max_gb: 50,
+            audio: AudioConfig::default(),
+            hotkeys: HotkeyConfig::default(),
+        }
+    }
+}
+
+/// Outcome of loading configuration from disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigLoadOutcome {
+    Loaded(AppConfig),
+    CreatedDefault(AppConfig),
+    ResetFromCorrupt { config: AppConfig, reason: String },
+}
+
+impl ConfigLoadOutcome {
+    pub fn into_config(self) -> AppConfig {
+        match self {
+            Self::Loaded(c)
+            | Self::CreatedDefault(c)
+            | Self::ResetFromCorrupt { config: c, .. } => c,
+        }
+    }
+}
+
+/// Loads `AppConfig` atomically, resetting corrupt files cleanly to `CURRENT_CONFIG_VERSION`
+/// without executing legacy migrations (ZergVOD Lesson #21).
+pub fn load_or_init_config(path: &Path) -> CoreResult<ConfigLoadOutcome> {
+    if !path.exists() {
+        let cfg = AppConfig::default();
+        save_config_atomic(path, &cfg)?;
+        return Ok(ConfigLoadOutcome::CreatedDefault(cfg));
+    }
+
+    let raw = fs::read_to_string(path)?;
+    match serde_json::from_str::<AppConfig>(&raw) {
+        Ok(mut cfg) => {
+            if cfg.version == 0 || cfg.version > CURRENT_CONFIG_VERSION {
+                warn!(
+                    found_version = cfg.version,
+                    current = CURRENT_CONFIG_VERSION,
+                    "Unexpected config version; clamping to current schema"
+                );
+                cfg.version = CURRENT_CONFIG_VERSION;
+            }
+            sanitize_config(&mut cfg);
+            Ok(ConfigLoadOutcome::Loaded(cfg))
+        }
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                error = %err,
+                "Config JSON corrupt; resetting cleanly to CurrentVersion"
+            );
+            let cfg = AppConfig::default();
+            save_config_atomic(path, &cfg)?;
+            Ok(ConfigLoadOutcome::ResetFromCorrupt {
+                config: cfg,
+                reason: err.to_string(),
+            })
+        }
+    }
+}
+
+fn sanitize_config(cfg: &mut AppConfig) {
+    cfg.fps = cfg.fps.clamp(15, 240);
+    cfg.replay_duration_secs = cfg.replay_duration_secs.clamp(5, 600);
+    cfg.replay_max_ram_mb = cfg.replay_max_ram_mb.clamp(32, 2048);
+    cfg.video_bitrate_kbps = cfg.video_bitrate_kbps.clamp(1_000, 120_000);
+    cfg.keyframe_interval_secs = cfg.keyframe_interval_secs.clamp(1, 5);
+}
+
+/// Writes any JSON payload atomically via `<file>.tmp` + `sync_all()` + rename (Lesson #21).
+pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> CoreResult<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let bytes = serde_json::to_vec_pretty(value)?;
+    atomic_write_bytes(path, &bytes)
+}
+
+/// Writes raw bytes atomically via a sibling `.tmp` file, fsync, and rename.
+pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> CoreResult<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let tmp_path = tmp_path_for(path);
+    {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+
+    // On Windows `fs::rename` replaces existing destination on modern Rust/Win10+,
+    // and we fall back to remove+rename if needed.
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        if path.exists() {
+            let _ = fs::remove_file(path);
+            fs::rename(&tmp_path, path)?;
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+    }
+    Ok(())
+}
+
+pub fn save_config_atomic(path: &Path, cfg: &AppConfig) -> CoreResult<()> {
+    atomic_write_json(path, cfg)
+}
+
+fn tmp_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn creates_default_config_with_instant_replay_and_h264() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.json");
+
+        let outcome = load_or_init_config(&path).expect("init config");
+        match outcome {
+            ConfigLoadOutcome::CreatedDefault(cfg) => {
+                assert_eq!(cfg.version, CURRENT_CONFIG_VERSION);
+                assert!(cfg.instant_replay_enabled);
+                assert_eq!(cfg.video_codec, VideoCodec::H264);
+                assert_eq!(cfg.hdr_mode, HdrMode::ToneMapSdr);
+            }
+            other => panic!("expected CreatedDefault, got {other:?}"),
+        }
+        assert!(path.exists());
+        assert!(!tmp_path_for(&path).exists());
+    }
+
+    #[test]
+    fn corrupt_json_resets_cleanly_to_current_version() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.json");
+        fs::write(&path, "{ not valid json !!!").expect("write corrupt");
+
+        let outcome = load_or_init_config(&path).expect("recover config");
+        match outcome {
+            ConfigLoadOutcome::ResetFromCorrupt { config, .. } => {
+                assert_eq!(config.version, CURRENT_CONFIG_VERSION);
+                assert!(config.instant_replay_enabled);
+            }
+            other => panic!("expected ResetFromCorrupt, got {other:?}"),
+        }
+
+        // Subsequent load must succeed cleanly.
+        let second = load_or_init_config(&path).expect("reload");
+        assert!(matches!(second, ConfigLoadOutcome::Loaded(_)));
+    }
+}

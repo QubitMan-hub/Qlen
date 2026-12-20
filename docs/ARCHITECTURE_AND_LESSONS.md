@@ -10,9 +10,9 @@ This document combines:
 
 ZergVOD (C#/.NET Framework 4.x) achieved ~595 KB exe, 0% idle CPU, ~5 MB idle RAM, and ~4.5% active CPU / ~240 MB active RAM by spawning an external `ffmpeg.exe` subprocess fed by 5 Windows named pipes.
 
-**VeloCap eliminates the FFmpeg subprocess bottleneck entirely for live capture & replay:**
+**Qulen eliminates the FFmpeg subprocess bottleneck entirely for live capture & replay:**
 
-| Layer | ZergVOD (v4.1.0) | VeloCap Target (Rust Native) |
+| Layer | ZergVOD (v4.1.0) | Qulen Target (Rust Native) |
 |---|---|---|
 | **Core binary** | Windows-only C# + external 100 MB FFmpeg | Native Rust binary per OS (Win/Mac/Linux), **zero external FFmpeg needed to record/replay/trim** |
 | **Video capture** | `ffmpeg.exe` (`gfxcapture`) | **In-process native OS GPU handles:** WGC `ID3D11Texture2D` (Win), `ScreenCaptureKit` `IOSurface` (macOS), PipeWire `DMA-BUF` + optional KMS helper (Linux) |
@@ -29,16 +29,16 @@ ZergVOD (C#/.NET Framework 4.x) achieved ~595 KB exe, 0% idle CPU, ~5 MB idle RA
 ## 2. Clean Modular Workspace Structure (Organize From Commit #1)
 
 ```text
-VeloCap/
+Qulen/
   Cargo.toml                  # Rust workspace root
   crates/
-    velocap-core/             # Config, state machine, encoded RAM ring, MP4/fMP4 muxer, storage/retention, updater
-    velocap-capture/          # Platform traits + OS backends (win_wgc, mac_sck, linux_pipewire, linux_kms)
-    velocap-encode/           # Zero-copy GPU encoders (win_mf/nvenc/qsv/amf, mac_vt, linux_vaapi/nvenc) + HDR tonemap shader
-    velocap-audio/            # WASAPI / CoreAudio+SCK / PipeWire capture, resampler, channel-mask downmix, MicGate, soft-knee limiter
-    velocap-export/           # Lossless trimmer, smart bitrate planner, 10MB/50MB/500MB compressor, YouTube helper
-    velocap-hotkey/           # Cross-platform global hotkeys (combat-modifier tolerant + conflict fallback)
-    velocap-daemon/           # Headless native tray/menubar daemon + local loopback API + CLI/self-test runner
+    qulen-core/             # Config, state machine, encoded RAM ring, MP4/fMP4 muxer, storage/retention, updater
+    qulen-capture/          # Platform traits + OS backends (win_wgc, mac_sck, linux_pipewire, linux_kms)
+    qulen-encode/           # Zero-copy GPU encoders (win_mf/nvenc/qsv/amf, mac_vt, linux_vaapi/nvenc) + HDR tonemap shader
+    qulen-audio/            # WASAPI / CoreAudio+SCK / PipeWire capture, resampler, channel-mask downmix, MicGate, soft-knee limiter
+    qulen-export/           # Lossless trimmer, smart bitrate planner, 10MB/50MB/500MB compressor, YouTube helper
+    qulen-hotkey/           # Cross-platform global hotkeys (combat-modifier tolerant + conflict fallback)
+    qulen-daemon/           # Headless native tray/menubar daemon + local loopback API + CLI/self-test runner
   ui/                         # Minimal, ultra-clean Library/Player/Settings UI (loaded ONLY when window is open -> 0 MB UI RAM when closed!)
   docs/                       # Research, architecture, user guide
   .github/workflows/          # Cross-platform CI (Windows, macOS arm64/x64, Linux) + signed/checksummed releases
@@ -53,7 +53,7 @@ VeloCap/
 
 ---
 
-## 3. Battle-Tested Lessons from ZergVOD (Build Into VeloCap From Day 1)
+## 3. Battle-Tested Lessons from ZergVOD (Build Into Qulen From Day 1)
 
 Every single item below was a REAL bug caught and fixed in ZergVOD production across 41 releases. Never repeat any of them:
 

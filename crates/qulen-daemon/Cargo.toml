@@ -1,0 +1,17 @@
+[package]
+name = "qulen-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+qulen-capture.workspace = true
+qulen-core.workspace = true
+qulen-encode.workspace = true
