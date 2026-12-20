@@ -164,7 +164,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "qulen-audio"
+name = "qlen-audio"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -172,15 +172,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "qulen-capture"
+name = "qlen-capture"
 version = "0.1.0"
 dependencies = [
- "qulen-core",
+ "qlen-core",
  "thiserror",
 ]
 
 [[package]]
-name = "qulen-core"
+name = "qlen-core"
 version = "0.1.0"
 dependencies = [
  "bytes",
@@ -193,30 +193,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "qulen-daemon"
+name = "qlen-daemon"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "qulen-capture",
- "qulen-core",
- "qulen-encode",
+ "qlen-capture",
+ "qlen-core",
+ "qlen-encode",
  "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
-name = "qulen-encode"
+name = "qlen-encode"
 version = "0.1.0"
 dependencies = [
- "qulen-capture",
- "qulen-core",
+ "qlen-capture",
+ "qlen-core",
  "serde",
  "thiserror",
  "tracing",
 ]
 
 [[package]]
-name = "qulen-export"
+name = "qlen-export"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -224,7 +224,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "qulen-hotkey"
+name = "qlen-hotkey"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -232,7 +232,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "qulen-ui-shell"
+name = "qlen-ui-shell"
 version = "0.1.0"
 
 [[package]]

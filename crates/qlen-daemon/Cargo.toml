@@ -1,5 +1,5 @@
 [package]
-name = "qulen-daemon"
+name = "qlen-daemon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,6 @@ workspace = true
 bytes.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-qulen-capture.workspace = true
-qulen-core.workspace = true
-qulen-encode.workspace = true
+qlen-capture.workspace = true
+qlen-core.workspace = true
+qlen-encode.workspace = true

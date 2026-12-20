@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use qulen_core::{ColorSpace, PixelFormat};
+use qlen_core::{ColorSpace, PixelFormat};
 use thiserror::Error;
 
 /// Capture backend errors.

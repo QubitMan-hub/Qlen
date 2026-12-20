@@ -1,5 +1,5 @@
-use qulen_capture::CapturedFrame;
-use qulen_core::{EncodedPacket, HdrMode, VideoCodec, VideoTrackConfig};
+use qlen_capture::CapturedFrame;
+use qlen_core::{EncodedPacket, HdrMode, VideoCodec, VideoTrackConfig};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

@@ -1,5 +1,5 @@
 [package]
-name = "qulen-ui-shell"
+name = "qlen-ui-shell"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,5 +1,5 @@
 [package]
-name = "qulen-export"
+name = "qlen-encode"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,3 +11,6 @@ workspace = true
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
+qlen-capture.workspace = true
+qlen-core.workspace = true

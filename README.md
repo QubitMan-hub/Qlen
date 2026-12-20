@@ -1,4 +1,4 @@
-# Qulen
+# Qlen
 
 A next-generation, cross-platform (**Windows 10/11**, **macOS 13+**, **Linux Wayland & X11**) everyday screen and game recorder built to be **bloat-free, ultra-lightweight, zero-copy fast, minimal, and production-ready from day one**.
 

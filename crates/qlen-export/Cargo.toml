@@ -1,5 +1,5 @@
 [package]
-name = "qulen-audio"
+name = "qlen-export"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

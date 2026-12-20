@@ -3,12 +3,12 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use bytes::Bytes;
-use qulen_capture::default_backend as default_capture_backend;
-use qulen_core::{
+use qlen_capture::default_backend as default_capture_backend;
+use qlen_core::{
     inspect_mp4, write_fast_start_mp4, AppConfig, BitstreamFormat, EncodedPacket,
     EncodedPacketRing, MediaKind, VideoTrackConfig,
 };
-use qulen_encode::default_backend as default_encode_backend;
+use qlen_encode::default_backend as default_encode_backend;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -28,13 +28,13 @@ fn main() -> ExitCode {
         "probe" => cmd_probe(),
         "selftest" => cmd_selftest(),
         "--help" | "-h" | "help" => {
-            println!("qulen-daemon {}", env!("CARGO_PKG_VERSION"));
-            println!("Usage: qulen-daemon <status|probe|selftest>");
+            println!("qlen-daemon {}", env!("CARGO_PKG_VERSION"));
+            println!("Usage: qlen-daemon <status|probe|selftest>");
             ExitCode::SUCCESS
         }
         other => {
             eprintln!("Unknown subcommand: {other}");
-            eprintln!("Usage: qulen-daemon <status|probe|selftest>");
+            eprintln!("Usage: qlen-daemon <status|probe|selftest>");
             ExitCode::FAILURE
         }
     }
@@ -47,7 +47,7 @@ fn cmd_status() -> ExitCode {
         arch = std::env::consts::ARCH,
         codec = cfg.video_codec.as_str(),
         instant_replay = cfg.instant_replay_enabled,
-        "Qulen daemon ready"
+        "Qlen daemon ready"
     );
     ExitCode::SUCCESS
 }

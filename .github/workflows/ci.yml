@@ -41,4 +41,4 @@ jobs:
         run: cargo test --workspace --all-targets
 
       - name: Run daemon core selftest
-        run: cargo run --bin qulen-daemon -- selftest
+        run: cargo run --bin qlen-daemon -- selftest

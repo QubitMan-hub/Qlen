@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-/// Core errors returned by platform-agnostic Qulen engine components.
+/// Core errors returned by platform-agnostic Qlen engine components.
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("I/O error: {0}")]

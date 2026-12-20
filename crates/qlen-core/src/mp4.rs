@@ -557,7 +557,7 @@ fn build_video_trak(
 
     let mut mdia_p = Vec::new();
     mdia_p.extend_from_slice(&build_mdhd(VIDEO_TIMESCALE, total_ticks));
-    mdia_p.extend_from_slice(&build_hdlr(b"vide", "Qulen Video"));
+    mdia_p.extend_from_slice(&build_hdlr(b"vide", "Qlen Video"));
 
     let mut minf_p = Vec::new();
     // vmhd
