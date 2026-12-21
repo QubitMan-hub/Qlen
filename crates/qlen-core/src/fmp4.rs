@@ -170,8 +170,17 @@ impl Fmp4Writer {
                 u64::from(pkt.duration_us)
             };
             let dur_ticks = if dur_us > 0 {
-                ((u128::from(dur_us) * u128::from(TIMESCALE) + 500_000u128) / 1_000_000u128).max(1)
-                    as u32
+                let raw = ((u128::from(dur_us) * u128::from(TIMESCALE) + 500_000u128)
+                    / 1_000_000u128)
+                    .max(1) as u32;
+                // Snap normal OS/MFT wakeup jitter (<= 1.5x frame period) to exact CFR ticks so
+                // players, FFmpeg, and editors see exact 60/1 fps with zero DTS rounding collisions.
+                let nom = self.default_sample_ticks.max(1);
+                if raw <= nom.saturating_add(nom / 2) {
+                    nom
+                } else {
+                    raw
+                }
             } else {
                 self.default_sample_ticks
             };

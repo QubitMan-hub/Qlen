@@ -2007,7 +2007,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "qlen-core",
  "qlen-daemon",
@@ -2018,7 +2018,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-audio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "libc",
@@ -2036,7 +2036,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-capture"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cc",
  "libc",
@@ -2055,7 +2055,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "parking_lot",
@@ -2068,7 +2068,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-daemon"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "cc",
@@ -2092,7 +2092,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-encode"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "libc",
@@ -2108,7 +2108,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-export"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "cc",
@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-hotkey"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "parking_lot",
  "serde",
@@ -2134,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-kms-helper"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "serde",
@@ -2143,7 +2143,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-ui-shell"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "parking_lot",
  "qlen-core",

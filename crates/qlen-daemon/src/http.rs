@@ -32,6 +32,31 @@ const MAX_HEADER_LINES: usize = 64;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CONCURRENT_WORKERS: usize = 32;
+/// Cap open-ended `Range: bytes=start-` media responses to 4 MiB so large recordings
+/// never pin worker threads or hit TCP write timeouts while WebView2 pauses/buffers.
+const MAX_OPEN_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+
+const UI_INDEX_HTML: &str = include_str!("../../../ui/index.html");
+const UI_TOKENS_CSS: &str = include_str!("../../../ui/tokens.css");
+const UI_APP_CSS: &str = include_str!("../../../ui/app.css");
+const UI_APP_JS: &str = include_str!("../../../ui/app.js");
+
+/// Builds the self-contained zero-CDN HTML document with `ui/tokens.css` and `127.0.0.1` auth bootstrap.
+pub fn assemble_embedded_html(base_url: &str, token: &str, initial_view: &str) -> String {
+    let bootstrap = format!(
+        "window.__QLEN_API__ = {};",
+        serde_json::json!({
+            "baseUrl": base_url,
+            "token": token,
+            "initialView": initial_view,
+        })
+    );
+    UI_INDEX_HTML
+        .replace("/*__QLEN_TOKENS_CSS__*/", UI_TOKENS_CSS)
+        .replace("/*__QLEN_APP_CSS__*/", UI_APP_CSS)
+        .replace("/*__QLEN_BOOTSTRAP_JS__*/", &bootstrap)
+        .replace("/*__QLEN_APP_JS__*/", UI_APP_JS)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipListItem {
@@ -128,6 +153,7 @@ impl LoopbackHttpServer {
         let stop_c = Arc::clone(&stop_flag);
         let active_workers = Arc::new(AtomicUsize::new(0));
         let state = Arc::new(HttpState {
+            port,
             token,
             default_clips_dir: clips_dir,
             config_path,
@@ -201,6 +227,7 @@ impl Drop for LoopbackHttpServer {
 }
 
 struct HttpState {
+    port: u16,
     token: String,
     default_clips_dir: PathBuf,
     config_path: PathBuf,
@@ -394,6 +421,22 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
     let clips_dir = state.current_clips_dir();
 
     match (method, path) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            let initial_view = query
+                .and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("view=")))
+                .filter(|v| matches!(*v, "library" | "viewer" | "settings"))
+                .unwrap_or("library");
+            let base_url = format!("http://127.0.0.1:{}", state.port);
+            let html = assemble_embedded_html(&base_url, &state.token, initial_view);
+            let bytes = html.as_bytes();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            stream.write_all(header.as_bytes())?;
+            stream.write_all(bytes)?;
+            stream.flush()
+        }
         ("GET", "/api/status") => {
             let st = state.runtime.live_status();
             let cfg = state.config.lock().clone();
@@ -894,7 +937,10 @@ fn serve_media_range(
             } else if end_s.is_empty() {
                 start_s.parse::<u64>().ok().and_then(|start| {
                     if start < total_len {
-                        Some((start, total_len - 1))
+                        let max_end = start
+                            .saturating_add(MAX_OPEN_RANGE_CHUNK_BYTES.saturating_sub(1))
+                            .min(total_len - 1);
+                        Some((start, max_end))
                     } else {
                         None
                     }
@@ -1013,7 +1059,8 @@ fn scan_clips_dir(dir: &Path) -> Vec<ClipListItem> {
                 Vec::new(),
             ),
         };
-        let is_clip = file_name.contains("_clip") || (duration_ms > 0 && duration_ms <= 180_000);
+        let is_clip = file_name.contains("_clip")
+            || (!file_name.contains("_rec") && duration_ms > 0 && duration_ms <= 180_000);
         out.push(ClipListItem {
             file_name,
             title,
@@ -1362,6 +1409,27 @@ mod tests {
             "HEAD /media/demo.mp4?token=secret-tok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
         );
         assert!(head.starts_with("HTTP/1.1 200 OK"));
+
+        // 4. Same-origin UI HTML endpoint requires token and returns embedded app.
+        let unauth_ui = http_get(srv.port, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(unauth_ui.starts_with("HTTP/1.1 401"));
+        let auth_ui = http_get(
+            srv.port,
+            "GET /?token=secret-tok&view=library HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        assert!(auth_ui.starts_with("HTTP/1.1 200 OK"));
+        assert!(auth_ui.contains("text/html; charset=utf-8"));
+        assert!(auth_ui.contains(&format!("http://127.0.0.1:{}", srv.port)));
+
+        // 5. `_rec.mp4` recordings are classified as recordings (`is_clip = false`), not clips.
+        let rec_mp4 = dir.path().join("Qlen_12345_rec.mp4");
+        fs::copy(&mp4, &rec_mp4).expect("copy rec");
+        let scanned = scan_clips_dir(dir.path());
+        let rec_item = scanned
+            .iter()
+            .find(|c| c.file_name == "Qlen_12345_rec.mp4")
+            .expect("rec listed");
+        assert!(!rec_item.is_clip);
     }
 
     #[test]

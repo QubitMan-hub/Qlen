@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use qlen_core::{default_local_data_dir, load_or_init_config};
+pub use qlen_daemon::http::assemble_embedded_html;
 use qlen_daemon::http::LoopbackHttpServer;
 use qlen_daemon::ipc::{default_ipc_discovery_path, generate_session_token, DaemonEndpointInfo};
 use qlen_daemon::runner::{
@@ -20,28 +21,6 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::window::{Icon, WindowBuilder};
 use wry::{WebContext, WebViewBuilder};
-
-const INDEX_HTML: &str = include_str!("../../../ui/index.html");
-const TOKENS_CSS: &str = include_str!("../../../ui/tokens.css");
-const APP_CSS: &str = include_str!("../../../ui/app.css");
-const APP_JS: &str = include_str!("../../../ui/app.js");
-
-/// Builds the self-contained zero-CDN HTML document with `ui/tokens.css` and `127.0.0.1` auth bootstrap.
-pub fn assemble_embedded_html(base_url: &str, token: &str, initial_view: &str) -> String {
-    let bootstrap = format!(
-        "window.__QLEN_API__ = {};",
-        serde_json::json!({
-            "baseUrl": base_url,
-            "token": token,
-            "initialView": initial_view,
-        })
-    );
-    INDEX_HTML
-        .replace("/*__QLEN_TOKENS_CSS__*/", TOKENS_CSS)
-        .replace("/*__QLEN_APP_CSS__*/", APP_CSS)
-        .replace("/*__QLEN_BOOTSTRAP_JS__*/", &bootstrap)
-        .replace("/*__QLEN_APP_JS__*/", APP_JS)
-}
 
 /// Launches the on-demand native OS WebView window and terminates completely on close (`0 MB` UI RAM).
 pub fn run_ui_window(initial_view: &str) -> ExitCode {
@@ -82,8 +61,7 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
         }
     };
 
-    let base_url = format!("http://127.0.0.1:{http_port}");
-    let html = assemble_embedded_html(&base_url, &token, initial_view);
+    let app_url = format!("http://127.0.0.1:{http_port}/?token={token}&view={initial_view}");
 
     let event_loop = EventLoop::new();
     let mut wb = WindowBuilder::new()
@@ -128,7 +106,7 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
         .with_background_color((11, 12, 16, 255)) // #0B0C10 Obsidian
         .with_devtools(cfg!(debug_assertions))
         .with_drag_drop_handler(|_| true) // Prevent accidental file-drop navigation hijack.
-        .with_html(html)
+        .with_url(&app_url)
         .build(&window);
 
     let _webview = match webview_res {

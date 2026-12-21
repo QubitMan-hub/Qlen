@@ -242,7 +242,13 @@ pub fn write_fast_start_mp4<W: Write>(
             u64::from(pkt.duration_us)
         };
         let dur_ticks = if dur_us > 0 {
-            us_to_ticks(dur_us, VIDEO_TIMESCALE).max(1) as u32
+            let raw = us_to_ticks(dur_us, VIDEO_TIMESCALE).max(1) as u32;
+            let nom = default_v_dur_ticks.max(1);
+            if raw <= nom.saturating_add(nom / 2) {
+                nom
+            } else {
+                raw
+            }
         } else {
             default_v_dur_ticks
         };

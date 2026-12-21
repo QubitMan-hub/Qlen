@@ -986,9 +986,16 @@ fn capture_engine_worker(
             next_tick = now2 + frame_period;
         }
 
-        // 3. Encode zero-copy GPU frame on shared monotonic clock.
-        let rel_pts_us =
-            (shared_monotonic_us() - base_pts_us).max(frame_idx as i64 * frame_period_us);
+        // 3. Encode zero-copy GPU frame on clean CFR-locked monotonic timestamps
+        // (avoids Windows 1-15ms thread::sleep wakeup jitter causing VFR DTS collisions in FFmpeg/WebView2).
+        let nominal_pts_us = frame_idx as i64 * frame_period_us;
+        let wall_pts_us = (shared_monotonic_us() - base_pts_us).max(0);
+        let rel_pts_us = if wall_pts_us > nominal_pts_us + frame_period_us * 4 {
+            // Only re-anchor if wall clock genuinely jumped > 4 frames (e.g. OS stall/sleep).
+            wall_pts_us
+        } else {
+            nominal_pts_us
+        };
         latest_frame.pts_us = rel_pts_us;
         let force_kf = force_next_keyframe || frame_idx.is_multiple_of(keyframe_interval_frames);
         force_next_keyframe = false;

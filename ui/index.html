@@ -139,8 +139,11 @@
             </div>
           </div>
           <div id="video-error-banner" class="video-error hidden" role="alert">
-            <p id="video-error-text">Unable to decode this clip in the built-in player.</p>
-            <button id="video-error-reveal" class="btn-secondary">Show in folder</button>
+            <p id="video-error-text">Unable to play this clip in the built-in player.</p>
+            <div class="action-group">
+              <button id="video-error-retry" class="btn-secondary">Retry</button>
+              <button id="video-error-reveal" class="btn-secondary">Show in folder</button>
+            </div>
           </div>
         </div>
 
@@ -485,7 +488,7 @@
           <div class="settings-list">
             <div class="setting-row">
               <div class="setting-info">
-                <span id="update-version-label" class="setting-label">Qlen v0.1.1</span>
+                <span id="update-version-label" class="setting-label">Qlen v0.1.2</span>
                 <span id="update-status-desc" class="setting-desc">Verified against GitHub Releases SHA-256 checksums.</span>
               </div>
               <div class="action-group">

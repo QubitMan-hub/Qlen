@@ -416,7 +416,15 @@
   }
 
   function openClip(clip) {
-    releaseActiveMedia();
+    // Pause & reset without emitting a spurious empty-src `error` before the new src binds.
+    video.pause();
+    $('video-error-banner').classList.add('hidden');
+    if (state.audioCtx) {
+      try { state.audioCtx.close(); } catch (_) {}
+      state.audioCtx = null;
+    }
+    resetZoom();
+
     state.currentClip = clip;
     state.trimIn = 0;
     state.trimOut = 1;
@@ -427,6 +435,7 @@
     $('viewer-specs').textContent = `${clip.width}x${clip.height} · ${clip.fps} fps · ${formatBytes(clip.size_bytes)}`;
 
     video.src = mediaUrl(clip.file_name);
+    video.load();
     video.playbackRate = 1.0;
     renderRealWaveform(clip);
     renderMarkers();
@@ -621,9 +630,23 @@
   video.addEventListener('play', syncPlayIcons);
   video.addEventListener('pause', syncPlayIcons);
   video.addEventListener('error', () => {
-    if (!video.src) return;
-    $('video-error-text').textContent = 'This clip could not be decoded by the built-in player (e.g. HEVC/AV1 codec extension missing).';
+    if (!video.src || !state.currentClip) return;
+    const err = video.error;
+    let msg = 'Unable to play this clip in the built-in player.';
+    if (err) {
+      if (err.code === 2) {
+        msg = 'Lost connection to the Qlen background daemon. Click Retry or reopen Qlen.';
+      } else if (err.code === 3) {
+        msg = 'Video decode error in the built-in player. Try Retry or open the file in an external player.';
+      } else if (err.code === 4) {
+        msg = 'Clip could not be loaded (codec extension missing or file moved).';
+      }
+    }
+    $('video-error-text').textContent = msg;
     $('video-error-banner').classList.remove('hidden');
+  });
+  $('video-error-retry').addEventListener('click', () => {
+    if (state.currentClip) openClip(state.currentClip);
   });
   $('video-error-reveal').addEventListener('click', () => $('reveal-btn').click());
 
