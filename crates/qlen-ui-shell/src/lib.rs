@@ -12,7 +12,9 @@ use parking_lot::Mutex;
 use qlen_core::{default_local_data_dir, load_or_init_config};
 use qlen_daemon::http::LoopbackHttpServer;
 use qlen_daemon::ipc::{default_ipc_discovery_path, generate_session_token, DaemonEndpointInfo};
-use qlen_daemon::runner::default_data_paths;
+use qlen_daemon::runner::{
+    default_data_paths, focus_existing_ui_window, register_ui_window_hwnd, UiSingleInstanceGuard,
+};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
@@ -43,6 +45,11 @@ pub fn assemble_embedded_html(base_url: &str, token: &str, initial_view: &str) -
 
 /// Launches the on-demand native OS WebView window and terminates completely on close (`0 MB` UI RAM).
 pub fn run_ui_window(initial_view: &str) -> ExitCode {
+    let Some(_ui_guard) = UiSingleInstanceGuard::try_acquire() else {
+        let _ = focus_existing_ui_window();
+        return ExitCode::SUCCESS;
+    };
+
     let mut standalone_http: Option<LoopbackHttpServer> = None;
     let (http_port, token) = match discover_running_daemon_http() {
         Some(pair) => pair,
@@ -101,6 +108,15 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
     };
 
     apply_dark_titlebar(&window);
+    #[cfg(target_os = "windows")]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        register_ui_window_hwnd(window.hwnd() as usize);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = register_ui_window_hwnd;
+    }
 
     // Keep WebView2 user-data strictly inside `%LOCALAPPDATA%\Qlen\WebView2` so running portable
     // `Qlen.exe` from Desktop or Program Files never clutters folders or fails with Access Denied.

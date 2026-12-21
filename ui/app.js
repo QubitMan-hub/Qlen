@@ -893,6 +893,7 @@
   document.addEventListener('keydown', (e) => {
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
     if (e.key === 'Escape') { closePopovers(); return; }
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
     if (state.view !== 'viewer') return;
 
     const k = e.key.toLowerCase();
@@ -1037,6 +1038,7 @@
       });
       showToast('Settings applied.');
       pollLiveStatus();
+      loadLibrary();
     } catch (err) {
       showToast(`Save failed: ${err.message}`, true);
     }

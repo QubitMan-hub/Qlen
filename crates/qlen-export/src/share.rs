@@ -66,6 +66,50 @@ fn unique_sibling_path(parent: &Path, stem: &str, suffix: &str, ext: &str) -> Pa
     parent.join(format!("{stem}{suffix}_{}.{ext}", std::process::id()))
 }
 
+fn paste_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd+V"
+    } else {
+        "Ctrl+V"
+    }
+}
+
+fn write_derived_sidecar(
+    out_path: &Path,
+    base: Option<&ClipSidecar>,
+    duration_ms: u64,
+    override_dims: Option<(u32, u32)>,
+) {
+    let out_name = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("clip.mp4")
+        .to_string();
+    let mut sc = base.cloned().unwrap_or_else(|| {
+        ClipSidecar::new(
+            out_name.clone(),
+            0,
+            duration_ms,
+            1920,
+            1080,
+            60,
+            1,
+            qlen_core::VideoCodec::H264,
+            qlen_core::CaptureModeKind::Display,
+            None,
+        )
+    });
+    sc.clip_file = out_name;
+    if duration_ms > 0 {
+        sc.duration_ms = duration_ms;
+    }
+    if let Some((w, h)) = override_dims {
+        sc.width = w;
+        sc.height = h;
+    }
+    let _ = sc.save_atomic(&sidecar_path_for_clip(out_path));
+}
+
 /// Executes a 1-click Share workflow (lossless-first, clipboard copy with valid Win32 owner HWND
 /// & retry loop, YouTube upload launch + rebased `0:00` chapters from `<clip>.qlen.json` markers).
 pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
@@ -108,7 +152,18 @@ pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
             }
         }
     }
+    if let Some(ref trimmed_path) = trimmed_opt {
+        write_derived_sidecar(
+            trimmed_path,
+            sidecar.as_ref(),
+            trimmed_duration_ms.unwrap_or(0),
+            None,
+        );
+    }
 
+    let duration_ms_for_sidecar = trimmed_duration_ms
+        .or_else(|| sidecar.as_ref().map(|sc| sc.duration_ms))
+        .unwrap_or(0);
     let duration_secs = trimmed_duration_ms
         .map(|ms| (ms as f64 / 1000.0).max(0.5))
         .or_else(|| {
@@ -119,6 +174,7 @@ pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
         })
         .unwrap_or(30.0);
     let source_height = sidecar.as_ref().map(|sc| sc.height).unwrap_or(1080);
+    let paste = paste_shortcut();
 
     match req.target {
         ShareTarget::Original => {
@@ -129,7 +185,7 @@ pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
             };
             let mb = working_bytes as f64 / (1024.0 * 1024.0);
             let summary = if copied {
-                format!("Copied original {mb:.1} MB clip (lossless). Press Ctrl+V.")
+                format!("Copied original {mb:.1} MB clip (lossless). Press {paste}.")
             } else {
                 format!("Prepared original {mb:.1} MB clip (clipboard unavailable).")
             };
@@ -179,8 +235,16 @@ pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
                 _ => ExportPreset::Discord500Mb,
             };
             let plan = plan_export(preset, working_bytes, duration_secs, source_height)?;
+            let needs_hdr_tonemap = req.sdr_tonemap_for_web && input_is_hdr_pq(working_path);
             let final_path = match plan {
-                ExportPlan::LosslessStreamCopy => working_path.to_path_buf(),
+                ExportPlan::LosslessStreamCopy if !needs_hdr_tonemap => working_path.to_path_buf(),
+                ExportPlan::LosslessStreamCopy => {
+                    // Under size cap, but source is HDR and web SDR tone-mapping was requested.
+                    let out = unique_sibling_path(parent, stem, "_discord", "mp4");
+                    transcode_optional_ffmpeg(working_path, &out, 10_000, 160, None, true, false)?;
+                    write_derived_sidecar(&out, sidecar.as_ref(), duration_ms_for_sidecar, None);
+                    out
+                }
                 ExportPlan::HardwareTranscode {
                     video_bitrate_kbps,
                     audio_bitrate_kbps,
@@ -196,6 +260,15 @@ pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
                         req.sdr_tonemap_for_web,
                         false,
                     )?;
+                    let dims = target_height.map(|h| {
+                        let w = sidecar
+                            .as_ref()
+                            .filter(|sc| sc.height > 0)
+                            .map(|sc| ((sc.width as u64 * h as u64) / sc.height as u64) as u32 & !1)
+                            .unwrap_or((h * 16 / 9) & !1);
+                        (w.max(16), h)
+                    });
+                    write_derived_sidecar(&out, sidecar.as_ref(), duration_ms_for_sidecar, dims);
                     out
                 }
             };
@@ -207,7 +280,7 @@ pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
             };
             let mb = final_bytes as f64 / (1024.0 * 1024.0);
             let summary = if copied {
-                format!("Copied {mb:.1} MB clip ({preset:?}). Press Ctrl+V.")
+                format!("Copied {mb:.1} MB clip ({preset:?}). Press {paste}.")
             } else {
                 format!("Saved {mb:.1} MB clip ({preset:?}, clipboard unavailable).")
             };
@@ -230,6 +303,12 @@ pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
                 req.sdr_tonemap_for_web,
                 true,
             )?;
+            write_derived_sidecar(
+                &out,
+                sidecar.as_ref(),
+                duration_ms_for_sidecar,
+                Some((1080, 1920)),
+            );
             let final_bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
             let copied = if req.copy_to_clipboard {
                 copy_file_to_clipboard(&out).is_ok()
@@ -238,7 +317,7 @@ pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
             };
             let mb = final_bytes as f64 / (1024.0 * 1024.0);
             let summary = if copied {
-                format!("Exported 9:16 vertical clip ({mb:.1} MB) and copied. Press Ctrl+V.")
+                format!("Exported 9:16 vertical clip ({mb:.1} MB) and copied. Press {paste}.")
             } else {
                 format!("Exported 9:16 vertical clip ({mb:.1} MB).")
             };
@@ -261,7 +340,7 @@ pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
             };
             let mb = final_bytes as f64 / (1024.0 * 1024.0);
             let summary = if copied {
-                format!("Exported {mb:.1} MB GIF loop and copied. Press Ctrl+V.")
+                format!("Exported {mb:.1} MB GIF loop and copied. Press {paste}.")
             } else {
                 format!("Exported {mb:.1} MB GIF loop.")
             };
@@ -573,11 +652,13 @@ mod linux_clipboard {
     }
 
     fn pipe_to_cmd(program: &str, args: &[&str], payload: &[u8]) -> Result<(), String> {
+        // Redirect BOTH stdout and stderr to null: wl-copy and xclip fork a background clipboard
+        // owner that inherits open pipes, so `wait_with_output()` would hang indefinitely!
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("{program} not available: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
@@ -585,14 +666,13 @@ mod linux_clipboard {
                 .write_all(payload)
                 .map_err(|e| format!("{program} stdin write failed: {e}"))?;
         }
-        let output = child
-            .wait_with_output()
+        let status = child
+            .wait()
             .map_err(|e| format!("{program} wait failed: {e}"))?;
-        if output.status.success() {
+        if status.success() {
             Ok(())
         } else {
-            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            Err(format!("{program} exited with {}: {err}", output.status))
+            Err(format!("{program} exited with {status}"))
         }
     }
 

@@ -79,6 +79,7 @@ pub struct CaptureSessionConfig {
     pub fps: u32,
     pub capture_cursor: bool,
     pub draw_border: bool,
+    pub hdr_mode: qlen_core::HdrMode,
 }
 
 impl Default for CaptureSessionConfig {
@@ -88,6 +89,7 @@ impl Default for CaptureSessionConfig {
             fps: 60,
             capture_cursor: true,
             draw_border: false,
+            hdr_mode: qlen_core::HdrMode::ToneMapSdr,
         }
     }
 }

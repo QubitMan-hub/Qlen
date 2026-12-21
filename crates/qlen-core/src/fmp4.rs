@@ -290,7 +290,9 @@ impl Fmp4Writer {
 /// - Caps `moov` / `moof` allocations so corrupted box sizes cannot OOM.
 /// - Truncates any half-written/corrupt trailing fragment cleanly and patches `mvhd` + `mehd`.
 pub fn repair_fmp4_in_place(path: &Path) -> CoreResult<Fmp4RepairReport> {
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    // Open read-only first so finalized Fast-Start MP4s (and read-only/locked clips) are never
+    // opened for write unless they are genuinely fragmented (`moov[mvex]`) and require repair.
+    let mut file = File::open(path)?;
     let original_size = file.metadata()?.len();
     if original_size < 16 {
         return Err(CoreError::Mux("file too small to be a valid fMP4".into()));
@@ -439,6 +441,10 @@ pub fn repair_fmp4_in_place(path: &Path) -> CoreResult<Fmp4RepairReport> {
             duration_ms: non_frag_duration_ms,
         });
     }
+
+    // Only open read-write once we have verified this is a fragmented MP4 (`moov` -> `mvex`).
+    drop(file);
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
 
     let truncated_bytes = original_size.saturating_sub(last_valid_end);
     let mut was_modified = false;
@@ -935,7 +941,7 @@ fn build_fmp4_audio_trak(mp4_track_id: u32, acfg: &AudioTrackConfig) -> Vec<u8> 
     tkhd.extend_from_slice(&0u64.to_be_bytes());
     tkhd.extend_from_slice(&[0u8; 8]);
     tkhd.extend_from_slice(&0u16.to_be_bytes());
-    tkhd.extend_from_slice(&1u16.to_be_bytes()); // alternate_group
+    tkhd.extend_from_slice(&0u16.to_be_bytes()); // alternate_group = 0 (allow simultaneous multi-track playback)
     tkhd.extend_from_slice(&0x0100u16.to_be_bytes()); // volume = 1.0
     tkhd.extend_from_slice(&0u16.to_be_bytes());
     for v in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
@@ -1250,11 +1256,38 @@ mod tests {
         write_fast_start_mp4_to_path(&path, &vcfg, &[], &pkts).expect("mux fast-start mp4");
         let original_bytes = std::fs::read(&path).expect("read original");
 
-        // Running startup repair MUST leave normal Fast-Start MP4s 100% byte-for-byte untouched!
-        let report = repair_fmp4_in_place(&path).expect("repair check");
+        // Running startup repair MUST leave normal Fast-Start MP4s 100% byte-for-byte untouched,
+        // even when the file is read-only!
+        let mut perms = std::fs::metadata(&path).expect("meta").permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).expect("set readonly");
+
+        let report = repair_fmp4_in_place(&path).expect("repair check on readonly fast-start");
         assert!(!report.was_modified);
         assert_eq!(report.truncated_bytes, 0);
         assert_eq!(report.repaired_size, original_bytes.len() as u64);
         assert_eq!(std::fs::read(&path).expect("read after"), original_bytes);
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut rw = std::fs::metadata(&path).expect("meta").permissions();
+            rw.set_readonly(false);
+            let _ = std::fs::set_permissions(&path, rw);
+        }
+    }
+
+    #[test]
+    fn fmp4_audio_tkhd_uses_zero_alternate_group_for_multi_track_playback() {
+        let acfg = AudioTrackConfig::new_aac(1, "System Audio", 48_000, 2);
+        let trak = build_fmp4_audio_trak(2, &acfg);
+        // `trak` header (8) -> `tkhd` v1 full box: header(8) + vf(4) + creation(8) + mod(8) +
+        // track_id(4) + res(4) + duration(8) + res2(8) + layer(2) = offset 62 -> alternate_group (2).
+        assert_eq!(&trak[4..8], b"trak");
+        assert_eq!(&trak[12..16], b"tkhd");
+        let alt_group = u16::from_be_bytes([trak[62], trak[63]]);
+        assert_eq!(
+            alt_group, 0,
+            "audio alternate_group must be 0 so all audio tracks stay active"
+        );
     }
 }

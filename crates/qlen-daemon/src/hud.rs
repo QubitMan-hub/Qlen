@@ -39,7 +39,7 @@ pub mod win {
         SetTimer, SetWindowDisplayAffinity, ShowWindow, TranslateMessage, LWA_ALPHA, MSG,
         SM_CXSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_DESTROY,
         WM_PAINT, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     use super::HudMode;
@@ -100,16 +100,27 @@ pub mod win {
         }
 
         pub fn set_mode(&self, mode: HudMode) {
-            {
+            let should_post = {
                 let mut st = hud_state().lock();
                 if matches!(mode, HudMode::SavedToast { .. }) {
                     if !matches!(st.current, HudMode::SavedToast { .. }) {
                         st.restore_after_toast = st.current.clone();
                     }
+                    st.current = mode;
+                    true
+                } else if matches!(st.current, HudMode::SavedToast { .. }) {
+                    // Preserve an active 2s SavedToast instead of letting the 1s recording timer
+                    // cancel it; when the toast expires it will restore directly to this mode.
+                    st.restore_after_toast = mode;
+                    false
                 } else {
                     st.restore_after_toast = mode.clone();
+                    st.current = mode;
+                    true
                 }
-                st.current = mode;
+            };
+            if !should_post {
+                return;
             }
             let raw = *self.hwnd.lock();
             if raw != 0 {
@@ -175,7 +186,11 @@ pub mod win {
             let y = 18;
 
             let Ok(hwnd) = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT,
                 PCWSTR(class_name.as_ptr()),
                 PCWSTR(class_name.as_ptr()),
                 WS_POPUP,

@@ -125,9 +125,15 @@ impl WinMfVideoEncoder {
     ) -> EncodeResult<()> {
         let out_w = (self.config.width & !1).max(16);
         let out_h = (self.config.height & !1).max(16);
-        let want_10bit_hdr = src_color_space.is_hdr()
-            && self.config.hdr_mode == qlen_core::HdrMode::PreserveHdr10
-            && matches!(self.config.codec, VideoCodec::Hevc | VideoCodec::Av1);
+        // On Windows v0.1.0, always tone-map HDR captures cleanly to Rec.709 SDR NV12 on the GPU
+        // so MP4s are guaranteed standards-compliant (full 10-bit PQ/BT.2020 signaling + Main10
+        // hvcC + colr nclx will be enabled together once scRGB->PQ shader & box tagging land).
+        if src_color_space.is_hdr() && self.config.hdr_mode == qlen_core::HdrMode::PreserveHdr10 {
+            tracing::info!(
+                "HDR10 display detected; using GPU Rec.709 SDR tone-map on Windows v0.1.0 for guaranteed playback compatibility"
+            );
+        }
+        let want_10bit_hdr = false;
 
         let transform: IMFTransform = unsafe {
             self.activate

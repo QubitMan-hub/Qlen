@@ -219,6 +219,7 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
         fps: 60,
         capture_cursor: true,
         draw_border: false,
+        hdr_mode: HdrMode::ToneMapSdr,
     }) {
         Ok(s) => s,
         Err(err) => {
@@ -336,9 +337,28 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
         // Drain live WASAPI loopback packets, apply soft-knee Mix limiter, encode AAC-LC into RAM ring.
         if let (Some(ref mut astream), Some(ref mut aenc)) = (&mut audio_stream, &mut aac_encoder) {
             let chunks = astream.drain_packets();
-            if chunks.is_empty() {
-                // Feed silent 16.67 ms (800 stereo frames @ 48 kHz) when desktop playback is silent
-                // so WASAPI loopback keeps continuous A/V timeline parity.
+            for mut chunk in chunks {
+                mix_limiter.process_in_place(&mut chunk.stereo_f32);
+                let frames = chunk.stereo_f32.len() / 2;
+                if let Ok(apks) = aenc.encode_stereo_f32(&chunk.stereo_f32, audio_pts_cursor_us) {
+                    audio_packets_encoded += apks.len() as u64;
+                    for p in apks {
+                        ring.push(p);
+                    }
+                }
+                audio_pts_cursor_us += ((frames as i64) * 1_000_000
+                    + i64::from(TARGET_SAMPLE_RATE) / 2)
+                    / i64::from(TARGET_SAMPLE_RATE);
+            }
+            // Only inject synthetic silence after >= 120 ms hysteresis gap so WASAPI bursts never stutter.
+            let mut sil_iters = 0;
+            while crate::engine::should_inject_silence(
+                audio_pts_cursor_us,
+                latest_frame.pts_us,
+                16_667,
+                crate::engine::AUDIO_SILENCE_GRACE_US,
+            ) && sil_iters < 4
+            {
                 let silence = vec![0.0f32; 800 * 2];
                 if let Ok(apks) = aenc.encode_stereo_f32(&silence, audio_pts_cursor_us) {
                     audio_packets_encoded += apks.len() as u64;
@@ -347,20 +367,7 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
                     }
                 }
                 audio_pts_cursor_us += 16_667;
-            } else {
-                for mut chunk in chunks {
-                    mix_limiter.process_in_place(&mut chunk.stereo_f32);
-                    let frames = chunk.stereo_f32.len() / 2;
-                    if let Ok(apks) = aenc.encode_stereo_f32(&chunk.stereo_f32, audio_pts_cursor_us)
-                    {
-                        audio_packets_encoded += apks.len() as u64;
-                        for p in apks {
-                            ring.push(p);
-                        }
-                    }
-                    audio_pts_cursor_us +=
-                        ((frames as i64) * 1_000_000) / i64::from(TARGET_SAMPLE_RATE);
-                }
+                sil_iters += 1;
             }
         }
     }

@@ -623,6 +623,10 @@ impl CleanMicDenoiser {
 
     /// Processes interleaved 48 kHz stereo `f32` samples in place. When disabled, returns immediately
     /// without touching a single sample.
+    ///
+    /// Maintains a constant 10 ms (`480` sample) lookahead invariant (`in_l.len() + out_l.len() == FRAME`)
+    /// so arbitrary non-480-multiple packet sizes (e.g. 441, 512, 960, 1024) never suffer zero-sample
+    /// dropout clicks.
     pub fn process_in_place(&mut self, stereo: &mut [f32]) {
         if !self.enabled || stereo.is_empty() {
             return;
@@ -631,6 +635,12 @@ impl CleanMicDenoiser {
         const FRAME: usize = DenoiseState::FRAME_SIZE; // 480 samples @ 48 kHz (10 ms)
         const SCALE: f32 = 32767.0;
         const INV_SCALE: f32 = 1.0 / 32767.0;
+
+        // Prime constant 480-sample lookahead latency once so `out_l.len() >= input_pairs` always holds.
+        if self.in_l.is_empty() && self.out_l.is_empty() {
+            self.out_l.resize(FRAME, 0.0);
+            self.out_r.resize(FRAME, 0.0);
+        }
 
         for pair in stereo.as_chunks::<2>().0 {
             self.in_l.push_back(pair[0] * SCALE);
@@ -835,6 +845,51 @@ mod tests {
         }
         dn.process_in_place(&mut processed);
         assert!(processed.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn nnnoiseless_non_480_multiple_packets_have_no_zero_dropout_clicks() {
+        let mut dn = CleanMicDenoiser::new(true);
+        let packet_sizes = [333usize, 512, 137, 777, 480, 256, 619];
+        let mut sample_idx = 0usize;
+        let mut total_after_priming = 0usize;
+        let mut zero_runs_after_priming = 0usize;
+
+        for &frames in &packet_sizes {
+            let mut buf = vec![0.0f32; frames * 2];
+            for pair in buf.as_chunks_mut::<2>().0 {
+                // Steady voiced-band tone (~440 Hz at 48 kHz) so denoiser output stays non-zero.
+                let s = (sample_idx as f32 * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0).sin()
+                    * 0.35;
+                pair[0] = s;
+                pair[1] = s;
+                sample_idx += 1;
+            }
+            dn.process_in_place(&mut buf);
+            assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+
+            // After the initial 480-sample lookahead priming (first 2 packets), there must NEVER
+            // be a sudden contiguous 32-frame zero-fill dropout caused by buffer starvation!
+            if sample_idx > 1000 {
+                let mut run = 0usize;
+                for pair in buf.as_chunks::<2>().0 {
+                    total_after_priming += 1;
+                    if pair[0] == 0.0 && pair[1] == 0.0 {
+                        run += 1;
+                        if run == 32 {
+                            zero_runs_after_priming += 1;
+                        }
+                    } else {
+                        run = 0;
+                    }
+                }
+            }
+        }
+        assert!(total_after_priming > 1500);
+        assert_eq!(
+            zero_runs_after_priming, 0,
+            "non-480-multiple packets must never starve RNNoise into zero-sample clicks"
+        );
     }
 
     #[test]

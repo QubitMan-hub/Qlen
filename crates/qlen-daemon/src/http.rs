@@ -126,10 +126,11 @@ impl LoopbackHttpServer {
         let active_workers = Arc::new(AtomicUsize::new(0));
         let state = Arc::new(HttpState {
             token,
-            clips_dir: Mutex::new(clips_dir),
+            default_clips_dir: clips_dir,
             config_path,
             config,
             runtime,
+            export_in_flight: Arc::new(AtomicBool::new(false)),
         });
 
         // True event-driven blocking accept() -> 0 wakeups/sec and 0.000% CPU while idle.
@@ -198,10 +199,31 @@ impl Drop for LoopbackHttpServer {
 
 struct HttpState {
     token: String,
-    clips_dir: Mutex<PathBuf>,
+    default_clips_dir: PathBuf,
     config_path: PathBuf,
     config: Arc<Mutex<AppConfig>>,
     runtime: Arc<DaemonRuntime>,
+    export_in_flight: Arc<AtomicBool>,
+}
+
+struct ExportLockGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl ExportLockGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self {
+                flag: Arc::clone(flag),
+            })
+    }
+}
+
+impl Drop for ExportLockGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
 }
 
 impl HttpState {
@@ -210,19 +232,48 @@ impl HttpState {
             .lock()
             .output_dir
             .clone()
-            .unwrap_or_else(|| self.clips_dir.lock().clone())
+            .unwrap_or_else(|| self.default_clips_dir.clone())
     }
 }
 
-fn allowed_cors_origin(origin: Option<&str>) -> Option<&str> {
+pub(crate) fn allowed_cors_origin(origin: Option<&str>) -> Option<&str> {
     let orig = origin?.trim();
-    if orig == "null"
-        || orig.starts_with("http://127.0.0.1")
-        || orig.starts_with("http://localhost")
-        || orig.starts_with("http://wry.localhost")
-        || orig.starts_with("https://wry.localhost")
-        || orig.starts_with("https://tauri.localhost")
+    if orig == "null" {
+        return Some(orig);
+    }
+    let (scheme, authority) = if let Some(rest) = orig.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        let rest = orig.strip_prefix("https://")?;
+        ("https", rest)
+    };
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+        || authority.chars().any(char::is_whitespace)
     {
+        return None;
+    }
+    let (host, port_opt) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(port) = port_opt {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return None;
+        }
+    }
+    let allowed = match scheme {
+        "http" => matches!(host, "127.0.0.1" | "localhost" | "wry.localhost"),
+        "https" => matches!(host, "wry.localhost" | "tauri.localhost"),
+        _ => false,
+    };
+    if allowed {
         Some(orig)
     } else {
         None
@@ -430,9 +481,6 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                         &serde_json::json!({ "error": e.to_string() }),
                     );
                 }
-                if let Some(dir) = &new_cfg.output_dir {
-                    *state.clips_dir.lock() = dir.clone();
-                }
                 sync_windows_autostart(new_cfg.launch_at_startup);
                 state.runtime.apply_updated_config(new_cfg.clone());
                 write_json_response(&mut stream, 200, cors, &new_cfg)
@@ -542,54 +590,77 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                 &serde_json::json!({ "error": e.to_string() }),
             ),
         },
-        ("POST", "/api/trim") => match serde_json::from_slice::<TrimBody>(&body) {
-            Ok(req) => match run_lossless_trim(&clips_dir, &req) {
-                Ok(val) => write_json_response(&mut stream, 200, cors, &val),
-                Err(e) => {
-                    write_json_response(&mut stream, 400, cors, &serde_json::json!({ "error": e }))
-                }
-            },
-            Err(e) => write_json_response(
-                &mut stream,
-                400,
-                cors,
-                &serde_json::json!({ "error": e.to_string() }),
-            ),
-        },
-        ("POST", "/api/share") => match serde_json::from_slice::<ShareBody>(&body) {
-            Ok(req) => {
-                let Some(path) = safe_clip_path(&clips_dir, &req.file_name) else {
-                    return write_json_response(
+        ("POST", "/api/trim") => {
+            let Some(_guard) = ExportLockGuard::try_acquire(&state.export_in_flight) else {
+                return write_json_response(
+                    &mut stream,
+                    409,
+                    cors,
+                    &serde_json::json!({ "error": "Another trim or share export is already running." }),
+                );
+            };
+            match serde_json::from_slice::<TrimBody>(&body) {
+                Ok(req) => match run_lossless_trim(&clips_dir, &req) {
+                    Ok(val) => write_json_response(&mut stream, 200, cors, &val),
+                    Err(e) => write_json_response(
                         &mut stream,
                         400,
                         cors,
-                        &serde_json::json!({ "error": "invalid clip filename" }),
-                    );
-                };
-                match execute_share(&ShareRequest {
-                    input_path: path,
-                    target: req.target,
-                    trim_start_ms: req.trim_start_ms,
-                    trim_end_ms: req.trim_end_ms,
-                    sdr_tonemap_for_web: req.sdr_tonemap_for_web,
-                    copy_to_clipboard: true,
-                }) {
-                    Ok(outcome) => write_json_response(&mut stream, 200, cors, &outcome),
-                    Err(e) => write_json_response(
-                        &mut stream,
-                        500,
-                        cors,
-                        &serde_json::json!({ "error": e.to_string() }),
+                        &serde_json::json!({ "error": e }),
                     ),
-                }
+                },
+                Err(e) => write_json_response(
+                    &mut stream,
+                    400,
+                    cors,
+                    &serde_json::json!({ "error": e.to_string() }),
+                ),
             }
-            Err(e) => write_json_response(
-                &mut stream,
-                400,
-                cors,
-                &serde_json::json!({ "error": e.to_string() }),
-            ),
-        },
+        }
+        ("POST", "/api/share") => {
+            let Some(_guard) = ExportLockGuard::try_acquire(&state.export_in_flight) else {
+                return write_json_response(
+                    &mut stream,
+                    409,
+                    cors,
+                    &serde_json::json!({ "error": "Another trim or share export is already running." }),
+                );
+            };
+            match serde_json::from_slice::<ShareBody>(&body) {
+                Ok(req) => {
+                    let Some(path) = safe_clip_path(&clips_dir, &req.file_name) else {
+                        return write_json_response(
+                            &mut stream,
+                            400,
+                            cors,
+                            &serde_json::json!({ "error": "invalid clip filename" }),
+                        );
+                    };
+                    match execute_share(&ShareRequest {
+                        input_path: path,
+                        target: req.target,
+                        trim_start_ms: req.trim_start_ms,
+                        trim_end_ms: req.trim_end_ms,
+                        sdr_tonemap_for_web: req.sdr_tonemap_for_web,
+                        copy_to_clipboard: true,
+                    }) {
+                        Ok(outcome) => write_json_response(&mut stream, 200, cors, &outcome),
+                        Err(e) => write_json_response(
+                            &mut stream,
+                            500,
+                            cors,
+                            &serde_json::json!({ "error": e.to_string() }),
+                        ),
+                    }
+                }
+                Err(e) => write_json_response(
+                    &mut stream,
+                    400,
+                    cors,
+                    &serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
         ("POST", "/api/reveal") => match serde_json::from_slice::<RevealBody>(&body) {
             Ok(req) => {
                 let Some(path) = safe_clip_path(&clips_dir, &req.file_name) else {
@@ -994,8 +1065,14 @@ fn safe_clip_path(dir: &Path, name: &str) -> Option<PathBuf> {
 fn trash_or_delete_file(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        if send_to_windows_recycle_bin(path) && !path.exists() {
-            return Ok(());
+        // Retry Recycle Bin briefly in case WebView2/Media Foundation just released the file handle.
+        for delay_ms in [0u64, 50, 100, 150, 200] {
+            if delay_ms > 0 {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            if send_to_windows_recycle_bin(path) && !path.exists() {
+                return Ok(());
+            }
         }
     }
     delete_with_retry(path)
@@ -1208,5 +1285,48 @@ mod tests {
             "HEAD /media/demo.mp4?token=secret-tok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
         );
         assert!(head.starts_with("HTTP/1.1 200 OK"));
+    }
+
+    #[test]
+    fn cors_origin_parser_rejects_prefix_spoofing_and_accepts_strict_loopback() {
+        assert_eq!(allowed_cors_origin(Some("null")), Some("null"));
+        assert_eq!(
+            allowed_cors_origin(Some("http://127.0.0.1")),
+            Some("http://127.0.0.1")
+        );
+        assert_eq!(
+            allowed_cors_origin(Some("http://127.0.0.1:45678")),
+            Some("http://127.0.0.1:45678")
+        );
+        assert_eq!(
+            allowed_cors_origin(Some("http://localhost:3000")),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(
+            allowed_cors_origin(Some("https://wry.localhost")),
+            Some("https://wry.localhost")
+        );
+        assert_eq!(
+            allowed_cors_origin(Some("https://tauri.localhost")),
+            Some("https://tauri.localhost")
+        );
+
+        // Must strictly reject prefix bypass / userinfo / path / evil subdomains!
+        assert_eq!(allowed_cors_origin(Some("http://localhost.evil.com")), None);
+        assert_eq!(
+            allowed_cors_origin(Some("http://127.0.0.1.attacker.com")),
+            None
+        );
+        assert_eq!(
+            allowed_cors_origin(Some("http://127.0.0.1.attacker.com:8080")),
+            None
+        );
+        assert_eq!(
+            allowed_cors_origin(Some("http://localhost:80@evil.com")),
+            None
+        );
+        assert_eq!(allowed_cors_origin(Some("http://localhost/evil")), None);
+        assert_eq!(allowed_cors_origin(Some("https://127.0.0.1")), None);
+        assert_eq!(allowed_cors_origin(Some("http://127.0.0.1:99999")), None);
     }
 }

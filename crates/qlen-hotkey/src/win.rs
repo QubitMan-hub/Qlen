@@ -254,10 +254,10 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     if st.held_vks.insert(vk) {
                         if let Some(entry) = st.entries.iter().find(|e| {
                             e.vk == vk
-                                && (!e.modifiers.alt || alt_down)
-                                && (!e.modifiers.ctrl || ctrl_down)
-                                && (!e.modifiers.shift || shift_down)
-                                && (!e.modifiers.meta || meta_down)
+                                && e.modifiers.alt == alt_down
+                                && e.modifiers.ctrl == ctrl_down
+                                && e.modifiers.shift == shift_down
+                                && e.modifiers.meta == meta_down
                         }) {
                             let _ = st.tx.try_send(entry.action);
                         }

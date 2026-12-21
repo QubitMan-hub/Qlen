@@ -264,7 +264,9 @@ impl LiveCaptureEngine {
     pub fn apply_config(&self, config: &AppConfig) {
         let cur_state = self.status.lock().state;
         if cur_state == RecorderState::Recording {
-            // Never interrupt an in-flight recording mid-session; new capture settings take effect after stop.
+            // Never interrupt an in-flight recording mid-session; still update live HUD/tray state
+            // immediately (e.g. toggling `show_hud_pill`).
+            self.emit_status();
             return;
         }
         if !config.instant_replay_enabled {
@@ -285,8 +287,9 @@ impl LiveCaptureEngine {
             if let Err(err) = self.ensure_worker_started(config, RecorderState::Buffering) {
                 warn!(error = %err, "Failed to re-arm capture engine after config change");
             }
-            self.emit_status();
         }
+        // Always emit status so non-restart settings like `show_hud_pill` apply live immediately.
+        self.emit_status();
     }
 
     /// Cleanly finalizes any active recording and stops the worker thread on daemon shutdown.
@@ -356,7 +359,28 @@ impl LiveCaptureEngine {
             })
             .map_err(|e| format!("failed to spawn capture engine thread: {e}"))?;
 
-        match init_rx.recv_timeout(Duration::from_secs(6)) {
+        // On Linux Wayland first-run, xdg-desktop-portal displays an interactive picker that can
+        // take >6s for the user to approve; poll in short slices without blocking shutdown.
+        let init_timeout =
+            if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                Duration::from_secs(90)
+            } else {
+                Duration::from_secs(8)
+            };
+        let deadline = Instant::now() + init_timeout;
+        let init_res = loop {
+            match init_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(res) => break Ok(res),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if stop_flag.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                        break Err(());
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break Err(()),
+            }
+        };
+
+        match init_res {
             Ok(Ok(())) => {
                 *self.worker.lock() = Some(WorkerHandle {
                     tx: cmd_tx,
@@ -376,9 +400,9 @@ impl LiveCaptureEngine {
                 self.emit_status();
                 Err(err)
             }
-            Err(_) => {
+            Err(()) => {
                 stop_flag.store(true, Ordering::SeqCst);
-                let _ = join.join();
+                // Do not block forever in `join()` if a desktop portal call is still open.
                 let err = "capture engine initialization timed out".to_string();
                 let mut st = self.status.lock();
                 st.state = RecorderState::Error;
@@ -469,6 +493,7 @@ fn capture_engine_worker(
         fps,
         capture_cursor: cfg.capture_cursor,
         draw_border: false,
+        hdr_mode: cfg.hdr_mode,
     }) {
         Ok(s) => s,
         Err(err) => {
@@ -671,6 +696,7 @@ fn capture_engine_worker(
     let mut active_rec: Option<ActiveRecordingSession<'_>> = None;
     let mut replay_markers: Vec<(i64, TimelineMarker)> = Vec::new();
     let mut last_stats_sync = Instant::now();
+    let mut stream_interrupted = false;
 
     while !stop_flag.load(Ordering::Relaxed) {
         // 1. Process any pending control commands without blocking the frame cadence.
@@ -735,7 +761,20 @@ fn capture_engine_worker(
                     let duration_ms = match rec.writer.finalize() {
                         Ok(ms) => ms,
                         Err(e) => {
-                            let _ = reply.send(Err(format!("failed to finalize fMP4: {e}")));
+                            let err_msg = format!("failed to finalize fMP4: {e}");
+                            let snap = {
+                                let mut st = status.lock();
+                                st.state = RecorderState::Buffering;
+                                st.elapsed_secs = 0;
+                                st.active_output_path = None;
+                                st.markers_in_session = 0;
+                                st.last_error = Some(err_msg.clone());
+                                st.clone()
+                            };
+                            if let Some(ref cb) = state_listener {
+                                cb(snap);
+                            }
+                            let _ = reply.send(Err(err_msg));
                             continue;
                         }
                     };
@@ -889,19 +928,53 @@ fn capture_engine_worker(
             break;
         }
 
-        // 2. Pace cleanly to target FPS while pulling the latest WGC compositor frame.
+        // 2. Pace cleanly to target FPS while pulling the latest compositor frame.
         let now = Instant::now();
-        if next_tick > now {
+        if stream_interrupted {
+            // Capture target closed (e.g. game window exited): never busy-spin or flood logs.
+            if active_rec.is_none() {
+                let snap = {
+                    let mut st = status.lock();
+                    st.state = RecorderState::Idle;
+                    st.last_error = Some("Captured window closed".to_string());
+                    st.clone()
+                };
+                if let Some(ref cb) = state_listener {
+                    cb(snap);
+                }
+                stop_flag.store(true, Ordering::SeqCst);
+                break;
+            }
+            if next_tick > now {
+                thread::sleep(
+                    next_tick
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(20)),
+                );
+            }
+        } else if next_tick > now {
             let wait_ms = next_tick.saturating_duration_since(now).as_millis() as u32;
             match stream.next_frame(wait_ms.clamp(1, 20)) {
                 Ok(f) => latest_frame = f,
                 Err(CaptureError::Timeout) => {}
                 Err(err) => {
-                    warn!(error = %err, "Capture stream interrupted; keeping latest frame");
+                    stream_interrupted = true;
+                    warn!(error = %err, "Capture stream interrupted (target window closed); holding last frame cleanly");
+                    let rem = next_tick.saturating_duration_since(Instant::now());
+                    if !rem.is_zero() {
+                        thread::sleep(rem.min(Duration::from_millis(20)));
+                    }
                 }
             }
-        } else if let Ok(f) = stream.next_frame(0) {
-            latest_frame = f;
+        } else {
+            match stream.next_frame(0) {
+                Ok(f) => latest_frame = f,
+                Err(CaptureError::Timeout) => {}
+                Err(err) => {
+                    stream_interrupted = true;
+                    warn!(error = %err, "Capture stream interrupted (target window closed); holding last frame cleanly");
+                }
+            }
         }
 
         let now2 = Instant::now();
@@ -965,9 +1038,17 @@ fn capture_engine_worker(
                     / i64::from(TARGET_SAMPLE_RATE);
                 track.pts_cursor_us = chunk_pts + chunk_dur_us;
             }
-            // Keep silent loopback tracks locked to the shared monotonic video clock (`rel_pts_us`).
+            // Keep silent loopback tracks locked to the shared monotonic video clock (`rel_pts_us`)
+            // with >= 120 ms burst-jitter hysteresis so Bluetooth/Sonar/20 ms WASAPI bursts never
+            // inject false silence or cause audible stutter/drift.
             let mut silence_iters = 0;
-            while track.pts_cursor_us + sil_dur_us <= rel_pts_us && silence_iters < 4 {
+            while should_inject_silence(
+                track.pts_cursor_us,
+                rel_pts_us,
+                sil_dur_us,
+                AUDIO_SILENCE_GRACE_US,
+            ) && silence_iters < 4
+            {
                 if let Ok(apks) = track
                     .encoder
                     .encode_stereo_f32(&track.silence_frame_buf, track.pts_cursor_us)
@@ -1168,6 +1249,24 @@ fn config_capture_fingerprint(cfg: &AppConfig) -> String {
     .to_string()
 }
 
+/// Minimum silence hysteresis gap (120 ms) before injecting synthetic silence into a loopback
+/// track so 20-80 ms Bluetooth / Sonar / WASAPI bursts never cause audible clicks or A/V drift.
+pub(crate) const AUDIO_SILENCE_GRACE_US: i64 = 120_000;
+
+/// Returns `true` only when an audio track trails the shared monotonic video clock by at least
+/// `sil_dur_us + grace_us`.
+pub(crate) fn should_inject_silence(
+    pts_cursor_us: i64,
+    rel_pts_us: i64,
+    sil_dur_us: i64,
+    grace_us: i64,
+) -> bool {
+    pts_cursor_us
+        .saturating_add(sil_dur_us)
+        .saturating_add(grace_us)
+        <= rel_pts_us
+}
+
 /// Generates a unique, non-overwriting timestamped clip/recording filename in `clips_dir`.
 pub fn generate_unique_media_path(clips_dir: &Path, suffix: &str) -> PathBuf {
     let _ = fs::create_dir_all(clips_dir);
@@ -1187,4 +1286,46 @@ pub fn generate_unique_media_path(clips_dir: &Path, suffix: &str) -> PathBuf {
         }
     }
     clips_dir.join(format!("{base}_{}.mp4", std::process::id()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_injection_hysteresis_ignores_bluetooth_and_wasapi_jitter() {
+        let sil_dur = 16_667;
+        // 20 ms and 80 ms WASAPI / Bluetooth bursts MUST NOT trigger synthetic silence injection.
+        assert!(!should_inject_silence(
+            0,
+            20_000,
+            sil_dur,
+            AUDIO_SILENCE_GRACE_US
+        ));
+        assert!(!should_inject_silence(
+            0,
+            80_000,
+            sil_dur,
+            AUDIO_SILENCE_GRACE_US
+        ));
+        assert!(!should_inject_silence(
+            0,
+            120_000,
+            sil_dur,
+            AUDIO_SILENCE_GRACE_US
+        ));
+        assert!(!should_inject_silence(
+            0,
+            sil_dur + AUDIO_SILENCE_GRACE_US - 1,
+            sil_dur,
+            AUDIO_SILENCE_GRACE_US
+        ));
+        // Once true silence exceeds sil_dur + 120 ms grace, synthetic silence fills the gap.
+        assert!(should_inject_silence(
+            0,
+            sil_dur + AUDIO_SILENCE_GRACE_US,
+            sil_dur,
+            AUDIO_SILENCE_GRACE_US
+        ));
+    }
 }

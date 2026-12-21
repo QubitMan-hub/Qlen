@@ -145,22 +145,119 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+/// RAII guard preventing duplicate on-demand Qlen UI windows (even on rapid Open Library /
+/// Tray -> Settings clicks).
+pub struct UiSingleInstanceGuard {
+    #[cfg(target_os = "windows")]
+    handle: windows::Win32::Foundation::HANDLE,
+    #[cfg(unix)]
+    _lock_file: std::fs::File,
+}
+
+impl UiSingleInstanceGuard {
+    pub fn try_acquire() -> Option<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            use windows::core::PCWSTR;
+            use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+            use windows::Win32::System::Threading::CreateMutexW;
+
+            let name: Vec<u16> = "Local\\QlenUiWindowSingleton\0".encode_utf16().collect();
+            let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()? };
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return None;
+            }
+            Some(Self { handle })
+        }
+        #[cfg(unix)]
+        {
+            use std::fs::OpenOptions;
+            use std::os::fd::AsRawFd;
+
+            let dir = qlen_core::default_local_data_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let lock_path = dir.join("ui.lock");
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .ok()?;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                return None;
+            }
+            Some(Self { _lock_file: file })
+        }
+        #[cfg(not(any(target_os = "windows", unix)))]
+        {
+            Some(Self {})
+        }
+    }
+}
+
+impl Drop for UiSingleInstanceGuard {
+    fn drop(&mut self) {
+        clear_ui_window_hwnd();
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::Foundation::CloseHandle;
+            if !self.handle.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+}
+
+fn ui_hwnd_file_path() -> PathBuf {
+    qlen_core::default_local_data_dir().join("ui.hwnd")
+}
+
+/// Records the active Qlen UI window handle and PID so `focus_existing_ui_window()` focuses
+/// our exact window rather than any unrelated window titled "Qlen".
+pub fn register_ui_window_hwnd(hwnd: usize) {
+    let dir = qlen_core::default_local_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let payload = format!("{}:{hwnd}", std::process::id());
+    let _ = std::fs::write(ui_hwnd_file_path(), payload);
+}
+
+pub fn clear_ui_window_hwnd() {
+    let _ = std::fs::remove_file(ui_hwnd_file_path());
+}
+
 /// Focuses an already-open Qlen UI window if present, returning `true` if focused.
 pub fn focus_existing_ui_window() -> bool {
     #[cfg(target_os = "windows")]
     {
-        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+            GetWindowThreadProcessId, IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE,
         };
-        let title: Vec<u16> = "Qlen\0".encode_utf16().collect();
-        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) } {
-            if !hwnd.is_invalid() {
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
+        if let Ok(raw) = std::fs::read_to_string(ui_hwnd_file_path()) {
+            if let Some((pid_s, hwnd_s)) = raw.trim().split_once(':') {
+                if let (Ok(expected_pid), Ok(hwnd_val)) =
+                    (pid_s.parse::<u32>(), hwnd_s.parse::<usize>())
+                {
+                    let hwnd = HWND(hwnd_val as *mut core::ffi::c_void);
+                    unsafe {
+                        if IsWindow(Some(hwnd)).as_bool() {
+                            let mut actual_pid = 0u32;
+                            GetWindowThreadProcessId(hwnd, Some(&mut actual_pid));
+                            if actual_pid == expected_pid {
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                                let _ = SetForegroundWindow(hwnd);
+                                return true;
+                            }
+                        }
+                    }
                 }
-                return true;
             }
         }
     }
@@ -526,7 +623,7 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
 }
 
 pub fn spawn_ui_on_demand(strategy: UiLaunchStrategy, open_settings: bool) {
-    if !open_settings && focus_existing_ui_window() {
+    if focus_existing_ui_window() {
         return;
     }
     let Ok(exe) = env::current_exe() else {
@@ -726,7 +823,23 @@ fn cmd_update(args: &[String]) -> ExitCode {
             eprintln!("Cannot determine current executable path");
             return ExitCode::FAILURE;
         };
-        let pid_str = std::process::id().to_string();
+        // If a tray daemon is running, shut it down cleanly first and pass ITS PID to `--wait-pid`
+        // so the newly launched binary never races on `.old` deletion or global hotkey binding.
+        let disc = default_ipc_discovery_path();
+        let mut wait_pid = std::process::id();
+        if let Ok(raw) = std::fs::read_to_string(&disc) {
+            if let Ok(info) = serde_json::from_str::<crate::ipc::DaemonEndpointInfo>(&raw) {
+                if info.pid != 0 && info.pid != std::process::id() {
+                    if let Ok(resp) = send_ipc_command(&disc, IpcCommand::Shutdown) {
+                        if resp.ok {
+                            wait_pid = info.pid;
+                            wait_for_pid_exit(info.pid);
+                        }
+                    }
+                }
+            }
+        }
+        let pid_str = wait_pid.to_string();
         match download_verify_and_apply_update(
             DEFAULT_GITHUB_REPO,
             env!("CARGO_PKG_VERSION"),

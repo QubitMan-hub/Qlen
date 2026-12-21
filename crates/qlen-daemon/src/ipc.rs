@@ -179,9 +179,6 @@ impl DaemonRuntime {
 
     /// Hot-reloads updated settings into the live engine immediately without restart.
     pub fn apply_updated_config(&self, new_cfg: AppConfig) {
-        if let Some(dir) = &new_cfg.output_dir {
-            *self.clips_dir.lock() = dir.clone();
-        }
         *self.config.lock() = new_cfg.clone();
         if let Some(eng) = &self.engine {
             eng.apply_config(&new_cfg);
