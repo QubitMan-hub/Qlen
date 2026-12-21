@@ -601,10 +601,10 @@ mod linux_clipboard {
         let uri_list = percent_encode_file_uri(&abs);
         let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
 
-        if is_wayland {
-            if pipe_to_cmd("wl-copy", &["-t", "text/uri-list"], uri_list.as_bytes()).is_ok() {
-                return Ok(());
-            }
+        if is_wayland
+            && pipe_to_cmd("wl-copy", &["-t", "text/uri-list"], uri_list.as_bytes()).is_ok()
+        {
+            return Ok(());
         }
         if pipe_to_cmd(
             "xclip",

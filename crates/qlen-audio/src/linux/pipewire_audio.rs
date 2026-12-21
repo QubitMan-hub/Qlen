@@ -261,52 +261,47 @@ extern "C" fn on_pw_audio_state(
 }
 
 fn build_audio_f32_stereo_48k_pod() -> Vec<u32> {
-    let mut pod: Vec<u32> = Vec::with_capacity(32);
-    pod.push(0); // size patched at end
-    pod.push(SPA_TYPE_OBJECT);
-    pod.push(SPA_TYPE_OBJECT_FORMAT);
-    pod.push(SPA_PARAM_ENUM_FORMAT);
-
-    // mediaType = audio
-    pod.push(SPA_FORMAT_MEDIA_TYPE);
-    pod.push(0);
-    pod.push(4);
-    pod.push(SPA_TYPE_ID);
-    pod.push(SPA_MEDIA_TYPE_AUDIO);
-    pod.push(0);
-
-    // mediaSubtype = raw
-    pod.push(SPA_FORMAT_MEDIA_SUBTYPE);
-    pod.push(0);
-    pod.push(4);
-    pod.push(SPA_TYPE_ID);
-    pod.push(SPA_MEDIA_SUBTYPE_RAW);
-    pod.push(0);
-
-    // format = F32_LE
-    pod.push(SPA_FORMAT_AUDIO_FORMAT);
-    pod.push(0);
-    pod.push(4);
-    pod.push(SPA_TYPE_ID);
-    pod.push(SPA_AUDIO_FORMAT_F32_LE);
-    pod.push(0);
-
-    // rate = 48000
-    pod.push(SPA_FORMAT_AUDIO_RATE);
-    pod.push(0);
-    pod.push(4);
-    pod.push(SPA_TYPE_INT);
-    pod.push(TARGET_SAMPLE_RATE);
-    pod.push(0);
-
-    // channels = 2
-    pod.push(SPA_FORMAT_AUDIO_CHANNELS);
-    pod.push(0);
-    pod.push(4);
-    pod.push(SPA_TYPE_INT);
-    pod.push(2);
-    pod.push(0);
-
+    let mut pod: Vec<u32> = vec![
+        0, // size patched at end
+        SPA_TYPE_OBJECT,
+        SPA_TYPE_OBJECT_FORMAT,
+        SPA_PARAM_ENUM_FORMAT,
+        // mediaType = audio
+        SPA_FORMAT_MEDIA_TYPE,
+        0,
+        4,
+        SPA_TYPE_ID,
+        SPA_MEDIA_TYPE_AUDIO,
+        0,
+        // mediaSubtype = raw
+        SPA_FORMAT_MEDIA_SUBTYPE,
+        0,
+        4,
+        SPA_TYPE_ID,
+        SPA_MEDIA_SUBTYPE_RAW,
+        0,
+        // format = F32_LE
+        SPA_FORMAT_AUDIO_FORMAT,
+        0,
+        4,
+        SPA_TYPE_ID,
+        SPA_AUDIO_FORMAT_F32_LE,
+        0,
+        // rate = 48000
+        SPA_FORMAT_AUDIO_RATE,
+        0,
+        4,
+        SPA_TYPE_INT,
+        TARGET_SAMPLE_RATE,
+        0,
+        // channels = 2
+        SPA_FORMAT_AUDIO_CHANNELS,
+        0,
+        4,
+        SPA_TYPE_INT,
+        2,
+        0,
+    ];
     pod[0] = ((pod.len() - 2) * 4) as u32;
     pod
 }
