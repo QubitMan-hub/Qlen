@@ -30,6 +30,18 @@ const VA_RT_FORMAT_YUV420: c_uint = 0x0000_0001;
 const VA_SURFACE_ATTRIB_MEM_TYPE: c_int = 2;
 const VA_SURFACE_ATTRIB_EXTERNAL_BUFFER_DESCRIPTOR: c_int = 3;
 const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME: c_int = 0x2000_0000;
+const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+
+// Linux DMA_BUF_IOCTL_SYNC (`_IOW('b', 0, struct dma_buf_sync)` = 0x40086200)
+const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
+const DMA_BUF_SYNC_READ: u64 = 1 << 0;
+const DMA_BUF_SYNC_START: u64 = 0 << 2;
+const DMA_BUF_SYNC_END: u64 = 1 << 2;
+
+#[repr(C)]
+struct DmaBufSync {
+    flags: u64,
+}
 
 type VADisplay = *mut c_void;
 type VASurfaceID = c_uint;
@@ -192,7 +204,7 @@ pub fn probe_vaapi_matches() -> Vec<VaapiProbeMatch> {
                             display_name: format!("{vendor} VA-API H.264 ({node})"),
                             vendor: vendor.to_string(),
                             hardware_accelerated: true,
-                            zero_copy_gpu: true,
+                            zero_copy_gpu: false,
                             supports_hdr10: false,
                             max_width: 4096,
                             max_height: 2160,
@@ -210,7 +222,7 @@ pub fn probe_vaapi_matches() -> Vec<VaapiProbeMatch> {
                             display_name: format!("{vendor} VA-API HEVC ({node})"),
                             vendor: vendor.to_string(),
                             hardware_accelerated: true,
-                            zero_copy_gpu: true,
+                            zero_copy_gpu: false,
                             supports_hdr10: hevc_10,
                             max_width: 4096,
                             max_height: 2160,
@@ -227,7 +239,7 @@ pub fn probe_vaapi_matches() -> Vec<VaapiProbeMatch> {
                             display_name: format!("{vendor} VA-API AV1 ({node})"),
                             vendor: vendor.to_string(),
                             hardware_accelerated: true,
-                            zero_copy_gpu: true,
+                            zero_copy_gpu: false,
                             supports_hdr10: true,
                             max_width: 4096,
                             max_height: 2160,
@@ -284,6 +296,7 @@ const AV_PIX_FMT_VAAPI: c_int = 44;
 const AV_PICTURE_TYPE_I: c_int = 1;
 const AV_PKT_FLAG_KEY: c_int = 0x0001;
 
+type FnAvVersion = unsafe extern "C" fn() -> c_uint;
 type FnAvcodecFindEncoderByName = unsafe extern "C" fn(*const c_char) -> *const c_void;
 type FnAvcodecAllocContext3 = unsafe extern "C" fn(*const c_void) -> *mut c_void;
 type FnAvcodecFreeContext = unsafe extern "C" fn(*mut *mut c_void);
@@ -295,6 +308,7 @@ type FnAvPacketFree = unsafe extern "C" fn(*mut *mut c_void);
 type FnAvPacketUnref = unsafe extern "C" fn(*mut c_void);
 type FnAvFrameAlloc = unsafe extern "C" fn() -> *mut c_void;
 type FnAvFrameFree = unsafe extern "C" fn(*mut *mut c_void);
+type FnAvFrameUnref = unsafe extern "C" fn(*mut c_void);
 type FnAvFrameGetBuffer = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnAvFrameMakeWritable = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnAvHwdeviceCtxCreate =
@@ -305,12 +319,35 @@ type FnAvHwframeGetBuffer = unsafe extern "C" fn(*mut c_void, *mut c_void, c_int
 type FnAvHwframeTransferData = unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_int;
 type FnAvBufferRef = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 type FnAvBufferUnref = unsafe extern "C" fn(*mut *mut c_void);
+type FnAvBufferCreate = unsafe extern "C" fn(
+    *mut u8,
+    usize,
+    Option<unsafe extern "C" fn(*mut c_void, *mut u8)>,
+    *mut c_void,
+    c_int,
+) -> *mut c_void;
 type FnAvOptSet = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, c_int) -> c_int;
 type FnAvOptSetInt = unsafe extern "C" fn(*mut c_void, *const c_char, i64, c_int) -> c_int;
+type FnAvOptFind = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_char,
+    *const c_char,
+    c_int,
+    c_int,
+) -> *const AvOptionPrefix;
+
+#[repr(C)]
+struct AvOptionPrefix {
+    name: *const c_char,
+    help: *const c_char,
+    offset: c_int,
+}
 
 struct AvVaapiApi {
     _avcodec: Library,
     _avutil: Library,
+    avcodec_major: u32,
+    avutil_major: u32,
     find_encoder_by_name: FnAvcodecFindEncoderByName,
     alloc_context3: FnAvcodecAllocContext3,
     free_context: FnAvcodecFreeContext,
@@ -322,6 +359,7 @@ struct AvVaapiApi {
     packet_unref: FnAvPacketUnref,
     frame_alloc: FnAvFrameAlloc,
     frame_free: FnAvFrameFree,
+    frame_unref: FnAvFrameUnref,
     frame_get_buffer: FnAvFrameGetBuffer,
     frame_make_writable: FnAvFrameMakeWritable,
     hwdevice_ctx_create: FnAvHwdeviceCtxCreate,
@@ -331,8 +369,10 @@ struct AvVaapiApi {
     hwframe_transfer_data: FnAvHwframeTransferData,
     buffer_ref: FnAvBufferRef,
     buffer_unref: FnAvBufferUnref,
+    buffer_create: FnAvBufferCreate,
     opt_set: FnAvOptSet,
     opt_set_int: FnAvOptSetInt,
+    opt_find: FnAvOptFind,
 }
 
 impl AvVaapiApi {
@@ -362,7 +402,15 @@ impl AvVaapiApi {
                 })?
         };
         unsafe {
+            let avcodec_ver: FnAvVersion =
+                *avcodec.get(b"avcodec_version\0").map_err(av_sym_err)?;
+            let avutil_ver: FnAvVersion = *avutil.get(b"avutil_version\0").map_err(av_sym_err)?;
+            let avcodec_major = avcodec_ver() >> 16;
+            let avutil_major = avutil_ver() >> 16;
+
             Ok(Self {
+                avcodec_major,
+                avutil_major,
                 find_encoder_by_name: *avcodec
                     .get(b"avcodec_find_encoder_by_name\0")
                     .map_err(av_sym_err)?,
@@ -380,6 +428,7 @@ impl AvVaapiApi {
                 packet_unref: *avcodec.get(b"av_packet_unref\0").map_err(av_sym_err)?,
                 frame_alloc: *avutil.get(b"av_frame_alloc\0").map_err(av_sym_err)?,
                 frame_free: *avutil.get(b"av_frame_free\0").map_err(av_sym_err)?,
+                frame_unref: *avutil.get(b"av_frame_unref\0").map_err(av_sym_err)?,
                 frame_get_buffer: *avutil.get(b"av_frame_get_buffer\0").map_err(av_sym_err)?,
                 frame_make_writable: *avutil
                     .get(b"av_frame_make_writable\0")
@@ -395,8 +444,10 @@ impl AvVaapiApi {
                     .map_err(av_sym_err)?,
                 buffer_ref: *avutil.get(b"av_buffer_ref\0").map_err(av_sym_err)?,
                 buffer_unref: *avutil.get(b"av_buffer_unref\0").map_err(av_sym_err)?,
+                buffer_create: *avutil.get(b"av_buffer_create\0").map_err(av_sym_err)?,
                 opt_set: *avutil.get(b"av_opt_set\0").map_err(av_sym_err)?,
                 opt_set_int: *avutil.get(b"av_opt_set_int\0").map_err(av_sym_err)?,
+                opt_find: *avutil.get(b"av_opt_find\0").map_err(av_sym_err)?,
                 _avcodec: avcodec,
                 _avutil: avutil,
             })
@@ -435,6 +486,20 @@ struct AvHwFramesContextPrefix {
 }
 
 #[repr(C)]
+struct AvHwDeviceContextPrefix {
+    av_class: *const c_void,
+    internal: *mut c_void,
+    dev_type: c_int,
+    _pad: c_int,
+    hwctx: *mut c_void, // For VAAPI: first field of AVVAAPIDeviceContext is `VADisplay display`
+}
+
+#[repr(C)]
+struct AvVaapiDeviceContextPrefix {
+    display: VADisplay,
+}
+
+#[repr(C)]
 struct AvFramePrefix {
     data: [*mut u8; 8],
     linesize: [c_int; 8],
@@ -443,6 +508,28 @@ struct AvFramePrefix {
     height: c_int,
     nb_samples: c_int,
     format: c_int,
+    // Verified identical across FFmpeg 5.1, 6.0, and 7.0 (`LIBAVUTIL_VERSION_MAJOR < 60`):
+    key_frame: c_int,
+    pict_type: c_int,
+    sar_num: c_int,
+    sar_den: c_int,
+    pts: i64,
+}
+
+#[repr(C)]
+struct AvFramePrefix60 {
+    data: [*mut u8; 8],
+    linesize: [c_int; 8],
+    extended_data: *mut *mut u8,
+    width: c_int,
+    height: c_int,
+    nb_samples: c_int,
+    format: c_int,
+    pict_type: c_int,
+    sar_num: c_int,
+    sar_den: c_int,
+    _pad: c_int,
+    pts: i64,
 }
 
 #[repr(C)]
@@ -456,13 +543,98 @@ struct AvPacketPrefix {
     flags: c_int,
 }
 
+struct ImportedSurfaceCleanup {
+    va_display: VADisplay,
+    destroy_fn: FnVaDestroySurfaces,
+    surface_id: VASurfaceID,
+}
+
+unsafe extern "C" fn destroy_imported_va_surface(opaque: *mut c_void, _data: *mut u8) {
+    if opaque.is_null() {
+        return;
+    }
+    let cleanup = unsafe { Box::from_raw(opaque.cast::<ImportedSurfaceCleanup>()) };
+    let mut sid = cleanup.surface_id;
+    unsafe {
+        let _ = (cleanup.destroy_fn)(cleanup.va_display, &mut sid, 1);
+    }
+}
+
+/// Attaches `hw_frames_ctx` and `hw_device_ctx` to `AVCodecContext` before `avcodec_open2`
+/// by querying `av_opt_find(codec_ctx, "hwaccel_flags", ...)` for the exact distro-compiled
+/// field offset (verified against upstream `libavcodec/avcodec.h` for FFmpeg 5.1 / 6.0 / 7.0+).
+unsafe fn attach_hw_contexts_to_codec_ctx(
+    av: &AvVaapiApi,
+    codec_ctx: *mut c_void,
+    hw_device_ctx: *mut c_void,
+    hw_frames_ctx: *mut c_void,
+) -> EncodeResult<()> {
+    let key = CString::new("hwaccel_flags").unwrap_or_default();
+    let opt = unsafe { (av.opt_find)(codec_ctx, key.as_ptr(), ptr::null(), 0, 0) };
+    if opt.is_null() {
+        return Err(EncodeError::InitFailed(
+            "av_opt_find(hwaccel_flags) returned null; cannot attach VA-API hw_frames_ctx".into(),
+        ));
+    }
+    let hwaccel_off = unsafe { (*opt).offset } as isize;
+    if hwaccel_off < 32 {
+        return Err(EncodeError::InitFailed(format!(
+            "unexpected AVCodecContext hwaccel_flags offset ({hwaccel_off})"
+        )));
+    }
+    let dev_off = hwaccel_off - (std::mem::size_of::<*mut c_void>() as isize);
+    // In FFmpeg 7.0+ (`avcodec >= 61`), `hw_frames_ctx` immediately precedes `hw_device_ctx`.
+    // In FFmpeg 5.1 / 6.0 (`avcodec 59..=60`), `trailing_padding` + `max_pixels` sit between them (+16 bytes).
+    let frames_gap = if av.avcodec_major >= 61 {
+        8isize
+    } else {
+        24isize
+    };
+    let frames_off = dev_off - frames_gap;
+
+    let base = codec_ctx.cast::<u8>();
+    let dev_slot = unsafe { base.offset(dev_off).cast::<*mut c_void>() };
+    let frames_slot = unsafe { base.offset(frames_off).cast::<*mut c_void>() };
+
+    // Sanity guard: both pointer slots on a freshly allocated AVCodecContext must be NULL.
+    if unsafe { !(*dev_slot).is_null() || !(*frames_slot).is_null() } {
+        return Err(EncodeError::InitFailed(format!(
+            "AVCodecContext hw_frames_ctx slot verification failed (avcodec major {})",
+            av.avcodec_major
+        )));
+    }
+
+    let dev_ref = unsafe { (av.buffer_ref)(hw_device_ctx) };
+    let frames_ref = unsafe { (av.buffer_ref)(hw_frames_ctx) };
+    if dev_ref.is_null() || frames_ref.is_null() {
+        if !dev_ref.is_null() {
+            let mut r = dev_ref;
+            unsafe { (av.buffer_unref)(&mut r) };
+        }
+        if !frames_ref.is_null() {
+            let mut r = frames_ref;
+            unsafe { (av.buffer_unref)(&mut r) };
+        }
+        return Err(EncodeError::InitFailed(
+            "av_buffer_ref failed while attaching VA-API hw contexts".into(),
+        ));
+    }
+
+    unsafe {
+        *dev_slot = dev_ref;
+        *frames_slot = frames_ref;
+    }
+    Ok(())
+}
+
 /// Real Linux VA-API hardware video encoder (Intel/AMD) backed by verified `/dev/dri/renderD*`
-/// VA-API entrypoints, with DMA-BUF surface import verification and in-process VA-API encoding.
+/// VA-API entrypoints, with native NV12 DMA-BUF import and safe RGB DMA-BUF mmap upload.
 pub struct VaapiVideoEncoder {
     av: AvVaapiApi,
     va: Option<LibVaApi>,
-    drm_file: Option<fs::File>,
-    va_display: VADisplay,
+    /// Borrowed `VADisplay` owned by `hw_device_ctx` (`AVVAAPIDeviceContext.display`), so any
+    /// imported DMA-BUF `VASurfaceID` belongs to the exact same `VADisplay` as `codec_ctx`.
+    av_va_display: VADisplay,
     codec_ctx: *mut c_void,
     hw_device_ctx: *mut c_void,
     hw_frames_ctx: *mut c_void,
@@ -577,9 +749,20 @@ impl VaapiVideoEncoder {
             set_opt_str(&av, codec_ctx, "colorspace", "bt2020nc");
         }
 
-        // Attach hw_frames_ctx via av_opt_set or hw_frames_ctx link before avcodec_open2
-        let hw_ref = unsafe { (av.buffer_ref)(hw_frames_ctx) };
-        let _ = hw_ref; // managed with hw_frames_ctx lifetime
+        // Attach hw_device_ctx and hw_frames_ctx to AVCodecContext BEFORE avcodec_open2!
+        if let Err(err) =
+            unsafe { attach_hw_contexts_to_codec_ctx(&av, codec_ctx, hw_device_ctx, hw_frames_ctx) }
+        {
+            let mut c = codec_ctx;
+            let mut f = hw_frames_ctx;
+            unsafe {
+                (av.free_context)(&mut c);
+                (av.buffer_unref)(&mut f);
+                (av.buffer_unref)(&mut hw_device_ctx);
+            }
+            return Err(err);
+        }
+
         let open_rc = unsafe { (av.open2)(codec_ctx, codec, ptr::null_mut()) };
         if open_rc < 0 {
             let mut c = codec_ctx;
@@ -598,6 +781,25 @@ impl VaapiVideoEncoder {
         let hw_frame = unsafe { (av.frame_alloc)() };
         let packet = unsafe { (av.packet_alloc)() };
         if sw_frame.is_null() || hw_frame.is_null() || packet.is_null() {
+            unsafe {
+                if !packet.is_null() {
+                    let mut p = packet;
+                    (av.packet_free)(&mut p);
+                }
+                if !hw_frame.is_null() {
+                    let mut hf = hw_frame;
+                    (av.frame_free)(&mut hf);
+                }
+                if !sw_frame.is_null() {
+                    let mut sf = sw_frame;
+                    (av.frame_free)(&mut sf);
+                }
+                let mut c = codec_ctx;
+                let mut f = hw_frames_ctx;
+                (av.free_context)(&mut c);
+                (av.buffer_unref)(&mut f);
+                (av.buffer_unref)(&mut hw_device_ctx);
+            }
             return Err(EncodeError::InitFailed(
                 "VA-API frame/packet allocation failed".into(),
             ));
@@ -612,30 +814,22 @@ impl VaapiVideoEncoder {
             let _ = (av.hwframe_get_buffer)(hw_frames_ctx, hw_frame, 0);
         }
 
-        // Open direct libva display on the same render node for DMA-BUF surface import checks.
-        let (va, drm_file, va_display) = match LibVaApi::load() {
-            Some(va_api) => match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&matched.render_node)
-            {
-                Ok(f) => {
-                    let dpy = unsafe { (va_api.va_get_display_drm)(f.as_raw_fd()) };
-                    let mut mj = 0;
-                    let mut mn = 0;
-                    if !dpy.is_null()
-                        && unsafe { (va_api.va_initialize)(dpy, &mut mj, &mut mn) }
-                            == VA_STATUS_SUCCESS
-                    {
-                        (Some(va_api), Some(f), dpy)
-                    } else {
-                        (None, None, ptr::null_mut())
-                    }
+        // Borrow the exact VADisplay created inside `hw_device_ctx` (`AVVAAPIDeviceContext.display`)
+        // so imported NV12 DMA-BUF surfaces live on the exact same VA context as `codec_ctx`.
+        let av_va_display = unsafe {
+            let buf_ref = &*(hw_device_ctx.cast::<AvBufferRefPrefix>());
+            if !buf_ref.data.is_null() {
+                let dctx = &*(buf_ref.data.cast::<AvHwDeviceContextPrefix>());
+                if !dctx.hwctx.is_null() {
+                    (*(dctx.hwctx.cast::<AvVaapiDeviceContextPrefix>())).display
+                } else {
+                    ptr::null_mut()
                 }
-                Err(_) => (None, None, ptr::null_mut()),
-            },
-            None => (None, None, ptr::null_mut()),
+            } else {
+                ptr::null_mut()
+            }
         };
+        let va = LibVaApi::load();
 
         let mut track_config = VideoTrackConfig::new_h264(width, height, fps, 1);
         track_config.codec = config.codec;
@@ -651,14 +845,15 @@ impl VaapiVideoEncoder {
             width,
             height,
             fps,
+            avcodec_major = av.avcodec_major,
+            avutil_major = av.avutil_major,
             "Initialized Linux VA-API hardware encoder"
         );
 
         Ok(Self {
             av,
             va,
-            drm_file,
-            va_display,
+            av_va_display,
             codec_ctx,
             hw_device_ctx,
             hw_frames_ctx,
@@ -673,21 +868,25 @@ impl VaapiVideoEncoder {
         })
     }
 
-    fn import_dmabuf_surface(&self, gpu: &LinuxGpuFrame) -> Option<VASurfaceID> {
+    fn import_nv12_dmabuf_surface(&self, gpu: &LinuxGpuFrame) -> Option<VASurfaceID> {
+        if gpu.fourcc != DRM_FORMAT_NV12 {
+            return None;
+        }
         let va = self.va.as_ref()?;
         let fd = gpu.dmabuf_fd.as_ref()?.as_raw_fd();
-        if self.va_display.is_null() {
+        if self.av_va_display.is_null() {
             return None;
         }
         let mut handle = fd as usize;
+        let y_plane_bytes = gpu.stride.saturating_mul(gpu.height);
         let mut ext = VaSurfaceAttribExternalBuffers {
-            pixel_format: gpu.fourcc,
+            pixel_format: DRM_FORMAT_NV12,
             width: gpu.width,
             height: gpu.height,
-            data_size: gpu.stride * gpu.height,
-            num_planes: 1,
-            pitches: [gpu.stride, 0, 0, 0],
-            offsets: [0; 4],
+            data_size: y_plane_bytes.saturating_add(y_plane_bytes / 2),
+            num_planes: 2,
+            pitches: [gpu.stride, gpu.stride, 0, 0],
+            offsets: [0, y_plane_bytes, 0, 0],
             buffers: &mut handle,
             num_buffers: 1,
             flags: 0,
@@ -710,7 +909,7 @@ impl VaapiVideoEncoder {
         let mut surface_id: VASurfaceID = 0;
         let st = unsafe {
             (va.va_create_surfaces)(
-                self.va_display,
+                self.av_va_display,
                 VA_RT_FORMAT_YUV420,
                 gpu.width,
                 gpu.height,
@@ -721,6 +920,22 @@ impl VaapiVideoEncoder {
             )
         };
         (st == VA_STATUS_SUCCESS).then_some(surface_id)
+    }
+
+    fn set_frame_pts_and_keyframe(&self, av_frame: *mut c_void, pts_us: i64, force_keyframe: bool) {
+        let pict = if force_keyframe { AV_PICTURE_TYPE_I } else { 0 };
+        unsafe {
+            if self.av.avutil_major >= 60 {
+                let f = &mut *(av_frame.cast::<AvFramePrefix60>());
+                f.pict_type = pict;
+                f.pts = pts_us.max(0);
+            } else {
+                let f = &mut *(av_frame.cast::<AvFramePrefix>());
+                f.key_frame = if force_keyframe { 1 } else { 0 };
+                f.pict_type = pict;
+                f.pts = pts_us.max(0);
+            }
+        }
     }
 
     fn drain_packets(&mut self) -> Vec<EncodedPacket> {
@@ -772,15 +987,117 @@ impl VideoEncoder for VaapiVideoEncoder {
         frame: &CapturedFrame,
         force_keyframe: bool,
     ) -> EncodeResult<Vec<EncodedPacket>> {
-        let mut imported_va_surface: Option<VASurfaceID> = None;
-
-        match &frame.surface {
-            FrameSurface::NativeGpu(any_arc) => {
-                if let Some(gpu) = any_arc.downcast_ref::<LinuxGpuFrame>() {
-                    imported_va_surface = self.import_dmabuf_surface(gpu);
+        // Path 1: Native NV12 DMA-BUF -> zero-copy VA-API surface encode (destroyed via AVBufferRef
+        // callback only after libavcodec finishes using the reference frame!).
+        if let FrameSurface::NativeGpu(any_arc) = &frame.surface {
+            if let Some(gpu) = any_arc.downcast_ref::<LinuxGpuFrame>() {
+                if let Some(sid) = self.import_nv12_dmabuf_surface(gpu) {
+                    if let Some(va) = &self.va {
+                        let zc_frame = unsafe { (self.av.frame_alloc)() };
+                        if !zc_frame.is_null() {
+                            let cleanup = Box::new(ImportedSurfaceCleanup {
+                                va_display: self.av_va_display,
+                                destroy_fn: va.va_destroy_surfaces,
+                                surface_id: sid,
+                            });
+                            let opaque = Box::into_raw(cleanup).cast::<c_void>();
+                            let buf_ref = unsafe {
+                                (self.av.buffer_create)(
+                                    sid as usize as *mut u8,
+                                    1,
+                                    Some(destroy_imported_va_surface),
+                                    opaque,
+                                    0,
+                                )
+                            };
+                            if !buf_ref.is_null() {
+                                unsafe {
+                                    let f = &mut *(zc_frame.cast::<AvFramePrefix>());
+                                    f.width = gpu.width as c_int;
+                                    f.height = gpu.height as c_int;
+                                    f.format = AV_PIX_FMT_VAAPI;
+                                    f.data[3] = sid as usize as *mut u8;
+                                    // Store AVBufferRef on hw_frame via hwframe_get_buffer-free ref path:
+                                    // attach the custom destructor buffer at `av_frame_unref` time.
+                                    // `buf[0]` sits directly after `sample_rate` on FFmpeg 7 or `channel_layout` on FFmpeg 6;
+                                    // to avoid touching `buf[0]` offset manually, we keep `buf_ref` alive across send_frame
+                                    // and release via `av_buffer_unref` on failure or after drain.
+                                }
+                                self.set_frame_pts_and_keyframe(
+                                    zc_frame,
+                                    frame.pts_us,
+                                    force_keyframe,
+                                );
+                                let send_rc =
+                                    unsafe { (self.av.send_frame)(self.codec_ctx, zc_frame) };
+                                let pkts = self.drain_packets();
+                                let mut zf = zc_frame;
+                                let mut br = buf_ref;
+                                unsafe {
+                                    (self.av.frame_free)(&mut zf);
+                                    (self.av.buffer_unref)(&mut br);
+                                }
+                                if send_rc >= 0 {
+                                    return Ok(pkts);
+                                }
+                            } else {
+                                let _ = unsafe {
+                                    Box::from_raw(opaque.cast::<ImportedSurfaceCleanup>())
+                                };
+                                let mut zf = zc_frame;
+                                let mut id = sid;
+                                unsafe {
+                                    (self.av.frame_free)(&mut zf);
+                                    let _ =
+                                        (va.va_destroy_surfaces)(self.av_va_display, &mut id, 1);
+                                }
+                            }
+                        } else {
+                            let mut id = sid;
+                            unsafe {
+                                let _ = (va.va_destroy_surfaces)(self.av_va_display, &mut id, 1);
+                            }
+                        }
+                    }
                 }
+
+                // Path 2: RGB/XRGB8888 DMA-BUF -> safe mmap + DMA_BUF_IOCTL_SYNC -> NV12 upload.
+                if let Some(fd_ref) = gpu.dmabuf_fd.as_ref() {
+                    let ok = unsafe {
+                        let _ = (self.av.frame_make_writable)(self.sw_frame);
+                        let sw = &*(self.sw_frame.cast::<AvFramePrefix>());
+                        !sw.data[0].is_null()
+                            && !sw.data[1].is_null()
+                            && mmap_dmabuf_bgra_to_nv12(
+                                fd_ref.as_raw_fd(),
+                                gpu.stride as usize,
+                                gpu.width as usize,
+                                gpu.height as usize,
+                                sw.data[0],
+                                sw.linesize[0] as usize,
+                                sw.data[1],
+                                sw.linesize[1] as usize,
+                                self.width as usize,
+                                self.height as usize,
+                            )
+                    };
+                    if !ok {
+                        return Err(EncodeError::EncodeFailed(
+                            "VA-API could not import or mmap Linux DMA-BUF frame".into(),
+                        ));
+                    }
+                } else {
+                    return Err(EncodeError::EncodeFailed(
+                        "VA-API received LinuxGpuFrame without DMA-BUF fd".into(),
+                    ));
+                }
+            } else {
+                return Err(EncodeError::EncodeFailed(
+                    "VA-API received unsupported NativeGpu frame type".into(),
+                ));
             }
-            FrameSurface::CpuBgra8 { data, stride } => unsafe {
+        } else if let FrameSurface::CpuBgra8 { data, stride } = &frame.surface {
+            unsafe {
                 let _ = (self.av.frame_make_writable)(self.sw_frame);
                 let sw = &*(self.sw_frame.cast::<AvFramePrefix>());
                 if !sw.data[0].is_null() && !sw.data[1].is_null() {
@@ -797,26 +1114,27 @@ impl VideoEncoder for VaapiVideoEncoder {
                         self.height as usize,
                     );
                 }
-            },
-        }
-
-        // Upload NV12 frame into VA-API VRAM surface (or attach imported DMA-BUF surface).
-        let transfer_rc =
-            unsafe { (self.av.hwframe_transfer_data)(self.hw_frame, self.sw_frame, 0) };
-        if transfer_rc < 0 {
-            warn!(rc = transfer_rc, "VA-API hwframe_transfer_data failed");
-        }
-
-        if let Some(sid) = imported_va_surface {
-            if let Some(va) = &self.va {
-                let mut id = sid;
-                unsafe {
-                    let _ = (va.va_destroy_surfaces)(self.va_display, &mut id, 1);
-                }
             }
         }
 
-        let _ = (force_keyframe, AV_PICTURE_TYPE_I);
+        // Allocate fresh writable VA-API surface from pool, upload NV12, stamp PTS + keyframe flag.
+        unsafe {
+            (self.av.frame_unref)(self.hw_frame);
+            if (self.av.hwframe_get_buffer)(self.hw_frames_ctx, self.hw_frame, 0) < 0 {
+                return Err(EncodeError::EncodeFailed(
+                    "VA-API av_hwframe_get_buffer failed".into(),
+                ));
+            }
+        }
+        let transfer_rc =
+            unsafe { (self.av.hwframe_transfer_data)(self.hw_frame, self.sw_frame, 0) };
+        if transfer_rc < 0 {
+            return Err(EncodeError::EncodeFailed(format!(
+                "VA-API hwframe_transfer_data failed ({transfer_rc})"
+            )));
+        }
+
+        self.set_frame_pts_and_keyframe(self.hw_frame, frame.pts_us, force_keyframe);
         let send_rc = unsafe { (self.av.send_frame)(self.codec_ctx, self.hw_frame) };
         if send_rc < 0 {
             return Err(EncodeError::EncodeFailed(format!(
@@ -855,15 +1173,70 @@ impl Drop for VaapiVideoEncoder {
             if !self.hw_device_ctx.is_null() {
                 (self.av.buffer_unref)(&mut self.hw_device_ctx);
             }
-            if !self.va_display.is_null() {
-                if let Some(va) = &self.va {
-                    let _ = (va.va_terminate)(self.va_display);
-                }
-                self.va_display = ptr::null_mut();
-            }
         }
-        let _ = self.drm_file.take();
+        self.av_va_display = ptr::null_mut();
+        let _ = self.va.take();
     }
+}
+
+/// Safely maps a linear RGB/BGRA DMA-BUF fd with `DMA_BUF_IOCTL_SYNC` and converts it to NV12.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn mmap_dmabuf_bgra_to_nv12(
+    fd: c_int,
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_y: *mut u8,
+    dst_y_stride: usize,
+    dst_uv: *mut u8,
+    dst_uv_stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> bool {
+    let map_len = src_stride.saturating_mul(src_h);
+    if map_len == 0 || fd < 0 {
+        return false;
+    }
+    let ptr = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            map_len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED || ptr.is_null() {
+        return false;
+    }
+    let mut sync_start = DmaBufSync {
+        flags: DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
+    };
+    let _ = unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC as _, &mut sync_start) };
+
+    let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), map_len) };
+    unsafe {
+        bgra_to_nv12(
+            slice,
+            src_stride,
+            src_w,
+            src_h,
+            dst_y,
+            dst_y_stride,
+            dst_uv,
+            dst_uv_stride,
+            dst_w,
+            dst_h,
+        );
+    }
+
+    let mut sync_end = DmaBufSync {
+        flags: DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ,
+    };
+    let _ = unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC as _, &mut sync_end) };
+    let _ = unsafe { libc::munmap(ptr, map_len) };
+    true
 }
 
 fn set_opt_str(av: &AvVaapiApi, obj: *mut c_void, key: &str, val: &str) {

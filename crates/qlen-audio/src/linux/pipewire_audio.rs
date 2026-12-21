@@ -168,15 +168,78 @@ fn sym_err(e: libloading::Error) -> AudioError {
     AudioError::InitFailed(format!("PipeWire audio symbol lookup failed: {e}"))
 }
 
+const RT_RING_SLOTS: usize = 64;
+const RT_SLOT_MAX_SAMPLES: usize = 4096 * 2; // Up to 4096 stereo f32 frames (~85 ms) pre-allocated
+
+struct RawAudioSlot {
+    pts_us: i64,
+    len: usize,
+    samples: Vec<f32>,
+}
+
+struct PreallocatedAudioRing {
+    slots: Vec<RawAudioSlot>,
+    read_idx: usize,
+    write_idx: usize,
+    count: usize,
+}
+
+impl PreallocatedAudioRing {
+    fn new() -> Self {
+        let mut slots = Vec::with_capacity(RT_RING_SLOTS);
+        for _ in 0..RT_RING_SLOTS {
+            slots.push(RawAudioSlot {
+                pts_us: 0,
+                len: 0,
+                samples: vec![0.0f32; RT_SLOT_MAX_SAMPLES],
+            });
+        }
+        Self {
+            slots,
+            read_idx: 0,
+            write_idx: 0,
+            count: 0,
+        }
+    }
+
+    /// Zero-allocation write for the PipeWire RT thread.
+    fn push_copy(&mut self, pts_us: i64, src: &[f32]) {
+        let copy_len = src.len().min(RT_SLOT_MAX_SAMPLES) & !1;
+        if copy_len < 2 {
+            return;
+        }
+        if self.count == RT_RING_SLOTS {
+            self.read_idx = (self.read_idx + 1) % RT_RING_SLOTS;
+            self.count -= 1;
+        }
+        let slot = &mut self.slots[self.write_idx];
+        slot.pts_us = pts_us;
+        slot.len = copy_len;
+        slot.samples[..copy_len].copy_from_slice(&src[..copy_len]);
+        self.write_idx = (self.write_idx + 1) % RT_RING_SLOTS;
+        self.count += 1;
+    }
+
+    fn drain_into(&mut self, out: &mut Vec<(i64, Vec<f32>)>) {
+        while self.count > 0 {
+            let slot = &self.slots[self.read_idx];
+            out.push((slot.pts_us, slot.samples[..slot.len].to_vec()));
+            self.read_idx = (self.read_idx + 1) % RT_RING_SLOTS;
+            self.count -= 1;
+        }
+    }
+}
+
 struct PwAudioCallbackCtx {
     stream: *mut c_void,
     dequeue_fn: FnPwStreamDequeueBuffer,
     queue_fn: FnPwStreamQueueBuffer,
-    queue: Mutex<Vec<AudioPacketPcm>>,
-    xlr: Mutex<XlrAutoCenter>,
-    gate: Mutex<AdaptiveMicGate>,
-    denoiser: Mutex<CleanMicDenoiser>,
-    jitter: Mutex<BurstJitterTracker>,
+    ring: Mutex<PreallocatedAudioRing>,
+}
+
+fn safe_audio_chunk_sample_count(maxsize: usize, offset: usize, byte_size: usize) -> usize {
+    let clamped_bytes = maxsize.saturating_sub(offset).min(byte_size);
+    (clamped_bytes / std::mem::size_of::<f32>()) & !1
 }
 
 extern "C" fn on_pw_audio_process(user_data: *mut c_void) {
@@ -200,37 +263,21 @@ extern "C" fn on_pw_audio_process(user_data: *mut c_void) {
         let data0 = unsafe { &*(*spa_buf).datas };
         if !data0.data.is_null() && !data0.chunk.is_null() {
             let chunk = unsafe { &*data0.chunk };
-            let byte_size = chunk.size as usize;
             let offset = chunk.offset as usize;
-            let sample_count = byte_size / std::mem::size_of::<f32>();
+            let sample_count =
+                safe_audio_chunk_sample_count(data0.maxsize as usize, offset, chunk.size as usize);
             if sample_count >= 2 {
-                let raw = unsafe {
-                    std::slice::from_raw_parts(
-                        data0.data.cast::<u8>().add(offset).cast::<f32>(),
-                        sample_count,
-                    )
-                };
-                let mut stereo = raw.to_vec();
-                let frames = stereo.len() / 2;
-
-                ctx.xlr.lock().process_in_place(&mut stereo);
-                ctx.denoiser.lock().process_in_place(&mut stereo);
-                ctx.gate.lock().process_in_place(&mut stereo);
-                let is_silent = stereo.iter().all(|&s| s.abs() < 1e-5);
-                let pts_us =
-                    ctx.jitter
-                        .lock()
-                        .align_pts_us(shared_monotonic_us(), frames, is_silent);
-
-                let mut q = ctx.queue.lock();
-                if q.len() >= 128 {
-                    q.remove(0);
+                // Use non-blocking `try_lock` + pre-allocated ring so the PipeWire RT thread
+                // never blocks, allocates, or runs RNNoise DSP!
+                let raw_bytes = unsafe { data0.data.cast::<u8>().add(offset) };
+                if (raw_bytes as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+                    let raw = unsafe {
+                        std::slice::from_raw_parts(raw_bytes.cast::<f32>(), sample_count)
+                    };
+                    if let Some(mut ring) = ctx.ring.try_lock() {
+                        ring.push_copy(shared_monotonic_us(), raw);
+                    }
                 }
-                q.push(AudioPacketPcm {
-                    pts_us,
-                    sample_rate: TARGET_SAMPLE_RATE,
-                    stereo_f32: stereo,
-                });
             }
         }
     }
@@ -337,6 +384,10 @@ pub struct PipeWireAudioStream {
     stream: *mut c_void,
     _events: Box<PwStreamEvents>,
     cb_ctx: Box<PwAudioCallbackCtx>,
+    xlr: XlrAutoCenter,
+    gate: AdaptiveMicGate,
+    denoiser: CleanMicDenoiser,
+    jitter: BurstJitterTracker,
     stopped: bool,
 }
 
@@ -418,14 +469,7 @@ impl PipeWireAudioStream {
             stream: ptr::null_mut(),
             dequeue_fn: api.pw_stream_dequeue_buffer,
             queue_fn: api.pw_stream_queue_buffer,
-            queue: Mutex::new(Vec::with_capacity(64)),
-            xlr: Mutex::new(XlrAutoCenter::new(is_mic && xlr_auto_center)),
-            gate: Mutex::new(AdaptiveMicGate::new(
-                TARGET_SAMPLE_RATE,
-                is_mic && mic_gate_enabled,
-            )),
-            denoiser: Mutex::new(CleanMicDenoiser::new(is_mic && clean_mic_rnnoise)),
-            jitter: Mutex::new(BurstJitterTracker::new(TARGET_SAMPLE_RATE)),
+            ring: Mutex::new(PreallocatedAudioRing::new()),
         });
 
         let events = Box::new(PwStreamEvents {
@@ -503,6 +547,10 @@ impl PipeWireAudioStream {
             stream,
             _events: events,
             cb_ctx,
+            xlr: XlrAutoCenter::new(is_mic && xlr_auto_center),
+            gate: AdaptiveMicGate::new(TARGET_SAMPLE_RATE, is_mic && mic_gate_enabled),
+            denoiser: CleanMicDenoiser::new(is_mic && clean_mic_rnnoise),
+            jitter: BurstJitterTracker::new(TARGET_SAMPLE_RATE),
             stopped: false,
         })
     }
@@ -510,8 +558,26 @@ impl PipeWireAudioStream {
 
 impl AudioCaptureStream for PipeWireAudioStream {
     fn drain_packets(&mut self) -> Vec<AudioPacketPcm> {
-        let mut q = self.cb_ctx.queue.lock();
-        std::mem::take(&mut *q)
+        let mut raw_chunks = Vec::new();
+        {
+            let mut ring = self.cb_ctx.ring.lock();
+            ring.drain_into(&mut raw_chunks);
+        }
+        let mut out = Vec::with_capacity(raw_chunks.len());
+        for (raw_pts_us, mut stereo) in raw_chunks {
+            let frames = stereo.len() / 2;
+            self.xlr.process_in_place(&mut stereo);
+            self.denoiser.process_in_place(&mut stereo);
+            self.gate.process_in_place(&mut stereo);
+            let is_silent = stereo.iter().all(|&s| s.abs() < 1e-5);
+            let pts_us = self.jitter.align_pts_us(raw_pts_us, frames, is_silent);
+            out.push(AudioPacketPcm {
+                pts_us,
+                sample_rate: TARGET_SAMPLE_RATE,
+                stereo_f32: stereo,
+            });
+        }
+        out
     }
 
     fn stop(&mut self) {

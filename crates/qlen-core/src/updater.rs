@@ -548,6 +548,21 @@ where
     Ok(())
 }
 
+/// Returns `true` only when the downloaded asset can safely replace the running executable in place.
+///
+/// On Windows, portable `Qlen.exe` always supports atomic in-place swap.
+/// On Linux, `.AppImage` supports in-place swap ONLY when `$APPIMAGE` is set (actual AppImage
+/// runtime); Flatpak (`/app/bin/Qlen`) and standalone ELF installs stage safely into `~/Downloads`.
+pub fn can_in_place_swap_asset(os: &str, asset_name: &str, appimage_env: Option<&str>) -> bool {
+    if os == "windows" {
+        return true;
+    }
+    asset_name.ends_with(".AppImage")
+        && appimage_env
+            .map(str::trim)
+            .is_some_and(|path| !path.is_empty())
+}
+
 /// Resolves the actual binary path to swap during an atomic self-update.
 ///
 /// When running inside a Linux AppImage, `std::env::current_exe()` points inside the read-only
@@ -621,9 +636,12 @@ pub fn download_verify_and_apply_update(
     let expected_sha = lookup_sha256_in_manifest(&manifest_text, &asset_name)
         .ok_or_else(|| UpdateError::MissingDigest(asset_name.clone()))?;
 
-    // Portable single-executable self-update (Windows `Qlen.exe` & Linux `.AppImage`).
-    let can_in_place_swap = cfg!(target_os = "windows") || asset_name.ends_with(".AppImage");
+    // Portable single-executable self-update: Windows `Qlen.exe`, or Linux `.AppImage` ONLY when
+    // actually running inside an AppImage (`$APPIMAGE` set). Flatpak / standalone ELF builds
+    // safely stage into `~/Downloads` instead of attempting to overwrite a read-only or raw ELF.
     let appimage_env = std::env::var("APPIMAGE").ok();
+    let can_in_place_swap =
+        can_in_place_swap_asset(std::env::consts::OS, &asset_name, appimage_env.as_deref());
     let swap_target = resolve_update_swap_target(current_exe, &asset_name, appimage_env.as_deref());
 
     let stage_dir = if can_in_place_swap {
@@ -958,5 +976,27 @@ mod tests {
 
         let dmg_dir = resolve_macos_dmg_staging_dir(Some("/Users/alex"));
         assert_eq!(dmg_dir, PathBuf::from("/Users/alex").join("Downloads"));
+
+        assert!(can_in_place_swap_asset("windows", "Qlen.exe", None));
+        assert!(can_in_place_swap_asset(
+            "linux",
+            "Qlen-0.2.0-linux-x86_64.AppImage",
+            Some(real_appimage)
+        ));
+        assert!(!can_in_place_swap_asset(
+            "linux",
+            "Qlen-0.2.0-linux-x86_64.AppImage",
+            None
+        ));
+        assert!(!can_in_place_swap_asset(
+            "linux",
+            "Qlen-0.2.0-linux-x86_64.AppImage",
+            Some("   ")
+        ));
+        assert!(!can_in_place_swap_asset(
+            "macos",
+            "Qlen-0.2.0-macos-arm64.dmg",
+            None
+        ));
     }
 }

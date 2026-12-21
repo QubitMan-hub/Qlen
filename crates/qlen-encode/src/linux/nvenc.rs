@@ -1,15 +1,17 @@
 use std::ffi::{c_int, c_uint, c_void};
+use std::os::fd::AsRawFd;
 use std::ptr;
 
 use bytes::Bytes;
 use libloading::Library;
+use qlen_capture::linux::LinuxGpuFrame;
 use qlen_capture::{CapturedFrame, FrameSurface};
 use qlen_core::{
     BitstreamFormat, ColorSpace, EncodedPacket, HdrMode, MediaKind, VideoCodec, VideoTrackConfig,
 };
 use tracing::debug;
 
-use super::vaapi::{bgra_to_nv12, extract_annex_b_params};
+use super::vaapi::{bgra_to_nv12, extract_annex_b_params, mmap_dmabuf_bgra_to_nv12};
 use crate::{EncodeError, EncodeResult, EncoderCapability, VideoEncoder, VideoEncoderConfig};
 
 // NVIDIA NVENC SDK 11/12 stable ABI GUIDs & constants
@@ -53,6 +55,10 @@ const NVENCAPI_VERSION: u32 = NVENCAPI_MAJOR_VERSION | (NVENCAPI_MINOR_VERSION <
 const fn nvenc_struct_ver(ver: u32) -> u32 {
     NVENCAPI_VERSION | (ver << 16) | (0x7 << 28)
 }
+/// NVENC SDK 12 extended struct version macro (`NVENCAPI_STRUCT_VERSION(ver) | (1u << 31)`).
+const fn nvenc_struct_ver_ext(ver: u32) -> u32 {
+    nvenc_struct_ver(ver) | (1u32 << 31)
+}
 
 const NV_ENC_DEVICE_TYPE_CUDA: u32 = 1;
 const NV_ENC_BUFFER_FORMAT_NV12: u32 = 0x0000_0001;
@@ -62,6 +68,8 @@ const NV_ENC_PIC_FLAG_OUTPUT_SPSPPS: u32 = 0x04;
 const NV_ENC_PIC_FLAG_EOS: u32 = 0x08;
 const NV_ENC_PIC_TYPE_IDR: u32 = 0x03;
 const NV_ENC_TUNING_INFO_LOW_LATENCY: u32 = 2;
+const NV_ENC_PARAMS_RC_CBR: u32 = 0x02;
+const NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME: u32 = 0x01;
 
 #[repr(C)]
 struct NvEncOpenEncodeSessionExParams {
@@ -138,6 +146,68 @@ struct NvEncLockInputBuffer {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct NvEncQp {
+    qp_inter_p: u32,
+    qp_inter_b: u32,
+    qp_intra: u32,
+}
+
+#[repr(C)]
+struct NvEncRcParams {
+    version: u32,
+    rate_control_mode: u32,
+    const_qp: NvEncQp,
+    average_bit_rate: u32,
+    max_bit_rate: u32,
+    vbv_buffer_size: u32,
+    vbv_initial_delay: u32,
+    flags_bitfield: u32,
+    min_qp: NvEncQp,
+    max_qp: NvEncQp,
+    initial_rc_qp: NvEncQp,
+    temporal_layer_idx_mask: u32,
+    temporal_layer_qp: [u8; 8],
+    target_quality: u8,
+    target_quality_lsb: u8,
+    lookahead_depth: u16,
+    low_delay_key_frame_scale: u8,
+    y_dc_qp_index_offset: i8,
+    u_dc_qp_index_offset: i8,
+    v_dc_qp_index_offset: i8,
+    qp_map_mode: u32,
+    multi_pass: u32,
+    alpha_layer_bitrate_ratio: u32,
+    cb_qp_index_offset: i8,
+    cr_qp_index_offset: i8,
+    reserved2: u16,
+    reserved: [u32; 4],
+}
+
+#[repr(C)]
+struct NvEncConfig {
+    version: u32,
+    profile_guid: Guid,
+    gop_length: u32,
+    frame_interval_p: i32,
+    mono_chrome_encoding: u32,
+    frame_field_mode: u32,
+    mv_precision: u32,
+    rc_params: NvEncRcParams,
+    encode_codec_config: [u32; 320],
+    reserved: [u32; 278],
+    reserved2: [*mut c_void; 64],
+}
+
+#[repr(C)]
+struct NvEncPresetConfig {
+    version: u32,
+    preset_cfg: NvEncConfig,
+    reserved1: [u32; 255],
+    reserved2: [*mut c_void; 64],
+}
+
+#[repr(C)]
 struct NvEncPicParams {
     version: u32,
     input_width: u32,
@@ -153,7 +223,8 @@ struct NvEncPicParams {
     buffer_fmt: u32,
     picture_struct: u32,
     picture_type: u32,
-    codec_pic_params: [u32; 256],
+    // Exact 64-bit size of `NV_ENC_CODEC_PIC_PARAMS` in SDK 12.0 (1568 bytes, 8-byte aligned).
+    codec_pic_params: [u64; 196],
     me_hint_counts_per_block: [u64; 2],
     me_external_hints: *mut c_void,
     reserved1: [u32; 6],
@@ -163,8 +234,10 @@ struct NvEncPicParams {
     reserved_bit_fields: u32,
     me_hint_ref_pic_dist: [u16; 2],
     alpha_buffer: *mut c_void,
-    reserved3: [u32; 286],
-    reserved4: [*mut c_void; 59],
+    me_external_sb_hints: *mut c_void,
+    me_sb_hints_count: u32,
+    reserved3: [u32; 285],
+    reserved4: [*mut c_void; 58],
 }
 
 #[repr(C)]
@@ -192,6 +265,7 @@ struct NvEncLockBitstream {
     inter_mb_count: u32,
     average_mv_x: i32,
     average_mv_y: i32,
+    alpha_layer_size_in_bytes: u32,
     reserved1: [u32; 218],
     reserved2: [*mut c_void; 64],
 }
@@ -227,6 +301,8 @@ type FnNvEncLockInputBuffer = unsafe extern "C" fn(*mut c_void, *mut NvEncLockIn
 type FnNvEncUnlockInputBuffer = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
 type FnNvEncGetSequenceParams =
     unsafe extern "C" fn(*mut c_void, *mut NvEncSequenceParamPayload) -> c_int;
+type FnNvEncGetEncodePresetConfigEx =
+    unsafe extern "C" fn(*mut c_void, Guid, Guid, u32, *mut NvEncPresetConfig) -> c_int;
 type FnNvEncDestroyEncoder = unsafe extern "C" fn(*mut c_void) -> c_int;
 
 #[repr(C)]
@@ -263,7 +339,18 @@ struct NvEncodeApiFunctionList {
     nv_enc_destroy_encoder: Option<FnNvEncDestroyEncoder>,
     nv_enc_invalidate_ref_frames: *const c_void,
     nv_enc_open_encode_session_ex: Option<FnNvEncOpenSessionEx>,
-    reserved_tail: [*const c_void; 280],
+    nv_enc_register_resource: *const c_void,
+    nv_enc_unregister_resource: *const c_void,
+    nv_enc_reconfigure_encoder: *const c_void,
+    reserved1: *const c_void,
+    nv_enc_create_mv_buffer: *const c_void,
+    nv_enc_destroy_mv_buffer: *const c_void,
+    nv_enc_run_motion_estimation_only: *const c_void,
+    nv_enc_get_last_error_string: *const c_void,
+    nv_enc_set_io_cuda_streams: *const c_void,
+    nv_enc_get_encode_preset_config_ex: Option<FnNvEncGetEncodePresetConfigEx>,
+    nv_enc_get_sequence_param_ex: *const c_void,
+    reserved_tail: [*const c_void; 277],
 }
 
 type FnNvEncodeApiCreateInstance = unsafe extern "C" fn(*mut NvEncodeApiFunctionList) -> c_int;
@@ -408,7 +495,7 @@ pub fn probe_nvenc_encoders() -> Vec<EncoderCapability> {
                             display_name: name.to_string(),
                             vendor: "NVIDIA".to_string(),
                             hardware_accelerated: true,
-                            zero_copy_gpu: true,
+                            zero_copy_gpu: false,
                             supports_hdr10: hdr10,
                             max_width: 4096,
                             max_height: 2160,
@@ -462,12 +549,38 @@ impl NvencVideoEncoder {
         let fps = (config.fps_num.max(1) / config.fps_den.max(1)).max(1);
         let default_dur_us = (1_000_000 / fps).max(1);
 
+        // Query preset base config and override bitrate, GOP, and zero-reorder-latency IPP mode.
+        let mut preset_cfg: NvEncPresetConfig = unsafe { std::mem::zeroed() };
+        preset_cfg.version = nvenc_struct_ver_ext(4);
+        preset_cfg.preset_cfg.version = nvenc_struct_ver_ext(8);
+        if let Some(get_preset_ex) = rt.fns.nv_enc_get_encode_preset_config_ex {
+            let _ = unsafe {
+                get_preset_ex(
+                    session,
+                    encode_guid,
+                    NV_ENC_PRESET_P4_GUID,
+                    NV_ENC_TUNING_INFO_LOW_LATENCY,
+                    &mut preset_cfg,
+                )
+            };
+        }
+        preset_cfg.preset_cfg.version = nvenc_struct_ver_ext(8);
+        preset_cfg.preset_cfg.gop_length = fps * config.keyframe_interval_secs.clamp(1, 5);
+        preset_cfg.preset_cfg.frame_interval_p = 1; // IPP (zero B-frame reorder latency)
+        preset_cfg.preset_cfg.frame_field_mode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
+        preset_cfg.preset_cfg.rc_params.version = nvenc_struct_ver(1);
+        preset_cfg.preset_cfg.rc_params.rate_control_mode = NV_ENC_PARAMS_RC_CBR;
+        preset_cfg.preset_cfg.rc_params.average_bit_rate = config.bitrate_bps;
+        preset_cfg.preset_cfg.rc_params.max_bit_rate = config.bitrate_bps;
+        preset_cfg.preset_cfg.rc_params.vbv_buffer_size = config.bitrate_bps;
+        preset_cfg.preset_cfg.rc_params.vbv_initial_delay = config.bitrate_bps;
+
         let init_fn = rt
             .fns
             .nv_enc_initialize_encoder
             .ok_or_else(|| EncodeError::InitFailed("nvEncInitializeEncoder missing".into()))?;
         let mut init_params: NvEncInitializeParams = unsafe { std::mem::zeroed() };
-        init_params.version = nvenc_struct_ver(5);
+        init_params.version = nvenc_struct_ver_ext(5);
         init_params.encode_guid = encode_guid;
         init_params.preset_guid = NV_ENC_PRESET_P4_GUID;
         init_params.encode_width = width;
@@ -477,6 +590,7 @@ impl NvencVideoEncoder {
         init_params.frame_rate_num = fps;
         init_params.frame_rate_den = 1;
         init_params.enable_ptd = 1;
+        init_params.encode_config = (&mut preset_cfg.preset_cfg as *mut NvEncConfig).cast();
         init_params.max_encode_width = width;
         init_params.max_encode_height = height;
         init_params.tuning_info = NV_ENC_TUNING_INFO_LOW_LATENCY;
@@ -568,7 +682,7 @@ impl NvencVideoEncoder {
             display_name: format!("NVIDIA NVENC {:?} (Linux)", config.codec),
             vendor: "NVIDIA".to_string(),
             hardware_accelerated: true,
-            zero_copy_gpu: true,
+            zero_copy_gpu: false,
             supports_hdr10: matches!(config.codec, VideoCodec::Hevc | VideoCodec::Av1),
             max_width: 4096,
             max_height: 2160,
@@ -650,28 +764,60 @@ impl VideoEncoder for NvencVideoEncoder {
         let pitch = lock_params.pitch.max(self.width) as usize;
         let dst_y = lock_params.buffer_data_ptr.cast::<u8>();
         let dst_uv = unsafe { dst_y.add(pitch * (self.height as usize)) };
-        if let FrameSurface::CpuBgra8 { data, stride } = &frame.surface {
-            unsafe {
-                bgra_to_nv12(
-                    data,
-                    *stride as usize,
-                    frame.width as usize,
-                    frame.height as usize,
-                    dst_y,
-                    pitch,
-                    dst_uv,
-                    pitch,
-                    self.width as usize,
-                    self.height as usize,
-                );
+        let populated = match &frame.surface {
+            FrameSurface::CpuBgra8 { data, stride } => {
+                unsafe {
+                    bgra_to_nv12(
+                        data,
+                        *stride as usize,
+                        frame.width as usize,
+                        frame.height as usize,
+                        dst_y,
+                        pitch,
+                        dst_uv,
+                        pitch,
+                        self.width as usize,
+                        self.height as usize,
+                    );
+                }
+                true
             }
-        }
+            FrameSurface::NativeGpu(any_arc) => {
+                if let Some(gpu) = any_arc.downcast_ref::<LinuxGpuFrame>() {
+                    if let Some(fd_ref) = gpu.dmabuf_fd.as_ref() {
+                        unsafe {
+                            mmap_dmabuf_bgra_to_nv12(
+                                fd_ref.as_raw_fd(),
+                                gpu.stride as usize,
+                                gpu.width as usize,
+                                gpu.height as usize,
+                                dst_y,
+                                pitch,
+                                dst_uv,
+                                pitch,
+                                self.width as usize,
+                                self.height as usize,
+                            )
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+        };
         unsafe {
             let _ = unlock_in(self.session, self.input_buf);
         }
+        if !populated {
+            return Err(EncodeError::EncodeFailed(
+                "NVENC could not map input frame into NV12 input buffer".into(),
+            ));
+        }
 
         let mut pic: NvEncPicParams = unsafe { std::mem::zeroed() };
-        pic.version = nvenc_struct_ver(4);
+        pic.version = nvenc_struct_ver_ext(6);
         pic.input_width = self.width;
         pic.input_height = self.height;
         pic.input_pitch = pitch as u32;
@@ -695,7 +841,7 @@ impl VideoEncoder for NvencVideoEncoder {
         }
 
         let mut bs_lock: NvEncLockBitstream = unsafe { std::mem::zeroed() };
-        bs_lock.version = nvenc_struct_ver(1);
+        bs_lock.version = nvenc_struct_ver(2);
         bs_lock.output_bitstream = self.bitstream_buf;
         if unsafe { lock_bs(self.session, &mut bs_lock) } != 0 {
             return Err(EncodeError::EncodeFailed(
@@ -737,15 +883,54 @@ impl VideoEncoder for NvencVideoEncoder {
     }
 
     fn flush(&mut self) -> EncodeResult<Vec<EncodedPacket>> {
+        let mut out = Vec::new();
         if let Some(encode_pic) = self.rt.fns.nv_enc_encode_picture {
             let mut eos: NvEncPicParams = unsafe { std::mem::zeroed() };
-            eos.version = nvenc_struct_ver(4);
+            eos.version = nvenc_struct_ver_ext(6);
             eos.encode_pic_flags = NV_ENC_PIC_FLAG_EOS;
-            unsafe {
-                let _ = encode_pic(self.session, &mut eos);
+            let rc = unsafe { encode_pic(self.session, &mut eos) };
+            if rc == 0 {
+                if let (Some(lock_bs), Some(unlock_bs)) = (
+                    self.rt.fns.nv_enc_lock_bitstream,
+                    self.rt.fns.nv_enc_unlock_bitstream,
+                ) {
+                    let mut bs_lock: NvEncLockBitstream = unsafe { std::mem::zeroed() };
+                    bs_lock.version = nvenc_struct_ver(2);
+                    bs_lock.flags = 1; // doNotWait
+                    bs_lock.output_bitstream = self.bitstream_buf;
+                    if unsafe { lock_bs(self.session, &mut bs_lock) } == 0 {
+                        if !bs_lock.bitstream_buffer_ptr.is_null()
+                            && bs_lock.bitstream_size_in_bytes > 0
+                        {
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    bs_lock.bitstream_buffer_ptr.cast::<u8>(),
+                                    bs_lock.bitstream_size_in_bytes as usize,
+                                )
+                            };
+                            let format = match self.track_config.codec {
+                                VideoCodec::H264 | VideoCodec::Hevc => BitstreamFormat::AnnexB,
+                                VideoCodec::Av1 => BitstreamFormat::Raw,
+                            };
+                            out.push(EncodedPacket {
+                                track_id: 0,
+                                media: MediaKind::Video,
+                                pts_us: bs_lock.output_time_stamp as i64,
+                                dts_us: bs_lock.output_time_stamp as i64,
+                                duration_us: self.default_dur_us,
+                                is_keyframe: bs_lock.picture_type == NV_ENC_PIC_TYPE_IDR,
+                                format,
+                                data: Bytes::copy_from_slice(bytes),
+                            });
+                        }
+                        unsafe {
+                            let _ = unlock_bs(self.session, self.bitstream_buf);
+                        }
+                    }
+                }
             }
         }
-        Ok(Vec::new())
+        Ok(out)
     }
 }
 

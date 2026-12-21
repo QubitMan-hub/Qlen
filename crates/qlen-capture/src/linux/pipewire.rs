@@ -1,6 +1,7 @@
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,18 +23,34 @@ const SPA_DATA_MEM_PTR: u32 = 1;
 const SPA_DATA_MEM_FD: u32 = 2;
 const SPA_DATA_DMA_BUF: u32 = 3;
 
+const SPA_PARAM_BUFFERS: u32 = 2;
 const SPA_PARAM_ENUM_FORMAT: u32 = 3;
+const SPA_PARAM_FORMAT: u32 = 4;
 const SPA_TYPE_OBJECT_FORMAT: u32 = 0x0004_0003;
+const SPA_TYPE_OBJECT_PARAM_BUFFERS: u32 = 0x0004_0004;
 const SPA_TYPE_ID: u32 = 3;
-const SPA_TYPE_CHOICE: u32 = 19;
+const SPA_TYPE_INT: u32 = 4;
+const SPA_TYPE_RECTANGLE: u32 = 10;
+const SPA_TYPE_FRACTION: u32 = 11;
 const SPA_TYPE_OBJECT: u32 = 15;
+const SPA_TYPE_CHOICE: u32 = 19;
+const SPA_CHOICE_RANGE: u32 = 1;
 const SPA_CHOICE_ENUM: u32 = 3;
 
 const SPA_FORMAT_MEDIA_TYPE: u32 = 1;
 const SPA_FORMAT_MEDIA_SUBTYPE: u32 = 2;
 const SPA_FORMAT_VIDEO_FORMAT: u32 = 0x20001;
+const SPA_FORMAT_VIDEO_SIZE: u32 = 0x20003;
+const SPA_FORMAT_VIDEO_FRAMERATE: u32 = 0x20004;
 const SPA_MEDIA_TYPE_VIDEO: u32 = 2;
 const SPA_MEDIA_SUBTYPE_RAW: u32 = 1;
+
+const SPA_PARAM_BUFFERS_BUFFERS: u32 = 1;
+const SPA_PARAM_BUFFERS_BLOCKS: u32 = 2;
+const SPA_PARAM_BUFFERS_SIZE: u32 = 3;
+const SPA_PARAM_BUFFERS_STRIDE: u32 = 4;
+const SPA_PARAM_BUFFERS_ALIGN: u32 = 5;
+const SPA_PARAM_BUFFERS_DATA_TYPE: u32 = 6;
 
 const SPA_VIDEO_FORMAT_BGRX: u32 = 8;
 const SPA_VIDEO_FORMAT_BGRA: u32 = 12;
@@ -42,6 +59,25 @@ const SPA_VIDEO_FORMAT_RGBA: u32 = 11;
 const SPA_VIDEO_FORMAT_NV12: u32 = 23;
 
 const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
+const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
+const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+
+/// Safe bounds clamping for PipeWire MemPtr/MemFd chunk reads (never reads past `maxsize`).
+pub(crate) fn clamp_pw_buffer_slice(maxsize: usize, chunk_off: usize, chunk_size: usize) -> usize {
+    maxsize.saturating_sub(chunk_off).min(chunk_size)
+}
+
+fn spa_video_format_to_drm_fourcc(fmt: u32) -> u32 {
+    match fmt {
+        SPA_VIDEO_FORMAT_BGRA => DRM_FORMAT_ARGB8888,
+        SPA_VIDEO_FORMAT_RGBX => DRM_FORMAT_XBGR8888,
+        SPA_VIDEO_FORMAT_RGBA => DRM_FORMAT_ABGR8888,
+        SPA_VIDEO_FORMAT_NV12 => DRM_FORMAT_NV12,
+        _ => DRM_FORMAT_XRGB8888,
+    }
+}
 
 #[repr(C)]
 struct SpaChunk {
@@ -114,6 +150,7 @@ type FnPwStreamAddListener =
     unsafe extern "C" fn(*mut c_void, *mut c_void, *const PwStreamEvents, *mut c_void);
 type FnPwStreamConnect =
     unsafe extern "C" fn(*mut c_void, u32, u32, u32, *const *const c_void, u32) -> c_int;
+type FnPwStreamUpdateParams = unsafe extern "C" fn(*mut c_void, *const *const c_void, u32) -> c_int;
 type FnPwStreamDestroy = unsafe extern "C" fn(*mut c_void);
 type FnPwStreamDequeueBuffer = unsafe extern "C" fn(*mut c_void) -> *mut PwBuffer;
 type FnPwStreamQueueBuffer = unsafe extern "C" fn(*mut c_void, *mut PwBuffer) -> c_int;
@@ -136,6 +173,7 @@ struct PwApi {
     pw_stream_new: FnPwStreamNew,
     pw_stream_add_listener: FnPwStreamAddListener,
     pw_stream_connect: FnPwStreamConnect,
+    pw_stream_update_params: FnPwStreamUpdateParams,
     pw_stream_destroy: FnPwStreamDestroy,
     pw_stream_dequeue_buffer: FnPwStreamDequeueBuffer,
     pw_stream_queue_buffer: FnPwStreamQueueBuffer,
@@ -170,6 +208,7 @@ impl PwApi {
                 pw_stream_new: *lib.get(b"pw_stream_new\0").map_err(sym_err)?,
                 pw_stream_add_listener: *lib.get(b"pw_stream_add_listener\0").map_err(sym_err)?,
                 pw_stream_connect: *lib.get(b"pw_stream_connect\0").map_err(sym_err)?,
+                pw_stream_update_params: *lib.get(b"pw_stream_update_params\0").map_err(sym_err)?,
                 pw_stream_destroy: *lib.get(b"pw_stream_destroy\0").map_err(sym_err)?,
                 pw_stream_dequeue_buffer: *lib
                     .get(b"pw_stream_dequeue_buffer\0")
@@ -189,8 +228,10 @@ struct PwVideoCallbackCtx {
     stream: *mut c_void,
     dequeue_fn: FnPwStreamDequeueBuffer,
     queue_fn: FnPwStreamQueueBuffer,
-    width: u32,
-    height: u32,
+    update_params_fn: FnPwStreamUpdateParams,
+    width: AtomicU32,
+    height: AtomicU32,
+    spa_format: AtomicU32,
     mailbox: Mutex<PwVideoSlot>,
     condvar: Condvar,
 }
@@ -220,16 +261,19 @@ extern "C" fn on_pw_video_process(user_data: *mut c_void) {
         && unsafe { (*spa_buf).n_datas } > 0
         && !unsafe { (*spa_buf).datas }.is_null()
     {
+        let width = ctx.width.load(Ordering::Acquire).max(16);
+        let height = ctx.height.load(Ordering::Acquire).max(16);
+        let spa_fmt = ctx.spa_format.load(Ordering::Acquire);
         let data0 = unsafe { &*(*spa_buf).datas };
         let stride = if !data0.chunk.is_null() && unsafe { (*data0.chunk).stride } > 0 {
             unsafe { (*data0.chunk).stride as u32 }
         } else {
-            ctx.width * 4
+            width * 4
         };
         let chunk_size = if !data0.chunk.is_null() {
             unsafe { (*data0.chunk).size as usize }
         } else {
-            (stride * ctx.height) as usize
+            (stride * height) as usize
         };
         let chunk_off = if !data0.chunk.is_null() {
             unsafe { (*data0.chunk).offset as usize }
@@ -246,9 +290,9 @@ extern "C" fn on_pw_video_process(user_data: *mut c_void) {
             };
             Some(FrameSurface::NativeGpu(Arc::new(LinuxGpuFrame {
                 dmabuf_fd: owned,
-                width: ctx.width,
-                height: ctx.height,
-                fourcc: DRM_FORMAT_XRGB8888,
+                width,
+                height,
+                fourcc: spa_video_format_to_drm_fourcc(spa_fmt),
                 modifier: 0,
                 stride,
             })))
@@ -256,8 +300,7 @@ extern "C" fn on_pw_video_process(user_data: *mut c_void) {
             && !data0.data.is_null()
             && chunk_size > 0
         {
-            let max_len = (data0.maxsize as usize).max(chunk_off + chunk_size);
-            let avail = max_len.saturating_sub(chunk_off).min(chunk_size);
+            let avail = clamp_pw_buffer_slice(data0.maxsize as usize, chunk_off, chunk_size);
             if avail > 0 {
                 let bytes = unsafe {
                     std::slice::from_raw_parts(data0.data.cast::<u8>().add(chunk_off), avail)
@@ -274,10 +317,15 @@ extern "C" fn on_pw_video_process(user_data: *mut c_void) {
         };
 
         if let Some(surf) = surface {
+            let pixel_format = if spa_fmt == SPA_VIDEO_FORMAT_NV12 {
+                PixelFormat::Nv12
+            } else {
+                PixelFormat::Bgra8Unorm
+            };
             let frame = CapturedFrame {
-                width: ctx.width,
-                height: ctx.height,
-                pixel_format: PixelFormat::Bgra8Unorm,
+                width,
+                height,
+                pixel_format,
                 color_space: ColorSpace::SdrRec709,
                 pts_us: shared_monotonic_us(),
                 surface: surf,
@@ -322,10 +370,198 @@ extern "C" fn on_pw_state_changed(
     }
 }
 
+/// Builds a SPA Pod `SPA_PARAM_Buffers` response after compositor format negotiation so
+/// PipeWire / xdg-desktop-portal allocates DMA-BUF / MemFd / MemPtr video buffers cleanly.
+fn build_video_buffers_param_pod(width: u32, height: u32, spa_fmt: u32) -> Vec<u32> {
+    let bpp = if spa_fmt == SPA_VIDEO_FORMAT_NV12 {
+        1
+    } else {
+        4
+    };
+    let stride = width.saturating_mul(bpp).max(64);
+    let size = if spa_fmt == SPA_VIDEO_FORMAT_NV12 {
+        stride.saturating_mul(height).saturating_mul(3) / 2
+    } else {
+        stride.saturating_mul(height)
+    }
+    .max(4096);
+    let data_types =
+        (1u32 << SPA_DATA_DMA_BUF) | (1u32 << SPA_DATA_MEM_FD) | (1u32 << SPA_DATA_MEM_PTR);
+
+    let mut pod: Vec<u32> = Vec::with_capacity(48);
+    pod.push(0); // size patched at end
+    pod.push(SPA_TYPE_OBJECT);
+    pod.push(SPA_TYPE_OBJECT_PARAM_BUFFERS);
+    pod.push(SPA_PARAM_BUFFERS);
+
+    // Property: buffers = Range(default=4, min=2, max=16)
+    pod.push(SPA_PARAM_BUFFERS_BUFFERS);
+    pod.push(0);
+    pod.push(28); // choice header (8) + child pod header (8) + 3 * i32 (12)
+    pod.push(SPA_TYPE_CHOICE);
+    pod.push(SPA_CHOICE_RANGE);
+    pod.push(0);
+    pod.push(4);
+    pod.push(SPA_TYPE_INT);
+    pod.push(4);
+    pod.push(2);
+    pod.push(16);
+    pod.push(0); // pad to 8-byte boundary
+
+    // Property: blocks = 1
+    pod.push(SPA_PARAM_BUFFERS_BLOCKS);
+    pod.push(0);
+    pod.push(4);
+    pod.push(SPA_TYPE_INT);
+    pod.push(1);
+    pod.push(0);
+
+    // Property: size
+    pod.push(SPA_PARAM_BUFFERS_SIZE);
+    pod.push(0);
+    pod.push(4);
+    pod.push(SPA_TYPE_INT);
+    pod.push(size);
+    pod.push(0);
+
+    // Property: stride
+    pod.push(SPA_PARAM_BUFFERS_STRIDE);
+    pod.push(0);
+    pod.push(4);
+    pod.push(SPA_TYPE_INT);
+    pod.push(stride);
+    pod.push(0);
+
+    // Property: align = 16
+    pod.push(SPA_PARAM_BUFFERS_ALIGN);
+    pod.push(0);
+    pod.push(4);
+    pod.push(SPA_TYPE_INT);
+    pod.push(16);
+    pod.push(0);
+
+    // Property: dataType bitmask (DMA-BUF | MemFd | MemPtr)
+    pod.push(SPA_PARAM_BUFFERS_DATA_TYPE);
+    pod.push(0);
+    pod.push(4);
+    pod.push(SPA_TYPE_INT);
+    pod.push(data_types);
+    pod.push(0);
+
+    pod[0] = ((pod.len() - 2) * 4) as u32;
+    pod
+}
+
+/// Parses negotiated `SPA_FORMAT_VIDEO_FORMAT` and `SPA_FORMAT_VIDEO_SIZE` from a SPA Object Pod.
+fn parse_spa_format_pod(pod_bytes: &[u8]) -> (Option<u32>, Option<(u32, u32)>) {
+    if pod_bytes.len() < 16 {
+        return (None, None);
+    }
+    let body_size =
+        u32::from_ne_bytes([pod_bytes[0], pod_bytes[1], pod_bytes[2], pod_bytes[3]]) as usize;
+    let pod_type = u32::from_ne_bytes([pod_bytes[4], pod_bytes[5], pod_bytes[6], pod_bytes[7]]);
+    if pod_type != SPA_TYPE_OBJECT || body_size < 8 || 8 + body_size > pod_bytes.len() {
+        return (None, None);
+    }
+    let mut fmt_out = None;
+    let mut size_out = None;
+    // Skip outer pod header (8) + object type/id (8) = 16.
+    let mut off = 16usize;
+    let limit = 8 + body_size;
+    while off + 16 <= limit {
+        let prop_key = u32::from_ne_bytes([
+            pod_bytes[off],
+            pod_bytes[off + 1],
+            pod_bytes[off + 2],
+            pod_bytes[off + 3],
+        ]);
+        let val_size = u32::from_ne_bytes([
+            pod_bytes[off + 8],
+            pod_bytes[off + 9],
+            pod_bytes[off + 10],
+            pod_bytes[off + 11],
+        ]) as usize;
+        let val_type = u32::from_ne_bytes([
+            pod_bytes[off + 12],
+            pod_bytes[off + 13],
+            pod_bytes[off + 14],
+            pod_bytes[off + 15],
+        ]);
+        let val_off = off + 16;
+        if val_off + val_size > limit {
+            break;
+        }
+        if prop_key == SPA_FORMAT_VIDEO_FORMAT && val_type == SPA_TYPE_ID && val_size >= 4 {
+            fmt_out = Some(u32::from_ne_bytes([
+                pod_bytes[val_off],
+                pod_bytes[val_off + 1],
+                pod_bytes[val_off + 2],
+                pod_bytes[val_off + 3],
+            ]));
+        } else if prop_key == SPA_FORMAT_VIDEO_SIZE
+            && val_type == SPA_TYPE_RECTANGLE
+            && val_size >= 8
+        {
+            let w = u32::from_ne_bytes([
+                pod_bytes[val_off],
+                pod_bytes[val_off + 1],
+                pod_bytes[val_off + 2],
+                pod_bytes[val_off + 3],
+            ]);
+            let h = u32::from_ne_bytes([
+                pod_bytes[val_off + 4],
+                pod_bytes[val_off + 5],
+                pod_bytes[val_off + 6],
+                pod_bytes[val_off + 7],
+            ]);
+            if w >= 16 && h >= 16 {
+                size_out = Some((w, h));
+            }
+        }
+        let aligned_val = (val_size + 7) & !7;
+        off = val_off + aligned_val;
+    }
+    (fmt_out, size_out)
+}
+
+extern "C" fn on_pw_param_changed(user_data: *mut c_void, id: u32, param: *const c_void) {
+    if user_data.is_null() || param.is_null() || id != SPA_PARAM_FORMAT {
+        return;
+    }
+    let ctx = unsafe { &*(user_data as *const PwVideoCallbackCtx) };
+    if ctx.stream.is_null() {
+        return;
+    }
+    let hdr = unsafe { std::slice::from_raw_parts(param.cast::<u8>(), 8) };
+    let body_size = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    if body_size > 64 * 1024 {
+        return;
+    }
+    let total = 8 + body_size;
+    let pod_bytes = unsafe { std::slice::from_raw_parts(param.cast::<u8>(), total) };
+    let (fmt_opt, size_opt) = parse_spa_format_pod(pod_bytes);
+    if let Some(fmt) = fmt_opt {
+        ctx.spa_format.store(fmt, Ordering::Release);
+    }
+    if let Some((w, h)) = size_opt {
+        ctx.width.store(w, Ordering::Release);
+        ctx.height.store(h, Ordering::Release);
+    }
+
+    let w = ctx.width.load(Ordering::Acquire).max(16);
+    let h = ctx.height.load(Ordering::Acquire).max(16);
+    let fmt = ctx.spa_format.load(Ordering::Acquire);
+    let buf_pod = build_video_buffers_param_pod(w, h, fmt);
+    let ptrs = [buf_pod.as_ptr().cast::<c_void>()];
+    unsafe {
+        let _ = (ctx.update_params_fn)(ctx.stream, ptrs.as_ptr(), 1);
+    }
+}
+
 /// Builds a valid 8-byte-aligned SPA Pod `EnumFormat` announcing raw video formats
-/// (`BGRx`, `BGRA`, `RGBx`, `RGBA`, `NV12`) for `pw_stream_connect`.
+/// (`BGRx`, `BGRA`, `RGBx`, `RGBA`, `NV12`), size range, and framerate range for `pw_stream_connect`.
 fn build_video_enum_format_pod() -> Vec<u32> {
-    let mut pod: Vec<u32> = Vec::with_capacity(32);
+    let mut pod: Vec<u32> = Vec::with_capacity(64);
     // Outer Object header: size (patched at end), type = SPA_TYPE_OBJECT (15)
     pod.push(0);
     pod.push(SPA_TYPE_OBJECT);
@@ -371,6 +607,38 @@ fn build_video_enum_format_pod() -> Vec<u32> {
     if !pod.len().is_multiple_of(2) {
         pod.push(0);
     }
+
+    // Property 4: video size range (default 1920x1080, min 16x16, max 8192x8192)
+    pod.push(SPA_FORMAT_VIDEO_SIZE);
+    pod.push(0);
+    pod.push(40); // choice header (8) + child header (8) + 3 * SpaRectangle (24)
+    pod.push(SPA_TYPE_CHOICE);
+    pod.push(SPA_CHOICE_RANGE);
+    pod.push(0);
+    pod.push(8); // sizeof(SpaRectangle)
+    pod.push(SPA_TYPE_RECTANGLE);
+    pod.push(1920);
+    pod.push(1080);
+    pod.push(16);
+    pod.push(16);
+    pod.push(8192);
+    pod.push(8192);
+
+    // Property 5: video framerate range (default 60/1, min 0/1, max 240/1)
+    pod.push(SPA_FORMAT_VIDEO_FRAMERATE);
+    pod.push(0);
+    pod.push(40); // choice header (8) + child header (8) + 3 * SpaFraction (24)
+    pod.push(SPA_TYPE_CHOICE);
+    pod.push(SPA_CHOICE_RANGE);
+    pod.push(0);
+    pod.push(8); // sizeof(SpaFraction)
+    pod.push(SPA_TYPE_FRACTION);
+    pod.push(60);
+    pod.push(1);
+    pod.push(0);
+    pod.push(1);
+    pod.push(240);
+    pod.push(1);
 
     let body_bytes = ((pod.len() - 2) * 4) as u32;
     pod[0] = body_bytes;
@@ -469,8 +737,10 @@ impl PipeWireVideoStream {
             stream,
             dequeue_fn: api.pw_stream_dequeue_buffer,
             queue_fn: api.pw_stream_queue_buffer,
-            width: portal.width,
-            height: portal.height,
+            update_params_fn: api.pw_stream_update_params,
+            width: AtomicU32::new(portal.width.max(16)),
+            height: AtomicU32::new(portal.height.max(16)),
+            spa_format: AtomicU32::new(SPA_VIDEO_FORMAT_BGRX),
             mailbox: Mutex::new(PwVideoSlot {
                 frame: None,
                 closed: false,
@@ -484,7 +754,7 @@ impl PipeWireVideoStream {
             state_changed: Some(on_pw_state_changed),
             control_info: None,
             io_changed: None,
-            param_changed: None,
+            param_changed: Some(on_pw_param_changed),
             add_buffer: None,
             remove_buffer: None,
             process: Some(on_pw_video_process),
@@ -558,7 +828,10 @@ impl PipeWireVideoStream {
 
 impl CaptureStream for PipeWireVideoStream {
     fn dimensions(&self) -> (u32, u32) {
-        (self.cb_ctx.width, self.cb_ctx.height)
+        (
+            self.cb_ctx.width.load(Ordering::Acquire).max(16),
+            self.cb_ctx.height.load(Ordering::Acquire).max(16),
+        )
     }
 
     fn next_frame(&mut self, timeout_ms: u32) -> CaptureResult<CapturedFrame> {
@@ -630,5 +903,37 @@ impl CaptureStream for PipeWireVideoStream {
 impl Drop for PipeWireVideoStream {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_pw_buffer_slice_never_exceeds_maxsize() {
+        // Normal in-bounds chunk
+        assert_eq!(clamp_pw_buffer_slice(4096, 0, 1024), 1024);
+        assert_eq!(clamp_pw_buffer_slice(4096, 512, 1024), 1024);
+        // Oversized chunk_size must clamp down to remaining bytes (never OOB!)
+        assert_eq!(clamp_pw_buffer_slice(4096, 3000, 2000), 1096);
+        // Offset past maxsize must clamp to 0
+        assert_eq!(clamp_pw_buffer_slice(4096, 5000, 100), 0);
+        // Zero maxsize must clamp to 0
+        assert_eq!(clamp_pw_buffer_slice(0, 0, 1000), 0);
+    }
+
+    #[test]
+    fn builds_aligned_enum_format_and_buffers_pods() {
+        let enum_pod = build_video_enum_format_pod();
+        assert_eq!(enum_pod[1], SPA_TYPE_OBJECT);
+        assert_eq!(enum_pod[0] as usize, (enum_pod.len() - 2) * 4);
+        assert!(enum_pod.len() % 2 == 0);
+
+        let buf_pod = build_video_buffers_param_pod(1920, 1080, SPA_VIDEO_FORMAT_BGRX);
+        assert_eq!(buf_pod[1], SPA_TYPE_OBJECT);
+        assert_eq!(buf_pod[3], SPA_PARAM_BUFFERS);
+        assert_eq!(buf_pod[0] as usize, (buf_pod.len() - 2) * 4);
+        assert!(buf_pod.len() % 2 == 0);
     }
 }

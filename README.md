@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/QubitMan-hub/Qlen/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/QubitMan-hub/Qlen/ci.yml?branch=main&style=flat-square&label=CI&color=22C55E&labelColor=111318" alt="CI status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-F4F4F5?style=flat-square&labelColor=111318" alt="GPL-3.0 License"></a>
-  <img src="https://img.shields.io/badge/Windows%2010%2F11-Live%20Verified-22C55E?style=flat-square&labelColor=111318" alt="Windows Live Verified">
+  <img src="https://img.shields.io/badge/Windows%2010%2F11-v0.1.0%20Live%20Verified-22C55E?style=flat-square&labelColor=111318" alt="Windows Live Verified">
   <img src="https://img.shields.io/badge/macOS%2013%2B%20%7C%20Linux-v0.2%20CI%20Tested-F59E0B?style=flat-square&labelColor=111318" alt="macOS and Linux v0.2">
   <img src="https://img.shields.io/badge/built%20with-Rust-FF3B30?style=flat-square&labelColor=111318" alt="Built with Rust">
 </p>
@@ -20,9 +20,9 @@ Got tired of screen recorders tanking FPS, chewing through SSD writes, or hiding
 
 | Platform | Verification | Native Pipeline |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64)** | **Live Hardware Verified** | Zero-copy WGC `ID3D11Texture2D` -> Media Foundation NVENC/QSV/AMF, WASAPI multi-track audio, crash-safe fMP4, Win32 tray + capture-excluded HUD, single portable `Qlen.exe` |
+| **Windows 10 / 11 (x64)** | **v0.1.0 Live Hardware Verified** | Zero-copy WGC `ID3D11Texture2D` -> Media Foundation NVENC/QSV/AMF, WASAPI multi-track audio, crash-safe fMP4, Win32 tray + capture-excluded HUD, single portable `Qlen.exe` |
 | **macOS 13+ (arm64 / x86_64)** | **v0.2 Compiled & CI-Tested** *(awaiting physical Mac hardware sign-off)* | Native `ScreenCaptureKit` zero-copy `IOSurface` + driver-free system/app audio, `VideoToolbox` H.264/HEVC 10-bit/AV1, CoreAudio mic + `AudioToolbox` AAC-LC, `NSStatusItem` menu bar, `NSWindowSharingNone` HUD, Carbon hotkeys, `NSPasteboard`, `Qlen.dmg` |
-| **Linux (Wayland & X11)** | **v0.2 Compiled & CI-Tested** *(awaiting physical Linux desktop hardware sign-off)* | `xdg-desktop-portal` ScreenCast (persisted `restore_token`) + PipeWire DMA-BUF + X11 fallback, VA-API/NVENC hardware encode, PipeWire audio + AAC-LC, zero-GTK D-Bus `StatusNotifierItem` tray, portal `GlobalShortcuts` + X11 `XGrabKey`, `qlen-kms-helper` DRM/KMS DMA-BUF export, `Qlen.AppImage` & Flatpak |
+| **Linux (Wayland & X11)** | **v0.2 Compiled & CI-Tested** *(awaiting physical Linux desktop hardware sign-off)* | `xdg-desktop-portal` ScreenCast (persisted `restore_token`) + PipeWire DMA-BUF/MemFd + X11 fallback, VA-API (NV12 DMA-BUF / RGB upload) and NVENC hardware encode, PipeWire audio + AAC-LC, zero-GTK D-Bus `StatusNotifierItem` tray, portal `GlobalShortcuts` + X11 `XGrabKey`, `qlen-kms-helper` DRM/KMS DMA-BUF export, `Qlen.AppImage` & Flatpak |
 
 ## Measured Footprint (Windows 11, 1080p60 Live Hardware)
 
@@ -38,11 +38,11 @@ Got tired of screen recorders tanking FPS, chewing through SSD writes, or hiding
 
 ## What Makes It Different
 
-- **True zero-copy GPU capture:** Keeps frames in VRAM from compositor capture (`WGC` / `ScreenCaptureKit` / `PipeWire DMA-BUF`) directly to hardware encoding (`NVENC` / `Quick Sync` / `AMF` / `VideoToolbox` / `VA-API`).
+- **Hardware-accelerated capture and encode:** Zero-copy GPU capture on Windows (`WGC` -> `Media Foundation`) and macOS (`ScreenCaptureKit` `IOSurface` -> `VideoToolbox`), plus native Linux `PipeWire` / `X11` -> `VA-API` / `NVENC` hardware encoding.
 - **In-RAM replay buffer + crash-safe fMP4:** Continuous Instant Replay without burning SSD lifespan, plus fragmented MP4 recording with automatic in-place startup repair if your machine crashes or loses power (never touches finalized Fast-Start MP4s).
 - **Per-app isolated audio + clean mic:** Captures system/app loopback and optional microphone on separate exact-sync 48 kHz AAC-LC tracks, with Bluetooth A2DP protection, XLR auto-centering, adaptive noise gate, and optional pure-Rust `nnnoiseless` (RNNoise) cleanup.
 - **10-second share loop:** Pure-Rust streaming lossless trim (supports both MP4 and fMP4), 1-click Discord `10 MB` / `50 MB` file clipboard copy (`Ctrl+V` / `Cmd+V`), 9:16 vertical crop, GIF loops, and YouTube upload with auto `0:00` chapters from `Alt+M` markers.
-- **10-bit HDR support:** Records native HDR10 masters or tone-maps to Rec.709 SDR without washed-out colors.
+- **HDR display support:** Clean GPU Rec.709 SDR tone-mapping on Windows v0.1.0 (with 10-bit HDR10 encoding on macOS VideoToolbox and Linux HEVC/AV1), plus SDR tone-mapping on web share.
 - **Zero bloat policy:** No Electron, no background browser, no accounts, no cloud lock-in, no telemetry, no watermarks.
 
 ## Download & Install

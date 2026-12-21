@@ -438,13 +438,15 @@ mod linux_drm {
         };
 
         let cmsg_space = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) as usize };
-        let mut ctrl_buf = vec![0u8; cmsg_space];
+        // Use 8-byte aligned `u64` backing storage so `CMSG_FIRSTHDR` cast to `*mut cmsghdr`
+        // never triggers alignment UB.
+        let mut ctrl_buf = vec![0u64; cmsg_space.div_ceil(size_of::<u64>())];
 
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = ctrl_buf.as_mut_ptr().cast();
-        msg.msg_controllen = ctrl_buf.len() as _;
+        msg.msg_controllen = cmsg_space as _;
 
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
@@ -544,8 +546,8 @@ mod tests {
     fn computes_standard_linux_drm_ioctl_numbers() {
         // DRM_IOCTL_PRIME_HANDLE_TO_FD = _IOWR('d', 0x2d, 12) = 0xC00C642D
         assert_eq!(linux_iowr(b'd' as u32, 0x2D, 12), 0xC00C_642D);
-        // DRM_IOCTL_MODE_GETFB2 = _IOWR('d', 0xce, 100) = 0xC06464CE
-        assert_eq!(linux_iowr(b'd' as u32, 0xCE, 100), 0xC064_64CE);
+        // DRM_IOCTL_MODE_GETFB2 = _IOWR('d', 0xce, 104) = 0xC06864CE (64-bit padded struct size)
+        assert_eq!(linux_iowr(b'd' as u32, 0xCE, 104), 0xC068_64CE);
     }
 
     #[test]
