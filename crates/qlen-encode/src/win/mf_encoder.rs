@@ -9,7 +9,8 @@ use tracing::{debug, warn};
 use windows::core::{IUnknown, Interface};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_10,
+    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base, eAVEncH264VProfile_High,
+    eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_10, CODECAPI_AVEncCommonLowLatency,
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
@@ -20,7 +21,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFVideoFormat_P010, MFVideoInterlace_Progressive, MFT_MESSAGE_COMMAND_DRAIN,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_NOTACCEPTING,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
     MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
@@ -58,6 +59,7 @@ struct ActiveMftPipeline {
     using_10bit_p010: bool,
     input_stream_id: u32,
     output_stream_id: u32,
+    last_output_pts_us: Option<i64>,
 }
 
 /// Zero-copy Windows Media Foundation Hardware MFT encoder (Intel QSV / NVIDIA NVENC / AMD AMF)
@@ -172,23 +174,31 @@ impl WinMfVideoEncoder {
 
         let mut last_err: Option<EncodeError> = None;
 
-        // 1. Try every Hardware MFT activate in priority order.
-        for idx in hw_indices {
-            let act = self.hw_activates[idx].clone();
-            let name = friendly_name(&act)
-                .unwrap_or_else(|| format!("Hardware {:?} MFT", self.config.codec));
-            match self.try_init_single_mft(&act, true, gpu, src_w, src_h, out_w, out_h) {
-                Ok(pipe) => {
-                    self.capability.display_name = name.clone();
-                    self.capability.vendor = detect_vendor(&name);
-                    self.capability.hardware_accelerated = true;
-                    self.capability.zero_copy_gpu = true;
-                    self.pipeline = Some(pipe);
-                    return Ok(());
-                }
-                Err(e) => {
-                    warn!(encoder = %name, error = %e, "Hardware MFT init failed; trying next candidate");
-                    last_err = Some(e);
+        // Diagnostic/test override (`QLEN_FORCE_SW_ENCODER=1`) allows deterministic live testing
+        // of the Windows Software H.264 MFT + CPU NV12 fallback path on any machine or CI VM.
+        let force_sw = std::env::var("QLEN_FORCE_SW_ENCODER")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+        // 1. Try every Hardware MFT activate in priority order (unless software override is set).
+        if !force_sw {
+            for idx in hw_indices {
+                let act = self.hw_activates[idx].clone();
+                let name = friendly_name(&act)
+                    .unwrap_or_else(|| format!("Hardware {:?} MFT", self.config.codec));
+                match self.try_init_single_mft(&act, true, gpu, src_w, src_h, out_w, out_h) {
+                    Ok(pipe) => {
+                        self.capability.display_name = name.clone();
+                        self.capability.vendor = detect_vendor(&name);
+                        self.capability.hardware_accelerated = true;
+                        self.capability.zero_copy_gpu = true;
+                        self.pipeline = Some(pipe);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        warn!(encoder = %name, error = %e, "Hardware MFT init failed; trying next candidate");
+                        last_err = Some(e);
+                    }
                 }
             }
         }
@@ -352,16 +362,42 @@ impl WinMfVideoEncoder {
                 .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, par)
                 .map_err(mf_err("out par"))?;
             if self.config.codec == VideoCodec::H264 {
-                let _ = out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32);
-            } else if want_10bit_hdr && self.config.codec == VideoCodec::Hevc {
-                let _ = out_mt.SetUINT32(
-                    &MF_MT_MPEG2_PROFILE,
-                    eAVEncH265VProfile_Main_420_10.0 as u32,
-                );
+                // Hardware MFTs prefer High profile (fallback Main -> default).
+                // Software H.264 MFT uses Baseline profile so B-frame reordering is mathematically
+                // impossible and CPU load stays minimal.
+                let preferred = if use_hardware_d3d {
+                    eAVEncH264VProfile_High.0 as u32
+                } else {
+                    eAVEncH264VProfile_Base.0 as u32
+                };
+                let _ = out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, preferred);
+                if transform
+                    .SetOutputType(output_stream_id, &out_mt, 0)
+                    .is_err()
+                {
+                    let _ =
+                        out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32);
+                    if transform
+                        .SetOutputType(output_stream_id, &out_mt, 0)
+                        .is_err()
+                    {
+                        let _ = out_mt.DeleteItem(&MF_MT_MPEG2_PROFILE);
+                        transform
+                            .SetOutputType(output_stream_id, &out_mt, 0)
+                            .map_err(mf_err("SetOutputType"))?;
+                    }
+                }
+            } else {
+                if want_10bit_hdr && self.config.codec == VideoCodec::Hevc {
+                    let _ = out_mt.SetUINT32(
+                        &MF_MT_MPEG2_PROFILE,
+                        eAVEncH265VProfile_Main_420_10.0 as u32,
+                    );
+                }
+                transform
+                    .SetOutputType(output_stream_id, &out_mt, 0)
+                    .map_err(mf_err("SetOutputType"))?;
             }
-            transform
-                .SetOutputType(output_stream_id, &out_mt, 0)
-                .map_err(mf_err("SetOutputType"))?;
         }
 
         // Configure input uncompressed media type (NV12).
@@ -424,6 +460,8 @@ impl WinMfVideoEncoder {
             set_codec_u32(api, &CODECAPI_AVEncMPVGOPSize, gop_frames);
             set_codec_u32(api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
             set_codec_bool(api, &CODECAPI_AVLowLatencyMode, true);
+            // NVIDIA NVENC & AMD AMF MFTs often honor AVEncCommonLowLatency in addition to AVLowLatencyMode.
+            set_codec_bool(api, &CODECAPI_AVEncCommonLowLatency, true);
         }
 
         // Extract optional sequence header (SPS/PPS) if encoder already exposes it on output type.
@@ -505,6 +543,7 @@ impl WinMfVideoEncoder {
             using_10bit_p010,
             input_stream_id,
             output_stream_id,
+            last_output_pts_us: None,
         })
     }
 }
@@ -626,13 +665,40 @@ impl VideoEncoder for WinMfVideoEncoder {
             }
 
             if pipe.pending_need_inputs > 0 {
-                unsafe {
+                let in_res = unsafe {
                     pipe.transform
                         .ProcessInput(pipe.input_stream_id, &sample, 0)
-                        .map_err(mf_err("ProcessInput(async)"))?;
+                };
+                match in_res {
+                    Ok(()) => {
+                        pipe.pending_need_inputs -= 1;
+                        self.frames_submitted += 1;
+                    }
+                    Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                        // NVENC / AMF can momentarily report MF_E_NOTACCEPTING until queued output is drained.
+                        if let Some(pkt) =
+                            pull_mft_output(pipe, codec, default_dur_us, &mut self.track_config)?
+                        {
+                            emitted.push(pkt);
+                        }
+                        if unsafe {
+                            pipe.transform
+                                .ProcessInput(pipe.input_stream_id, &sample, 0)
+                        }
+                        .is_ok()
+                        {
+                            pipe.pending_need_inputs -= 1;
+                            self.frames_submitted += 1;
+                        }
+                    }
+                    Err(e) => {
+                        return Err(format_device_or_mf_err(
+                            "ProcessInput(async)",
+                            e,
+                            &gpu_frame.device,
+                        ));
+                    }
                 }
-                pipe.pending_need_inputs -= 1;
-                self.frames_submitted += 1;
             }
 
             // Non-blocking drain of any already-ready events (output or next input credit).
@@ -671,12 +737,42 @@ impl VideoEncoder for WinMfVideoEncoder {
                     set_codec_u32(api, &CODECAPI_AVEncVideoForceKeyFrame, 1);
                 }
             }
-            unsafe {
+            let in_res = unsafe {
                 pipe.transform
                     .ProcessInput(pipe.input_stream_id, &sample, 0)
-                    .map_err(mf_err("ProcessInput(sync)"))?;
+            };
+            match in_res {
+                Ok(()) => {
+                    self.frames_submitted += 1;
+                }
+                Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                    // Synchronous / Software MFTs require draining pending output before accepting more input.
+                    while let Some(pkt) =
+                        pull_mft_output(pipe, codec, default_dur_us, &mut self.track_config)?
+                    {
+                        emitted.push(pkt);
+                    }
+                    unsafe {
+                        pipe.transform
+                            .ProcessInput(pipe.input_stream_id, &sample, 0)
+                            .map_err(|err| {
+                                format_device_or_mf_err(
+                                    "ProcessInput(sync-retry)",
+                                    err,
+                                    &gpu_frame.device,
+                                )
+                            })?;
+                    }
+                    self.frames_submitted += 1;
+                }
+                Err(e) => {
+                    return Err(format_device_or_mf_err(
+                        "ProcessInput(sync)",
+                        e,
+                        &gpu_frame.device,
+                    ));
+                }
             }
-            self.frames_submitted += 1;
 
             loop {
                 match pull_mft_output(pipe, codec, default_dur_us, &mut self.track_config) {
@@ -919,10 +1015,27 @@ fn pull_mft_output(
                 return Ok(None);
             }
             Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE && attempt == 0 => {
-                if let Ok(new_type) = unsafe {
-                    pipe.transform
-                        .GetOutputAvailableType(pipe.output_stream_id, 0)
-                } {
+                // Iterate available output types to select the subtype matching our requested codec
+                // (prevents AMD AMF / Intel QSV from switching to an unexpected subtype at index 0).
+                let wanted_subtype = codec_to_mf_subtype(codec);
+                let mut chosen = None;
+                let mut first = None;
+                for idx in 0..16u32 {
+                    let Ok(avail) = (unsafe {
+                        pipe.transform
+                            .GetOutputAvailableType(pipe.output_stream_id, idx)
+                    }) else {
+                        break;
+                    };
+                    if first.is_none() {
+                        first = Some(avail.clone());
+                    }
+                    if unsafe { avail.GetGUID(&MF_MT_SUBTYPE).ok() } == Some(wanted_subtype) {
+                        chosen = Some(avail);
+                        break;
+                    }
+                }
+                if let Some(new_type) = chosen.or(first) {
                     let _ = unsafe {
                         pipe.transform
                             .SetOutputType(pipe.output_stream_id, &new_type, 0)
@@ -983,7 +1096,7 @@ fn pull_mft_output(
         return Ok(None);
     }
 
-    let pts_us = unsafe { sample.GetSampleTime().unwrap_or(0) } / 10;
+    let raw_pts_us = unsafe { sample.GetSampleTime().unwrap_or(0) } / 10;
     let dur_us = {
         let hns = unsafe { sample.GetSampleDuration().unwrap_or(0) };
         if hns > 0 {
@@ -992,6 +1105,11 @@ fn pull_mft_output(
             default_dur_us
         }
     };
+    let pts_us = match pipe.last_output_pts_us {
+        Some(prev) if raw_pts_us <= prev => prev.saturating_add(i64::from(dur_us.max(1))),
+        _ => raw_pts_us,
+    };
+    pipe.last_output_pts_us = Some(pts_us);
 
     // Lesson #1: Explicit keyframe flag directly from MF hardware encoder + IDR NAL verification.
     let clean_point = unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) } != 0;
@@ -1072,6 +1190,177 @@ fn pack_u32_pair(high: u32, low: u32) -> u64 {
     (u64::from(high) << 32) | u64::from(low)
 }
 
+fn format_device_or_mf_err(
+    ctx: &'static str,
+    err: windows::core::Error,
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+) -> EncodeError {
+    let removed = unsafe { device.GetDeviceRemovedReason() };
+    if let Err(reason) = removed {
+        return EncodeError::EncodeFailed(format!(
+            "{ctx}: GPU driver reset / device removed ({reason}); original MF error: {err}"
+        ));
+    }
+    EncodeError::EncodeFailed(format!("{ctx}: {err}"))
+}
+
 fn mf_err(ctx: &'static str) -> impl FnOnce(windows::core::Error) -> EncodeError {
     move |e| EncodeError::EncodeFailed(format!("{ctx}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use qlen_capture::win::{CropRect, WinGpuFrame};
+    use qlen_core::{inspect_mp4, write_fast_start_mp4, PixelFormat};
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+        D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    use super::*;
+
+    fn create_warp_bgra_texture(
+        device: &ID3D11Device,
+        w: u32,
+        h: u32,
+        seed: u8,
+    ) -> ID3D11Texture2D {
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                pixels[idx] = (x as u8).wrapping_add(seed);
+                pixels[idx + 1] = (y as u8).wrapping_add(seed.wrapping_mul(3));
+                pixels[idx + 2] = seed.wrapping_mul(7);
+                pixels[idx + 3] = 255;
+            }
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(),
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        unsafe {
+            device
+                .CreateTexture2D(&desc, Some(&init), Some(&mut tex))
+                .expect("CreateTexture2D(WARP BGRA)");
+        }
+        tex.expect("non-null texture")
+    }
+
+    #[test]
+    fn software_h264_mft_fallback_encodes_warp_resize_and_crop_to_valid_mp4() {
+        // Exercises the exact VM / RX 6400 / MX-series / no-HW-encoder path end-to-end:
+        // WARP D3D11 -> CpuNv12Converter (with mid-stream resize & clamped Region crop) ->
+        // Windows Software H.264 MFT -> fast-start MP4 verified by inspect_mp4().
+        let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&feature_levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .expect("WARP D3D11 device");
+        }
+        let device = device.expect("device");
+        let context = context.expect("context");
+
+        let mut enc = WinMfVideoEncoder::new(VideoEncoderConfig {
+            width: 320,
+            height: 180,
+            fps_num: 30,
+            fps_den: 1,
+            codec: VideoCodec::H264,
+            bitrate_bps: 1_500_000,
+            keyframe_interval_secs: 1,
+            hdr_mode: HdrMode::ToneMapSdr,
+        })
+        .expect("WinMfVideoEncoder::new");
+        // Clear hardware activates in-memory so this test deterministically exercises the
+        // software H.264 fallback without mutating process-global env vars.
+        enc.hw_activates.clear();
+
+        let mut packets = Vec::new();
+        for i in 0..18u64 {
+            // Mid-stream source texture resize + out-of-bounds crop clamp check at frame 9.
+            let (src_w, src_h, crop) = if i < 9 {
+                (320, 180, None)
+            } else {
+                (
+                    400,
+                    226,
+                    Some(CropRect {
+                        x: 20,
+                        y: 10,
+                        width: 500, // intentionally exceeds src_w to verify safe clamping
+                        height: 300,
+                    }),
+                )
+            };
+            let tex = create_warp_bgra_texture(&device, src_w, src_h, (i * 11) as u8);
+            let frame = CapturedFrame {
+                pts_us: (i as i64) * 33_333,
+                width: src_w,
+                height: src_h,
+                pixel_format: PixelFormat::Bgra8Unorm,
+                color_space: ColorSpace::SdrRec709,
+                surface: FrameSurface::NativeGpu(Arc::new(WinGpuFrame {
+                    device: device.clone(),
+                    context: context.clone(),
+                    texture: tex,
+                    crop_rect: crop,
+                })),
+            };
+            let out = enc.encode(&frame, i == 0).expect("SW encode frame");
+            packets.extend(out);
+        }
+        packets.extend(enc.flush().expect("SW flush"));
+
+        assert!(!enc.capability().hardware_accelerated);
+        assert!(!packets.is_empty(), "SW MFT must emit H.264 packets");
+        assert!(
+            packets.iter().any(|p| p.is_keyframe),
+            "SW MFT must emit at least one IDR keyframe"
+        );
+
+        let vcfg = enc.track_config();
+        let mut mp4_bytes = Vec::new();
+        let mux =
+            write_fast_start_mp4(&mut mp4_bytes, &vcfg, &[], &packets).expect("mux SW H.264 MP4");
+        assert!(mux.video_samples >= 10);
+        let inspected = inspect_mp4(&mp4_bytes).expect("inspect SW MP4");
+        assert!(inspected.fast_start);
+        assert_eq!(inspected.first_video_sync_sample, Some(1));
+    }
 }

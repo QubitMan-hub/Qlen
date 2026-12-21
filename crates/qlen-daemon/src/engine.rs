@@ -742,6 +742,7 @@ fn capture_engine_worker(
     let keyframe_interval_frames =
         u64::from(fps) * u64::from(cfg.keyframe_interval_secs.clamp(1, 5));
     let mut frame_idx: u64 = 1;
+    let mut last_video_pts_us: i64 = 0;
     let mut next_tick = Instant::now() + frame_period;
     let mut force_next_keyframe = false;
 
@@ -749,6 +750,7 @@ fn capture_engine_worker(
     let mut replay_markers: Vec<(i64, TimelineMarker)> = Vec::new();
     let mut last_stats_sync = Instant::now();
     let mut stream_interrupted = false;
+    let mut consecutive_encode_errs: u32 = 0;
 
     while !stop_flag.load(Ordering::Relaxed) {
         // 1. Process any pending control commands without blocking the frame cadence.
@@ -803,7 +805,10 @@ fn capture_engine_worker(
                         let _ = reply.send(Err("no active recording".into()));
                         continue;
                     };
-                    // Drain any queued encoder tail packets into the recording before finalizing.
+                    // Drain any queued encoder tail packets into the recording before finalizing,
+                    // advancing PTS by one frame so the final frame never duplicates the prior DTS.
+                    last_video_pts_us = last_video_pts_us.saturating_add(frame_period_us);
+                    latest_frame.pts_us = last_video_pts_us;
                     if let Ok(tail) = encoder.encode(&latest_frame, false) {
                         for p in tail {
                             let _ = rec.writer.push_packet(p.clone());
@@ -1058,16 +1063,21 @@ fn capture_engine_worker(
             next_tick = now2 + frame_period;
         }
 
-        // 3. Encode zero-copy GPU frame on clean CFR-locked monotonic timestamps
-        // (avoids Windows 1-15ms thread::sleep wakeup jitter causing VFR DTS collisions in FFmpeg/WebView2).
+        // 3. Encode zero-copy GPU frame on strictly monotonic CFR-locked timestamps
+        // (avoids Windows 1-15ms thread::sleep wakeup jitter AND prevents wall-clock re-anchors
+        // under heavy CPU/GPU spikes from ever stepping PTS/DTS backwards).
         let nominal_pts_us = frame_idx as i64 * frame_period_us;
         let wall_pts_us = (shared_monotonic_us() - base_pts_us).max(0);
-        let rel_pts_us = if wall_pts_us > nominal_pts_us + frame_period_us * 4 {
-            // Only re-anchor if wall clock genuinely jumped > 4 frames (e.g. OS stall/sleep).
+        let mut rel_pts_us = if wall_pts_us > nominal_pts_us + frame_period_us * 4 {
+            frame_idx = (wall_pts_us / frame_period_us).max(frame_idx as i64) as u64;
             wall_pts_us
         } else {
             nominal_pts_us
         };
+        if rel_pts_us <= last_video_pts_us {
+            rel_pts_us = last_video_pts_us + frame_period_us;
+        }
+        last_video_pts_us = rel_pts_us;
         latest_frame.pts_us = rel_pts_us;
         let force_kf = force_next_keyframe || frame_idx.is_multiple_of(keyframe_interval_frames);
         force_next_keyframe = false;
@@ -1077,6 +1087,7 @@ fn capture_engine_worker(
 
         match encoder.encode(&latest_frame, force_kf) {
             Ok(pkts) => {
+                consecutive_encode_errs = 0;
                 for p in pkts {
                     if let Some(ref mut rec) = active_rec {
                         if disk_write_err.is_none() {
@@ -1090,7 +1101,12 @@ fn capture_engine_worker(
                 }
             }
             Err(err) => {
-                warn!(error = %err, "Video encode error");
+                consecutive_encode_errs = consecutive_encode_errs.saturating_add(1);
+                warn!(error = %err, consecutive = consecutive_encode_errs, "Video encode error");
+                if consecutive_encode_errs >= 10 && active_rec.is_some() && disk_write_err.is_none()
+                {
+                    disk_write_err = Some(format!("GPU encoder fault ({err})"));
+                }
             }
         }
 

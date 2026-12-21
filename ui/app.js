@@ -1024,7 +1024,8 @@
         addRow(m.name, `${m.width}x${m.height} @ ${m.refresh_hz} Hz`, m.is_hdr ? 'HDR' : 'SDR');
       });
       (probe.encoders || []).forEach((e) => {
-        addRow(e.display_name, `${e.vendor} hardware zero-copy`, e.codec.toUpperCase());
+        const mode = e.hardware_accelerated ? `${e.vendor} hardware zero-copy` : 'Software fallback';
+        addRow(e.display_name, mode, e.codec.toUpperCase());
       });
       (probe.audio_devices || []).forEach((d) => {
         addRow(d.name, `${d.is_input ? 'Microphone' : 'Playback'} · ${d.native_sample_rate_hz} Hz`, d.is_default ? 'Default' : '');
@@ -1124,6 +1125,24 @@
         desc.textContent = `Update failed: ${err.message}`;
         showToast(`Update failed: ${err.message}`, true);
         applyUpdateBtn.disabled = false;
+      }
+    });
+  }
+
+  const copyDiagBtn = $('copy-diag-btn');
+  if (copyDiagBtn) {
+    copyDiagBtn.addEventListener('click', async () => {
+      copyDiagBtn.disabled = true;
+      try {
+        const res = await apiFetch('/api/diagnostics/copy', { method: 'POST' });
+        if (!res.copied && res.text && navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(res.text);
+        }
+        showToast('Diagnostics copied to clipboard.');
+      } catch (err) {
+        showToast(`Diagnostics copy failed: ${err.message}`, true);
+      } finally {
+        copyDiagBtn.disabled = false;
       }
     });
   }
