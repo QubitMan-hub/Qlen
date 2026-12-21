@@ -41,9 +41,10 @@ pub fn enumerate_linux_windows() -> CaptureResult<Vec<WindowInfo>> {
         return Ok(Vec::new());
     };
 
-    let Ok(reply) = conn
+    let Some(reply) = conn
         .get_property(false, root, client_list_atom, AtomEnum::WINDOW, 0, 1024)
-        .and_then(|c| c.reply())
+        .ok()
+        .and_then(|c| c.reply().ok())
     else {
         return Ok(Vec::new());
     };
@@ -54,7 +55,7 @@ pub fn enumerate_linux_windows() -> CaptureResult<Vec<WindowInfo>> {
 
     let mut out = Vec::new();
     for wid in win_ids {
-        let Ok(geom) = conn.get_geometry(wid).and_then(|c| c.reply()) else {
+        let Some(geom) = conn.get_geometry(wid).ok().and_then(|c| c.reply().ok()) else {
             continue;
         };
         let w = u32::from(geom.width);
@@ -181,18 +182,20 @@ fn enumerate_randr_monitors(drm_hdr: &HashMap<String, bool>) -> Result<Vec<Monit
 
     let mut monitors = Vec::new();
     for &output in &res.outputs {
-        let Ok(info) = conn
+        let Some(info) = conn
             .randr_get_output_info(output, res.config_timestamp)
-            .and_then(|c| c.reply())
+            .ok()
+            .and_then(|c| c.reply().ok())
         else {
             continue;
         };
         if info.crtc == 0 || info.connection != x11rb::protocol::randr::Connection::CONNECTED {
             continue;
         }
-        let Ok(crtc) = conn
+        let Some(crtc) = conn
             .randr_get_crtc_info(info.crtc, res.config_timestamp)
-            .and_then(|c| c.reply())
+            .ok()
+            .and_then(|c| c.reply().ok())
         else {
             continue;
         };

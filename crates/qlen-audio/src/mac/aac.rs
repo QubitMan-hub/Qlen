@@ -190,7 +190,7 @@ impl MacAudioToolboxAacEncoder {
         let mut converter: AudioConverterRef = ptr::null_mut();
         let st = unsafe { AudioConverterNew(&src_asbd, &dst_asbd, &mut converter) };
         if st != 0 || converter.is_null() {
-            return Err(AudioError::EncodeFailed(format!(
+            return Err(AudioError::InitFailed(format!(
                 "AudioConverterNew(AAC-LC {rate} Hz) failed ({st})"
             )));
         }
@@ -260,7 +260,7 @@ impl MacAudioToolboxAacEncoder {
             )
         };
         if st != 0 && out_packets == 0 {
-            return Err(AudioError::EncodeFailed(format!(
+            return Err(AudioError::InitFailed(format!(
                 "AudioConverterFillComplexBuffer(AAC-LC) failed ({st})"
             )));
         }

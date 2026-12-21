@@ -143,12 +143,13 @@ extern "C" fn on_mic_buffer(
         let frames = stereo.len() / 2;
 
         state.xlr.lock().process_in_place(&mut stereo);
-        state.denoiser.lock().process_stereo_in_place(&mut stereo);
+        state.denoiser.lock().process_in_place(&mut stereo);
         state.gate.lock().process_in_place(&mut stereo);
+        let is_silent = stereo.iter().all(|&s| s.abs() < 1e-5);
         let pts_us = state
             .jitter
             .lock()
-            .next_pts_us(shared_monotonic_us(), frames);
+            .align_pts_us(shared_monotonic_us(), frames, is_silent);
 
         let mut q = state.queue.lock();
         if q.len() >= 128 {
@@ -157,7 +158,6 @@ extern "C" fn on_mic_buffer(
         q.push(AudioPacketPcm {
             pts_us,
             sample_rate: TARGET_SAMPLE_RATE,
-            channels: 2,
             stereo_f32: stereo,
         });
     }

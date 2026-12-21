@@ -24,11 +24,11 @@ impl AudioCaptureStream for SckAudioCaptureStream {
             if frames == 0 {
                 continue;
             }
-            let pts_us = self.jitter.next_pts_us(c.pts_us, frames);
+            let is_silent = c.stereo_f32.iter().all(|&s| s.abs() < 1e-5);
+            let pts_us = self.jitter.align_pts_us(c.pts_us, frames, is_silent);
             out.push(AudioPacketPcm {
                 pts_us,
                 sample_rate: TARGET_SAMPLE_RATE,
-                channels: 2,
                 stereo_f32: c.stereo_f32,
             });
         }
@@ -78,7 +78,7 @@ impl AudioBackend for MacAudioBackend {
         clean_mic_rnnoise: bool,
     ) -> AudioResult<Box<dyn AudioCaptureStream>> {
         match source {
-            AudioSourceSpec::SystemLoopback => {
+            AudioSourceSpec::SystemLoopback | AudioSourceSpec::LoopbackDevice(_) => {
                 let tap = MacSckAudioTap::start(None)
                     .map_err(|e| AudioError::InitFailed(e.to_string()))?;
                 Ok(Box::new(SckAudioCaptureStream {

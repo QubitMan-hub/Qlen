@@ -214,9 +214,13 @@ extern "C" fn on_pw_audio_process(user_data: *mut c_void) {
                 let frames = stereo.len() / 2;
 
                 ctx.xlr.lock().process_in_place(&mut stereo);
-                ctx.denoiser.lock().process_stereo_in_place(&mut stereo);
+                ctx.denoiser.lock().process_in_place(&mut stereo);
                 ctx.gate.lock().process_in_place(&mut stereo);
-                let pts_us = ctx.jitter.lock().next_pts_us(shared_monotonic_us(), frames);
+                let is_silent = stereo.iter().all(|&s| s.abs() < 1e-5);
+                let pts_us =
+                    ctx.jitter
+                        .lock()
+                        .align_pts_us(shared_monotonic_us(), frames, is_silent);
 
                 let mut q = ctx.queue.lock();
                 if q.len() >= 128 {
@@ -225,7 +229,6 @@ extern "C" fn on_pw_audio_process(user_data: *mut c_void) {
                 q.push(AudioPacketPcm {
                     pts_us,
                     sample_rate: TARGET_SAMPLE_RATE,
-                    channels: 2,
                     stereo_f32: stereo,
                 });
             }
@@ -399,6 +402,10 @@ impl PipeWireAudioStream {
         match &source {
             AudioSourceSpec::SystemLoopback => {
                 set_prop("stream.capture.sink", "true");
+            }
+            AudioSourceSpec::LoopbackDevice(id) => {
+                set_prop("stream.capture.sink", "true");
+                set_prop("target.object", id);
             }
             AudioSourceSpec::ProcessLoopback { pid, .. } => {
                 set_prop("stream.capture.sink", "true");

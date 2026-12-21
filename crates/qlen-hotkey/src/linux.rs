@@ -252,9 +252,10 @@ fn run_x11_grab_keys(
     let min_kc = conn.setup().min_keycode;
     let max_kc = conn.setup().max_keycode;
     let count = max_kc.saturating_sub(min_kc).saturating_add(1);
-    let Ok(mapping) = conn
+    let Some(mapping) = conn
         .get_keyboard_mapping(min_kc, count)
-        .and_then(|c| c.reply())
+        .ok()
+        .and_then(|c| c.reply().ok())
     else {
         return;
     };

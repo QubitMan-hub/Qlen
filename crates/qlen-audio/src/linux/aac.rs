@@ -440,7 +440,7 @@ impl LinuxAacEncoder {
         } else if let Some(av) = AvAacBackend::try_open(rate, bitrate_bps) {
             LinuxAacImpl::AvCodec(av)
         } else {
-            return Err(AudioError::EncodeFailed(
+            return Err(AudioError::InitFailed(
                 "Neither libfdk-aac.so.2 nor libavcodec.so is installed for Linux in-process AAC-LC encoding".into(),
             ));
         };
