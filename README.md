@@ -1,24 +1,28 @@
 # Qlen
 
-A next-generation, cross-platform (**Windows 10/11**, **macOS 13+**, **Linux Wayland & X11**) everyday screen and game recorder built to be **bloat-free, ultra-lightweight, zero-copy fast, minimal, and production-ready from day one**.
+A lightweight, cross-platform screen and game recorder built in Rust for **Windows 10/11**, **macOS 13+**, and **Linux (Wayland & X11)**.
 
-Successor to [ZergVOD](https://github.com/QubitMan-hub/ZergVOD) (an Albion Online ZvZ recorder), generalizing and re-architecting the engine to work for **any game, any window, or any monitor** across all three major desktop operating systems, while being **dramatically more efficient** (in-process native zero-copy GPU pipelines, no mandatory FFmpeg subprocess, <1% CPU while recording, <10 MB RAM while idle).
+Qlen uses native OS zero-copy GPU capture and hardware encoding in-process, with an in-RAM replay buffer so it stays out of your way while you play or work.
 
-## Non-Negotiable Engineering Targets
+## Core Goals
 
 | Metric | Target |
-|---|---|
-| **Idle in tray / menu bar** | **0.00% CPU**, **<10 MB RAM** |
-| **Active 1080p60/1440p60 recording** | **<1.5% total CPU** (pure GPU zero-copy), **<40 MB app RAM** (+ bounded in-RAM replay ring) |
-| **SSD wear while buffering** | **0 bytes written** (in-RAM circular encoded packet ring) |
-| **Instant Replay save latency** | **<100 ms** (direct MP4 mux from encoded RAM ring) |
-| **UI / Bloat policy** | **Zero Electron, zero accounts, zero telemetry, zero ads, zero background browser processes** |
-| **Cross-platform support** | Windows 10/11 (x64/ARM64), macOS 13+ (Apple Silicon & Intel), Linux (Wayland PipeWire + X11/DRM-KMS) |
+| :--- | :--- |
+| **Idle in tray / menu bar** | `0%` CPU, `< 10 MB` RAM |
+| **Active 1080p60 / 1440p60 recording** | `< 1.5%` CPU (GPU zero-copy) |
+| **SSD wear while replay-buffering** | `0 bytes` written (in-RAM ring buffer) |
+| **Instant Replay save latency** | `< 100 ms` (direct MP4 mux from RAM) |
+| **Bloat policy** | Zero Electron, zero accounts, zero telemetry, zero ads, zero watermarks |
+| **Platforms** | Windows 10/11 (x64/ARM64), macOS 13+ (Apple Silicon & Intel), Linux (PipeWire + X11) |
 
-## Repository Roadmap & Docs
+## Status
 
-- [Market & User Pain-Point Research](docs/MARKET_RESEARCH.md): Findings across Reddit (`r/pcmasterrace`, `r/obs`, `r/linux_gaming`, `r/macgaming`, `r/macapps`, `r/opensource`) and Hacker News.
-- [Architecture & ZergVOD Battle-Tested Lessons](docs/ARCHITECTURE_AND_LESSONS.md): Cross-platform zero-copy Rust design plus every real-world bug and hardware quirk learned across 41 releases of ZergVOD.
-- [Competitive Adoptions & Staged Spec](docs/COMPETITIVE_ADOPTIONS.md): Staged engineering adoptions (crash-safe fMP4 + in-place repair, `.qlen.json` sidecar, hybrid RAM/disk replay ring, isolated capture, scriptable CLI).
-- [Design System](docs/DESIGN.md): Minimal UI visual language, typography, color tokens, and icon kit.
-- [Session Kickoff Prompt](docs/KICKOFF_PROMPT.md): Master kickoff specification used to bootstrap development.
+Qlen is currently in active early development (pre-`v0.1.0`).
+
+- [Design System](docs/DESIGN.md): Visual language, color tokens, typography, and icon kit.
+
+## License
+
+Copyright (C) 2026 QubitMan-hub.
+
+Qlen is licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)**. See [LICENSE](LICENSE) for full terms. You are free to study and build the source for personal use; any distributed modified version or derivative work must also be licensed under GPL-3.0 with full source code disclosure. Closed-source forks or proprietary redistribution are not permitted.

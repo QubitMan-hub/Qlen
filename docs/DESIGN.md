@@ -87,7 +87,7 @@ All UI surfaces and native components MUST import or mirror `ui/tokens.css`. Nev
 
 ---
 
-## 5. Accessibility, Polish & Zero AI-Slop Rules
+## 5. Accessibility & Interface Discipline
 
 - **Zero nested cards:** Never place bordered cards inside bordered cards. Use flat surface elevation (`#0B0C10` vs `#111318`) and crisp `1px` hairline dividers (`rgba(255,255,255,0.07)`).
 - **Zero decorative badge/pill spam:** Never stamp marketing pills (e.g. `NVENC Zero-Copy`, `CLIP`, `HDR10`) onto titlebars or thumbnail corners. Use quiet monochrome metadata (`1440p · 60fps · 48 MB`) and a single bottom-right duration tag.
