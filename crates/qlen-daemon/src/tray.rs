@@ -51,8 +51,6 @@ pub mod win {
     const IDM_QUIT: usize = 1006;
 
     type TrayCallback = Arc<dyn Fn(TrayAction) + Send + Sync>;
-    type SniPixmap = (i32, i32, Vec<u8>);
-    type SniToolTip = (String, Vec<SniPixmap>, String, String);
 
     struct TrayShared {
         visual: TrayVisualState,
