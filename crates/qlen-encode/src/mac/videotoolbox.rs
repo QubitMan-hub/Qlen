@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use bytes::Bytes;
 use qlen_capture::mac::MacGpuFrame;
@@ -234,7 +234,7 @@ pub struct MacVtVideoEncoder {
     session: VTCompressionSessionRef,
     capability: EncoderCapability,
     track_config: VideoTrackConfig,
-    cb_state: Box<Arc<Mutex<VtCallbackState>>>,
+    cb_state: Box<Mutex<VtCallbackState>>,
     default_dur_us: u32,
 }
 
@@ -253,14 +253,14 @@ impl MacVtVideoEncoder {
         let fps = (config.fps_num.max(1) / config.fps_den.max(1)).max(1);
         let default_dur_us = (1_000_000 / fps).max(1);
 
-        let cb_state = Box::new(Arc::new(Mutex::new(VtCallbackState {
+        let cb_state = Box::new(Mutex::new(VtCallbackState {
             packets: Vec::new(),
             sps: Vec::new(),
             pps: Vec::new(),
             codec: config.codec,
             default_dur_us,
-        })));
-        let refcon = (cb_state.as_ref() as *const Arc<Mutex<VtCallbackState>>) as *mut c_void;
+        }));
+        let refcon = (cb_state.as_ref() as *const Mutex<VtCallbackState>) as *mut c_void;
 
         let mut session: VTCompressionSessionRef = ptr::null_mut();
         let status = unsafe {
@@ -469,8 +469,8 @@ extern "C" fn vt_output_callback(
     if status != 0 || sample_buffer.is_null() || refcon.is_null() {
         return;
     }
-    let state_arc = unsafe { &*(refcon as *const Arc<Mutex<VtCallbackState>>) };
-    let Ok(mut state) = state_arc.lock() else {
+    let state_mutex = unsafe { &*(refcon as *const Mutex<VtCallbackState>) };
+    let Ok(mut state) = state_mutex.lock() else {
         return;
     };
 
