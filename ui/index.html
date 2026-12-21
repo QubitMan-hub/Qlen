@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Qlen</title>
+  <style>/*__QLEN_TOKENS_CSS__*/</style>
+  <style>/*__QLEN_APP_CSS__*/</style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Minimal Swiss Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <svg viewBox="0 0 64 64" class="brand-mark" aria-hidden="true">
+          <circle cx="29" cy="29" r="18.5" fill="none" stroke="#F4F4F5" stroke-width="8.5" />
+          <rect x="30.5" y="37.5" width="24" height="8.5" rx="4.25" transform="rotate(45 42.5 41.75)" fill="#FF3B30" />
+        </svg>
+        <span class="brand-name">Qlen</span>
+      </div>
+
+      <nav class="nav-tabs" aria-label="Primary navigation">
+        <button id="nav-library" class="nav-tab active" data-view="library">Library</button>
+        <button id="nav-viewer" class="nav-tab" data-view="viewer">Viewer</button>
+        <button id="nav-settings" class="nav-tab" data-view="settings">Settings</button>
+      </nav>
+
+      <div class="topbar-meta q-mono" id="storage-usage">0 MB</div>
+    </header>
+
+    <main class="main-area">
+      <!-- VIEW 1: LIBRARY (Flat borderless grid, zero nested cards) -->
+      <section id="view-library" class="library-view">
+        <div class="library-toolbar">
+          <div class="filter-group" role="tablist" aria-label="Recording filter">
+            <button class="filter-btn active" data-filter="all">All</button>
+            <button class="filter-btn" data-filter="clips">Clips</button>
+            <button class="filter-btn" data-filter="recordings">Recordings</button>
+          </div>
+          <div class="toolbar-right">
+            <div class="search-wrap">
+              <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="11" cy="11" r="8" />
+                <path d="M21 21l-4.35-4.35" />
+              </svg>
+              <input id="search-input" class="search-input" type="search" placeholder="Filter recordings" aria-label="Filter recordings" />
+            </div>
+            <button id="refresh-btn" class="btn-ghost btn-icon" title="Refresh library" aria-label="Refresh library">
+              <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <path d="M21 3v6h-6" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="clip-grid" class="clip-grid"></div>
+        <div id="library-empty" class="empty-state hidden">
+          <svg viewBox="0 0 64 64" width="36" height="36" aria-hidden="true">
+            <circle cx="29" cy="29" r="18.5" fill="none" stroke="#71717A" stroke-width="6.5" />
+            <rect x="30.5" y="37.5" width="22" height="6.5" rx="3.25" transform="rotate(45 41.5 40.75)" fill="#FF3B30" />
+          </svg>
+          <h2>No recordings yet</h2>
+          <p>Press <span class="q-mono">Alt+F10</span> to save an instant replay or <span class="q-mono">Alt+F9</span> to start recording.</p>
+        </div>
+      </section>
+
+      <!-- VIEW 2: PRO MINIMAL CLIP VIEWER -->
+      <section id="view-viewer" class="viewer-view hidden">
+        <div class="viewer-header">
+          <div class="viewer-crumb">
+            <button id="back-to-library" class="back-btn">
+              <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6" /></svg>
+              <span>Library</span>
+            </button>
+            <span class="crumb-sep" aria-hidden="true">/</span>
+            <span id="viewer-filename" class="viewer-filename">No clip selected</span>
+          </div>
+          <div id="viewer-specs" class="viewer-specs q-mono"></div>
+        </div>
+
+        <div id="stage" class="stage is-paused">
+          <video id="video-el" preload="metadata" playsinline></video>
+          <div class="play-overlay">
+            <div class="play-circle">
+              <svg id="stage-play-svg" class="q-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <polygon points="6,4 20,12 6,20" fill="currentColor" stroke="none" />
+              </svg>
+            </div>
+          </div>
+          <div id="toast" class="toast hidden" role="status" aria-live="polite">
+            <svg class="q-icon toast-icon-ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6L9 17l-5-5" /></svg>
+            <span id="toast-text">Done.</span>
+          </div>
+        </div>
+
+        <div class="timeline-bar">
+          <div class="timeline-meta">
+            <div class="time-readout q-mono">
+              <span id="time-cur" class="time-cur">00:00.0</span>
+              <span class="time-sep">/</span>
+              <span id="time-dur" class="time-dur">00:00.0</span>
+            </div>
+            <div class="trim-readout q-mono">
+              <span id="trim-label">Trim 00:00 to 00:00 <strong>(0.0s)</strong></span>
+              <button id="add-marker-btn" class="mark-btn" title="Drop bookmark (M)">
+                <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+                </svg>
+                <span>Mark</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="scrubber" class="scrubber" role="slider" aria-label="Timeline scrubber" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+            <div id="waveform" class="waveform"></div>
+            <div id="trim-band" class="trim-band"></div>
+            <div id="handle-in" class="trim-handle" title="Drag Trim In (I)"></div>
+            <div id="handle-out" class="trim-handle" title="Drag Trim Out (O)"></div>
+            <div id="markers-layer"></div>
+            <div id="playhead" class="playhead" style="left:0%"></div>
+          </div>
+        </div>
+
+        <div class="action-bar">
+          <div class="action-group">
+            <button id="play-btn" class="btn-ghost active-text" title="Play or Pause (Space)">
+              <svg id="bar-play-svg" class="q-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <polygon points="6,4 20,12 6,20" fill="currentColor" stroke="none" />
+              </svg>
+              <span id="bar-play-label">Play</span>
+            </button>
+
+            <div class="volume-wrap">
+              <button id="mute-btn" class="btn-ghost btn-icon" title="Mute (Shift+M)" aria-label="Mute audio">
+                <svg id="vol-svg" class="q-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                  <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+                </svg>
+              </button>
+              <div class="volume-slider-box">
+                <input id="vol-slider" class="q-slider" type="range" min="0" max="100" value="100" aria-label="Volume" />
+              </div>
+            </div>
+
+            <button id="speed-btn" class="btn-ghost q-mono" title="Playback speed">1.0x</button>
+
+            <button id="audio-panel-btn" class="btn-ghost" title="Audio track mixer">
+              <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" />
+              </svg>
+              <span>Audio</span>
+            </button>
+
+            <button id="reveal-btn" class="btn-ghost btn-icon" title="Show in folder" aria-label="Show in folder">
+              <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+              </svg>
+            </button>
+
+            <button id="delete-btn" class="btn-ghost btn-icon" title="Delete clip" aria-label="Delete clip">
+              <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <polyline points="3 6 5 6 21 6" />
+                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                <path d="M10 11v6M14 11v6" />
+              </svg>
+            </button>
+
+            <button id="fs-btn" class="btn-ghost btn-icon" title="Fullscreen (F)" aria-label="Toggle fullscreen">
+              <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="action-group">
+            <button id="save-trim-btn" class="btn-secondary" title="Save lossless trimmed clip">
+              <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="6" cy="6" r="3" />
+                <circle cx="6" cy="18" r="3" />
+                <path d="M20 4L8.12 15.88M14.47 14.48L20 20M8.12 8.12L12 12" />
+              </svg>
+              <span>Save Trim</span>
+            </button>
+
+            <button id="share-panel-btn" class="btn-primary">
+              <span>Share</span>
+              <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+            </button>
+          </div>
+
+          <!-- Flat Native-Style Share Popover -->
+          <div id="panel-share" class="popover popover-share hidden" role="menu" aria-label="Share clip">
+            <div class="popover-heading">Copy to clipboard</div>
+            <button class="menu-row" data-share="discord10_mb" role="menuitem">
+              <span class="menu-row-left">
+                <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
+                <span>Discord</span>
+              </span>
+              <span class="menu-row-right q-mono">10 MB</span>
+            </button>
+            <button class="menu-row" data-share="discord50_mb" role="menuitem">
+              <span class="menu-row-left">
+                <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
+                <span>Nitro</span>
+              </span>
+              <span class="menu-row-right q-mono">50 MB</span>
+            </button>
+            <button class="menu-row" data-share="original" role="menuitem">
+              <span class="menu-row-left">
+                <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /></svg>
+                <span>Original</span>
+              </span>
+              <span class="menu-row-right">Lossless</span>
+            </button>
+            <button class="menu-row" data-share="vertical916" role="menuitem">
+              <span class="menu-row-left">
+                <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2" /></svg>
+                <span>Vertical 9:16</span>
+              </span>
+              <span class="menu-row-right">Shorts</span>
+            </button>
+            <button class="menu-row" data-share="gif_loop" role="menuitem">
+              <span class="menu-row-left">
+                <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2" /><path d="M10 9l5 3-5 3V9z" /></svg>
+                <span>GIF / WebP</span>
+              </span>
+              <span class="menu-row-right">Loop</span>
+            </button>
+            <div class="menu-sep"></div>
+            <button class="menu-row" data-share="you_tube" role="menuitem">
+              <span class="menu-row-left">
+                <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12" /></svg>
+                <span>Upload to YouTube</span>
+              </span>
+              <span class="menu-row-right q-mono">Y</span>
+            </button>
+            <div class="menu-sep"></div>
+            <label class="toggle-row">
+              <span>SDR tone-map for web</span>
+              <input id="sdr-tonemap-chk" type="checkbox" checked />
+            </label>
+          </div>
+
+          <!-- Flat Isolated Audio Tracks Popover -->
+          <div id="panel-audio" class="popover popover-audio hidden" role="dialog" aria-label="Audio tracks">
+            <div class="mixer-header">
+              <strong>Audio Tracks</strong>
+              <span>Live mix</span>
+            </div>
+            <div id="mixer-rows" class="mixer-rows"></div>
+            <div class="menu-sep" style="margin: 12px 0 8px;"></div>
+            <label class="toggle-row" style="padding: 2px 0;">
+              <span>Clean mic (RNNoise)</span>
+              <input id="rnnoise-quick-chk" type="checkbox" />
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: SETTINGS (Flat divided rows, every control wired to /api/config) -->
+      <section id="view-settings" class="settings-view hidden">
+        <div class="settings-group">
+          <h2>Capture &amp; Encoding</h2>
+          <div class="settings-list">
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Video codec</span>
+                <span class="setting-desc">H.264 plays everywhere; HEVC and AV1 support 10-bit HDR.</span>
+              </div>
+              <select id="cfg-codec" class="q-select">
+                <option value="h264">H.264 (Default)</option>
+                <option value="hevc">HEVC (H.265)</option>
+                <option value="av1">AV1</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Frame rate</span>
+                <span class="setting-desc">Target recording frame rate in frames per second.</span>
+              </div>
+              <select id="cfg-fps" class="q-select q-mono">
+                <option value="30">30 fps</option>
+                <option value="60">60 fps</option>
+                <option value="120">120 fps</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">HDR handling</span>
+                <span class="setting-desc">Tone-map HDR displays to Rec.709 SDR or preserve 10-bit HDR10 locally.</span>
+              </div>
+              <select id="cfg-hdr" class="q-select">
+                <option value="tone_map_sdr">Tone-map to SDR</option>
+                <option value="preserve_hdr10">Preserve 10-bit HDR10</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Instant Replay duration</span>
+                <span class="setting-desc">Buffered in RAM by default for zero SSD wear.</span>
+              </div>
+              <select id="cfg-replay-secs" class="q-select q-mono">
+                <option value="30">30s</option>
+                <option value="60">60s</option>
+                <option value="120">120s</option>
+                <option value="300">300s</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <h2>Audio &amp; Microphone</h2>
+          <div class="settings-list">
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Clean mic (RNNoise)</span>
+                <span class="setting-desc">Pure-Rust speech denoiser. Strict bit-exact bypass when off.</span>
+              </div>
+              <input id="cfg-rnnoise" type="checkbox" style="accent-color: var(--qlen-accent);" />
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Adaptive noise gate</span>
+                <span class="setting-desc">80 Hz high-pass filter and automatic analog preamp hiss floor tracking.</span>
+              </div>
+              <input id="cfg-mic-gate" type="checkbox" style="accent-color: var(--qlen-accent);" />
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">XLR single-channel auto-center</span>
+                <span class="setting-desc">Centers left-only or right-only 2-channel XLR mics automatically.</span>
+              </div>
+              <input id="cfg-xlr" type="checkbox" style="accent-color: var(--qlen-accent);" />
+            </div>
+          </div>
+          <div id="bt-warning" class="warn-banner hidden"></div>
+        </div>
+
+        <div class="settings-group">
+          <h2>Detected Hardware</h2>
+          <div id="hardware-list" class="settings-list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>/*__QLEN_BOOTSTRAP_JS__*/</script>
+  <script>/*__QLEN_APP_JS__*/</script>
+</body>
+</html>

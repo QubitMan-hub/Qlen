@@ -1,5 +1,14 @@
+pub mod share;
+pub mod trim;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use share::{
+    copy_file_to_clipboard, copy_text_to_clipboard, execute_share, open_url,
+    reveal_in_file_manager, ShareOutcome, ShareRequest, ShareTarget,
+};
+pub use trim::lossless_trim_mp4;
 
 #[derive(Debug, Error)]
 pub enum ExportError {
@@ -27,9 +36,9 @@ impl ExportPreset {
     /// Target maximum output size in bytes (leaving safety headroom for MP4 container overhead).
     pub fn target_max_bytes(self) -> Option<u64> {
         match self {
-            Self::Discord10Mb => Some(9_600_000), // safely under 10 MiB / 10 MB Discord free limit
-            Self::Discord50Mb => Some(48_500_000), // safely under 50 MB Nitro Basic limit
-            Self::Discord500Mb => Some(490_000_000), // safely under 500 MB Nitro limit
+            Self::Discord10Mb => Some(9_600_000),
+            Self::Discord50Mb => Some(48_500_000),
+            Self::Discord500Mb => Some(490_000_000),
             Self::Original | Self::YouTube => None,
         }
     }
@@ -67,7 +76,6 @@ pub fn plan_export(
         return Ok(ExportPlan::LosslessStreamCopy);
     }
 
-    // Reserve 2.5% for MP4 muxing overhead.
     let usable_bits = (max_bytes as f64) * 8.0 * 0.975;
     let total_kbps = (usable_bits / duration_secs / 1_000.0).max(200.0);
 
@@ -81,7 +89,6 @@ pub fn plan_export(
 
     let video_bitrate_kbps = ((total_kbps as u32).saturating_sub(audio_bitrate_kbps)).max(150);
 
-    // Downscale gracefully only when bits-per-pixel would look blocky at native resolution.
     let target_height = if video_bitrate_kbps < 1_200 && source_height > 720 {
         Some(720)
     } else if video_bitrate_kbps < 500 && source_height > 480 {
@@ -143,7 +150,6 @@ mod tests {
                 audio_bitrate_kbps,
                 target_height,
             } => {
-                // 9.6 MB * 8 * 0.975 / 60s ~= 1248 kbps total
                 let estimated_bytes =
                     u64::from(video_bitrate_kbps + audio_bitrate_kbps) * 1_000 * 60 / 8;
                 assert!(estimated_bytes < 9_600_000);

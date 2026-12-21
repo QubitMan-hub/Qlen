@@ -3,8 +3,12 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
 
-use qlen_core::{repair_fmp4_in_place, AppConfig};
-use qlen_daemon::ipc::{default_ipc_discovery_path, DaemonRuntime, IpcServer};
+use parking_lot::Mutex;
+use qlen_core::{load_or_init_config, repair_fmp4_in_place, AppConfig};
+use qlen_daemon::http::LoopbackHttpServer;
+use qlen_daemon::ipc::{
+    default_ipc_discovery_path, generate_session_token, DaemonRuntime, IpcServer,
+};
 use qlen_daemon::selftest::{run_probe, run_selftest_core, run_selftest_live};
 use qlen_hotkey::{plan_combat_tolerant_registrations, HotkeyAction, KeyCombo};
 use tracing::{info, warn};
@@ -50,16 +54,28 @@ fn main() -> ExitCode {
     }
 }
 
+fn default_data_paths() -> (PathBuf, PathBuf) {
+    let base = env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+    let clips_dir = base.join("Videos").join("Qlen");
+    let config_path = base.join(".config").join("qlen").join("config.json");
+    (clips_dir, config_path)
+}
+
 fn cmd_serve() -> ExitCode {
-    let cfg = AppConfig::default();
+    let (default_clips_dir, config_path) = default_data_paths();
+    let cfg = load_or_init_config(&config_path)
+        .map(|o| o.into_config())
+        .unwrap_or_default();
+    let clips_dir = cfg.output_dir.clone().unwrap_or(default_clips_dir);
     let runtime = Arc::new(DaemonRuntime::new(cfg.clone()));
 
-    // Startup crash recovery: repair any unfinalized fMP4 in output_dir in place (Stage 1 #1).
-    if let Some(ref out_dir) = cfg.output_dir {
-        let repaired = runtime.repair_unfinalized_in_dir(out_dir);
-        if repaired > 0 {
-            info!(repaired, "Startup crash-recovery completed");
-        }
+    // Startup crash recovery: repair any unfinalized fMP4 in clips_dir in place (Stage 1 #1).
+    let repaired = runtime.repair_unfinalized_in_dir(&clips_dir);
+    if repaired > 0 {
+        info!(repaired, "Startup crash-recovery completed");
     }
 
     // Build cross-platform combat-modifier-tolerant hotkey registration plan (Lesson #18).
@@ -80,8 +96,28 @@ fn cmd_serve() -> ExitCode {
         "Prepared global hotkey plan"
     );
 
+    let shared_token = generate_session_token();
+    let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
+    let _http_server = match LoopbackHttpServer::start(
+        shared_token.clone(),
+        clips_dir.clone(),
+        config_path,
+        shared_cfg,
+    ) {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("Failed to start loopback HTTP server: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let disc_path = default_ipc_discovery_path();
-    let server = match IpcServer::bind(disc_path.clone(), Arc::clone(&runtime)) {
+    let server = match IpcServer::bind_with_http(
+        disc_path.clone(),
+        Arc::clone(&runtime),
+        _http_server.port,
+        Some(shared_token),
+    ) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("Failed to start loopback IPC server: {err}");

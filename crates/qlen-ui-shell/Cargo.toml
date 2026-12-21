@@ -9,3 +9,12 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+parking_lot.workspace = true
+serde_json.workspace = true
+qlen-core.workspace = true
+qlen-daemon = { path = "../qlen-daemon" }
+tao = "0.32"
+wry = "0.50"
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource = "0.1"

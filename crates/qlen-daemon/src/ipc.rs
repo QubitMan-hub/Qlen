@@ -21,6 +21,8 @@ use tracing::{info, warn};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonEndpointInfo {
     pub port: u16,
+    #[serde(default)]
+    pub http_port: u16,
     pub token: String,
     pub pid: u32,
 }
@@ -319,11 +321,21 @@ pub struct IpcServer {
 
 impl IpcServer {
     pub fn bind(discovery_path: PathBuf, runtime: Arc<DaemonRuntime>) -> std::io::Result<Self> {
+        Self::bind_with_http(discovery_path, runtime, 0, None)
+    }
+
+    pub fn bind_with_http(
+        discovery_path: PathBuf,
+        runtime: Arc<DaemonRuntime>,
+        http_port: u16,
+        shared_token: Option<String>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let endpoint = DaemonEndpointInfo {
             port,
-            token: generate_session_token(),
+            http_port,
+            token: shared_token.unwrap_or_else(generate_session_token),
             pid: std::process::id(),
         };
         if let Err(err) = atomic_write_json(&discovery_path, &endpoint) {
@@ -357,6 +369,7 @@ impl IpcServer {
     }
 
     fn handle_connection(&self, mut stream: TcpStream) -> std::io::Result<()> {
+        let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
         let mut line = String::new();
@@ -450,6 +463,7 @@ mod tests {
         let server = IpcServer::bind(disc.clone(), Arc::clone(&rt)).expect("bind ipc");
         let bad_endpoint = DaemonEndpointInfo {
             port: server.endpoint.port,
+            http_port: 0,
             token: "0".repeat(64),
             pid: server.endpoint.pid,
         };
