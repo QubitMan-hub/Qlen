@@ -16,7 +16,11 @@
 //!   console attachment on Windows.
 
 use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
 use qlen_core::cleanup_stale_old_binary;
 use qlen_daemon::runner::{run_cli_command, run_daemon_serve, wait_for_pid_exit, UiLaunchStrategy};
@@ -24,6 +28,7 @@ use qlen_ui_shell::{assemble_embedded_html, assert_ui_invariants, run_ui_window}
 use tracing_subscriber::EnvFilter;
 
 fn main() -> ExitCode {
+    enable_per_monitor_v2_dpi();
     let mut args: Vec<String> = env::args().skip(1).collect();
 
     // Handle `--wait-pid <old_pid>` passed by atomic self-update before cleaning `.old` or binding hotkeys.
@@ -79,13 +84,119 @@ fn main() -> ExitCode {
     }
 }
 
+struct TeeLogWriter {
+    file: Option<Arc<Mutex<File>>>,
+}
+
+impl Write for TeeLogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let _ = io::stderr().write_all(buf);
+        if let Some(f) = &self.file {
+            if let Ok(mut guard) = f.lock() {
+                let _ = guard.write_all(buf);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let _ = io::stderr().flush();
+        if let Some(f) = &self.file {
+            if let Ok(mut guard) = f.lock() {
+                let _ = guard.flush();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn open_rotating_log_file() -> Option<Arc<Mutex<File>>> {
+    let log_dir: PathBuf = {
+        #[cfg(target_os = "windows")]
+        {
+            env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(env::temp_dir)
+                .join("Qlen")
+        }
+        #[cfg(target_os = "macos")]
+        {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(env::temp_dir)
+                .join("Library")
+                .join("Logs")
+                .join("Qlen")
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            env::var_os("XDG_STATE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state"))
+                })
+                .unwrap_or_else(env::temp_dir)
+                .join("qlen")
+        }
+    };
+    fs::create_dir_all(&log_dir).ok()?;
+    let log_path = log_dir.join("qlen.log");
+    const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let rotated = log_dir.join("qlen.log.1");
+            let _ = fs::remove_file(&rotated);
+            let _ = fs::rename(&log_path, &rotated);
+        }
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok()?;
+    Some(Arc::new(Mutex::new(file)))
+}
+
 fn init_logging() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let log_file = open_rotating_log_file();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_ansi(false)
         .compact()
+        .with_writer(move || TeeLogWriter {
+            file: log_file.clone(),
+        })
         .try_init();
+}
+
+/// Ensures the daemon and CLI process run PerMonitorV2 DPI-aware on Windows 10/11
+/// so multi-monitor 125-200% scaling never virtualizes monitor bounds or HUD placement.
+fn enable_per_monitor_v2_dpi() {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+        }
+        unsafe {
+            let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+            let hmod = GetModuleHandleW(user32.as_ptr());
+            if !hmod.is_null() {
+                let proc_ptr =
+                    GetProcAddress(hmod, c"SetProcessDpiAwarenessContext".as_ptr().cast());
+                if !proc_ptr.is_null() {
+                    type SetDpiFn = unsafe extern "system" fn(*mut c_void) -> i32;
+                    let func: SetDpiFn = std::mem::transmute(proc_ptr);
+                    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+                    let _ = func((-4isize) as *mut c_void);
+                }
+            }
+        }
+    }
 }
 
 /// On Windows release builds (`windows_subsystem = "windows"`), attaches to the parent terminal

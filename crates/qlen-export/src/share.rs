@@ -498,15 +498,29 @@ fn export_gif_optional_ffmpeg(input: &Path, output: &Path) -> ExportResult<()> {
     Ok(())
 }
 
+/// Normalizes Windows verbatim paths (`\\?\C:\...` and `\\?\UNC\server\share\...`) for
+/// Shell/Explorer invocation without mangling UNC network shares.
+pub fn normalize_windows_shell_path(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+        local.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
 /// Reveals a file in the native OS file manager (`explorer /select,`, `open -R`, `xdg-open`).
 pub fn reveal_in_file_manager(path: &Path) -> ExportResult<()> {
     #[cfg(target_os = "windows")]
     {
-        let raw = path.to_string_lossy();
-        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-        let _ = Command::new("explorer.exe")
-            .arg(format!("/select,{clean}"))
-            .spawn();
+        use std::os::windows::process::CommandExt;
+        let clean = normalize_windows_shell_path(&path.to_string_lossy());
+        // Pass `/select,"<path>"` via `raw_arg` so paths with spaces (e.g. OneDrive folders)
+        // highlight the exact clip in Explorer instead of opening Documents.
+        let mut cmd = Command::new("explorer.exe");
+        cmd.raw_arg(format!("/select,\"{clean}\""));
+        let _ = cmd.spawn();
     }
     #[cfg(target_os = "macos")]
     {
@@ -791,10 +805,7 @@ mod win_clipboard {
 
     pub fn copy_file_hdrop(path: &Path) -> ExportResult<()> {
         let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let path_str = abs
-            .to_string_lossy()
-            .trim_start_matches(r"\\?\")
-            .to_string();
+        let path_str = super::normalize_windows_shell_path(&abs.to_string_lossy());
         let mut wide: Vec<u16> = path_str.encode_utf16().collect();
         wide.push(0); // null-terminate path
         wide.push(0); // double-null terminate DROPFILES list

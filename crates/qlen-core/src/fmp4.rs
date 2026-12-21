@@ -205,17 +205,13 @@ impl Fmp4Writer {
         }
 
         let seq = self.sequence_number;
-        self.sequence_number = self.sequence_number.saturating_add(1);
         let video_base_dts = self.base_decode_time_ticks;
         let frag_ticks: u64 = normalized_video.iter().map(|(_, d, _)| u64::from(*d)).sum();
-        self.base_decode_time_ticks = self.base_decode_time_ticks.saturating_add(frag_ticks);
-        self.total_samples = self
-            .total_samples
-            .saturating_add(normalized_video.len() as u32);
 
-        // Prepare audio track payloads for this fragment.
+        // Prepare audio track payloads for this fragment (commit base_decode_time_ticks only after I/O succeeds).
         let mut audio_frags: Vec<AudioFragment> = Vec::new();
-        for track in self.audio_tracks.values_mut() {
+        let mut audio_tick_deltas: Vec<(u8, u64)> = Vec::new();
+        for (&tid, track) in &mut self.audio_tracks {
             if track.pending.is_empty() {
                 continue;
             }
@@ -245,9 +241,7 @@ impl Fmp4Writer {
                 samples.push((pkt.data.to_vec(), dur_ticks));
             }
             if !samples.is_empty() {
-                track.base_decode_time_ticks = track
-                    .base_decode_time_ticks
-                    .saturating_add(track_frag_ticks);
+                audio_tick_deltas.push((tid, track_frag_ticks));
                 audio_frags.push((track.mp4_track_id, base_dts, samples));
             }
         }
@@ -264,18 +258,41 @@ impl Fmp4Writer {
         let mdat_size = u32::try_from(8 + mdat_payload_len)
             .map_err(|_| CoreError::Mux("fragment exceeds 4 GiB".into()))?;
 
-        self.file.write_all(&moof)?;
-        self.file.write_all(&mdat_size.to_be_bytes())?;
-        self.file.write_all(b"mdat")?;
-        for (data, _, _) in &normalized_video {
-            self.file.write_all(data)?;
-        }
-        for (_, _, samples) in &audio_frags {
-            for (data, _) in samples {
+        // Snapshot file offset before writing so a disk-full (ENOSPC) partial write rolls back cleanly.
+        let pre_frag_pos = self.file.stream_position()?;
+        let write_res: std::io::Result<()> = (|| {
+            self.file.write_all(&moof)?;
+            self.file.write_all(&mdat_size.to_be_bytes())?;
+            self.file.write_all(b"mdat")?;
+            for (data, _, _) in &normalized_video {
                 self.file.write_all(data)?;
             }
+            for (_, _, samples) in &audio_frags {
+                for (data, _) in samples {
+                    self.file.write_all(data)?;
+                }
+            }
+            self.file.flush()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = self.file.set_len(pre_frag_pos);
+            let _ = self.file.seek(SeekFrom::Start(pre_frag_pos));
+            return Err(err.into());
         }
-        self.file.flush()?;
+
+        // Commit fragment counters only after the full fragment is safely on disk.
+        self.sequence_number = self.sequence_number.saturating_add(1);
+        self.base_decode_time_ticks = self.base_decode_time_ticks.saturating_add(frag_ticks);
+        self.total_samples = self
+            .total_samples
+            .saturating_add(normalized_video.len() as u32);
+        for (tid, delta) in audio_tick_deltas {
+            if let Some(track) = self.audio_tracks.get_mut(&tid) {
+                track.base_decode_time_ticks = track.base_decode_time_ticks.saturating_add(delta);
+            }
+        }
         Ok(())
     }
 

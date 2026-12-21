@@ -329,7 +329,30 @@ pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> CoreResult<()>
     atomic_write_bytes(path, &bytes)
 }
 
-/// Writes raw bytes atomically via a sibling `.tmp` file, fsync, and rename.
+/// Atomically renames `src` over `dst` with brief exponential backoff to survive
+/// transient Windows Defender / OneDrive / Search Indexer file locks without losing data.
+pub fn atomic_rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..6u32 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                // On older Windows/filesystems where rename over existing fails, retry after brief wait.
+                if attempt >= 2 && dst.exists() {
+                    let _ = fs::remove_file(dst);
+                    if fs::rename(src, dst).is_ok() {
+                        return Ok(());
+                    }
+                }
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(35 * (attempt as u64 + 1)));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
+}
+
+/// Writes raw bytes atomically via a sibling `.tmp` file, fsync, and retry-hardened rename.
 pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> CoreResult<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -344,16 +367,9 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> CoreResult<()> {
         f.sync_all()?;
     }
 
-    // On Windows `fs::rename` replaces existing destination on modern Rust/Win10+,
-    // and we fall back to remove+rename if needed.
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        if path.exists() {
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp_path, path)?;
-        } else {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err.into());
-        }
+    if let Err(err) = atomic_rename_with_retry(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
     Ok(())
 }

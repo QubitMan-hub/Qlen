@@ -55,7 +55,7 @@ impl Default for CaptureDspOptions {
 /// - Native mix-format capture + phase-continuous resampler (no AUTOCONVERTPCM static)
 /// - Exact speaker-mask downmix (2.1..7.1.4 Atmos)
 /// - 4-tier init with fresh `IAudioClient` re-activation (event -> polling -> role fallback)
-/// - Per-app process loopback (Win10 2004+ build >= 19041) with dead-PID retry tolerance
+/// - Per-app process loopback (Win10 build >= 20348 / Win11) with seamless SystemLoopback fallback
 /// - `AUDCLNT_E_DEVICE_INVALIDATED` automatic ~250 ms reconnect loop
 /// - Bluetooth Hi-Fi protection (never uses RAW/communications-call options)
 pub struct WasapiCaptureStream {
@@ -69,12 +69,14 @@ impl WasapiCaptureStream {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let queue = Arc::new(Mutex::new(Vec::<AudioPacketPcm>::with_capacity(64)));
 
-        // Validate process loopback OS build upfront (Lesson #15: check OS build before failing).
+        // Validate process loopback OS build upfront (Microsoft introduced process loopback in
+        // Windows build 20348 / Windows 11 21H2, NOT Windows 10 19041).
         if matches!(source, AudioSourceSpec::ProcessLoopback { .. })
             && !supports_process_loopback_os_build()
         {
             return Err(AudioError::InitFailed(
-                "Windows per-app process loopback requires Windows 10 2004+ (build 19041+)".into(),
+                "Windows per-app process loopback requires Windows build 20348+ (Windows 11)"
+                    .into(),
             ));
         }
 
@@ -93,6 +95,22 @@ impl WasapiCaptureStream {
             worker: Some(worker),
         })
     }
+}
+
+/// Returns `true` if the system currently has at least one active WASAPI microphone endpoint.
+pub fn has_active_mic_endpoint() -> bool {
+    ensure_com_mta();
+    let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+        (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
+    else {
+        return false;
+    };
+    for role in [eConsole, eCommunications, eMultimedia] {
+        if unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, role) }.is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 impl AudioCaptureStream for WasapiCaptureStream {
@@ -158,13 +176,65 @@ fn capture_thread_main(
     let mut stereo_scratch = Vec::with_capacity(4096);
     let mut resampled_scratch = Vec::with_capacity(4096);
 
+    let mut effective_source = source;
+    let mut consecutive_open_failures: u32 = 0;
+    let mut logged_permission_denied = false;
+
     while !stop.load(Ordering::Relaxed) {
-        let active = match open_wasapi_4tier(&source) {
-            Ok(c) => c,
+        let active = match open_wasapi_4tier(&effective_source) {
+            Ok(c) => {
+                consecutive_open_failures = 0;
+                c
+            }
             Err(err) => {
-                // Lesson #13 & #15: treat dead-PID / missing device as transient and retry in 250 ms.
-                debug!(error = %err, "WASAPI open failed; retrying in 250 ms");
-                sleep_interruptible(&stop, Duration::from_millis(250));
+                consecutive_open_failures = consecutive_open_failures.saturating_add(1);
+                let err_text = err.to_string();
+                let is_perm_denied = err_text.contains("0x80070005")
+                    || err_text.to_ascii_lowercase().contains("access is denied");
+                let is_not_impl = err_text.contains("0x80004001")
+                    || err_text.contains("0x80070057")
+                    || err_text.to_ascii_lowercase().contains("not implemented");
+
+                // Seamless fallback: if per-app ProcessLoopback is unsupported on this OS/PID
+                // (e.g. Win10, elevated game, or UWP sandbox), fall back to SystemLoopback
+                // immediately instead of producing a silent recording.
+                if matches!(effective_source, AudioSourceSpec::ProcessLoopback { .. })
+                    && (is_not_impl || is_perm_denied || consecutive_open_failures >= 2)
+                {
+                    warn!(
+                        error = %err,
+                        "Per-app process loopback unavailable; falling back to SystemLoopback"
+                    );
+                    effective_source = AudioSourceSpec::SystemLoopback;
+                    consecutive_open_failures = 0;
+                    continue;
+                }
+
+                if is_mic && is_perm_denied {
+                    if !logged_permission_denied {
+                        warn!(
+                            error = %err,
+                            "Windows Microphone privacy permission denied; continuing without mic"
+                        );
+                        logged_permission_denied = true;
+                    }
+                    sleep_interruptible(&stop, Duration::from_secs(10));
+                    continue;
+                }
+
+                // Exponential backoff (250 ms -> 2 s -> 5 s) so missing/unplugged devices
+                // never burn CPU polling 4x/sec while still hot-reconnecting cleanly.
+                let backoff_ms = match consecutive_open_failures {
+                    1..=2 => 250,
+                    3..=5 => 2_000,
+                    _ => 5_000,
+                };
+                debug!(
+                    error = %err,
+                    backoff_ms,
+                    "WASAPI open failed; retrying after backoff"
+                );
+                sleep_interruptible(&stop, Duration::from_millis(backoff_ms));
                 continue;
             }
         };
@@ -391,13 +461,24 @@ fn init_device_client(
             None
         };
 
-        let capture: IAudioCaptureClient = client
-            .GetService()
-            .map_err(|e| AudioError::InitFailed(format!("GetService(IAudioCaptureClient): {e}")))?;
+        let capture: IAudioCaptureClient = match client.GetService() {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(ev) = event {
+                    let _ = CloseHandle(ev);
+                }
+                return Err(AudioError::InitFailed(format!(
+                    "GetService(IAudioCaptureClient): {e}"
+                )));
+            }
+        };
 
-        client
-            .Start()
-            .map_err(|e| AudioError::InitFailed(format!("IAudioClient::Start: {e}")))?;
+        if let Err(e) = client.Start() {
+            if let Some(ev) = event {
+                let _ = CloseHandle(ev);
+            }
+            return Err(AudioError::InitFailed(format!("IAudioClient::Start: {e}")));
+        }
 
         Ok(ActiveClient {
             client,
@@ -555,12 +636,17 @@ fn open_process_loopback_client(pid: u32, include_tree: bool) -> AudioResult<Act
             )));
         }
 
-        let capture: IAudioCaptureClient = client
-            .GetService()
-            .map_err(|e| AudioError::InitFailed(format!("GetService: {e}")))?;
-        client
-            .Start()
-            .map_err(|e| AudioError::InitFailed(format!("Start: {e}")))?;
+        let capture: IAudioCaptureClient = match client.GetService() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = CloseHandle(ev);
+                return Err(AudioError::InitFailed(format!("GetService: {e}")));
+            }
+        };
+        if let Err(e) = client.Start() {
+            let _ = CloseHandle(ev);
+            return Err(AudioError::InitFailed(format!("Start: {e}")));
+        }
 
         Ok(ActiveClient {
             client,
@@ -575,7 +661,15 @@ fn open_process_loopback_client(pid: u32, include_tree: bool) -> AudioResult<Act
     }
 }
 
-/// Checks CurrentBuildNumber in HKLM to confirm Windows 10 2004+ (build >= 19041) (Lesson #15).
+/// Returns `true` if the Windows build number supports `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`.
+///
+/// Microsoft introduced per-process WASAPI loopback in Windows build 20348 (Windows Server 2022 /
+/// Windows 11 21H2 build 22000). Windows 10 2004-22H2 (builds 19041-19045) do NOT support it.
+pub const fn build_number_supports_process_loopback(build: u32) -> bool {
+    build >= 20348
+}
+
+/// Checks CurrentBuildNumber in HKLM to confirm Windows build >= 20348 (Windows 11 / Server 2022).
 pub fn supports_process_loopback_os_build() -> bool {
     let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\0"
         .encode_utf16()
@@ -595,11 +689,14 @@ pub fn supports_process_loopback_os_build() -> bool {
         )
     };
     if status.is_err() {
-        return true; // Assume modern Windows if registry query restricted.
+        return false; // Safely fall back to SystemLoopback if registry query is restricted.
     }
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     let build_str = String::from_utf16_lossy(&buf[..end]);
-    build_str.trim().parse::<u32>().unwrap_or(19041) >= 19041
+    build_str
+        .trim()
+        .parse::<u32>()
+        .is_ok_and(build_number_supports_process_loopback)
 }
 
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
@@ -664,5 +761,22 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
     let end = Instant::now() + total;
     while !stop.load(Ordering::Relaxed) && Instant::now() < end {
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_loopback_requires_build_20348_or_newer() {
+        // Windows 10 2004-22H2 (builds 19041-19045) do NOT support process loopback.
+        assert!(!build_number_supports_process_loopback(19041));
+        assert!(!build_number_supports_process_loopback(19045));
+        assert!(!build_number_supports_process_loopback(20347));
+        // Windows Server 2022 (20348) and Windows 11 (22000+) DO support process loopback.
+        assert!(build_number_supports_process_loopback(20348));
+        assert!(build_number_supports_process_loopback(22000));
+        assert!(build_number_supports_process_loopback(26100));
     }
 }

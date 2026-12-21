@@ -516,12 +516,12 @@ where
         let _ = fs::remove_file(&backup);
     }
 
-    fs::rename(current_exe, &backup).map_err(|e| {
+    crate::config::atomic_rename_with_retry(current_exe, &backup).map_err(|e| {
         UpdateError::SwapFailed(format!("cannot stage backup {}: {e}", backup.display()))
     })?;
 
-    if let Err(err) = fs::rename(staged_new, current_exe) {
-        let _ = fs::rename(&backup, current_exe);
+    if let Err(err) = crate::config::atomic_rename_with_retry(staged_new, current_exe) {
+        let _ = crate::config::atomic_rename_with_retry(&backup, current_exe);
         return Err(UpdateError::SwapFailed(format!(
             "cannot move new binary into {}: {err}",
             current_exe.display()
@@ -531,8 +531,8 @@ where
     if let Err(err) = post_swap(current_exe) {
         // Roll back to previous working binary cleanly.
         let failed_new = staged_new;
-        let _ = fs::rename(current_exe, failed_new);
-        let _ = fs::rename(&backup, current_exe);
+        let _ = crate::config::atomic_rename_with_retry(current_exe, failed_new);
+        let _ = crate::config::atomic_rename_with_retry(&backup, current_exe);
         return Err(UpdateError::SwapFailed(format!(
             "post-swap verification/relaunch failed (rolled back cleanly): {err}"
         )));
@@ -637,22 +637,26 @@ pub fn download_verify_and_apply_update(
         .ok_or_else(|| UpdateError::MissingDigest(asset_name.clone()))?;
 
     // Portable single-executable self-update: Windows `Qlen.exe`, or Linux `.AppImage` ONLY when
-    // actually running inside an AppImage (`$APPIMAGE` set). Flatpak / standalone ELF builds
-    // safely stage into `~/Downloads` instead of attempting to overwrite a read-only or raw ELF.
+    // actually running inside an AppImage (`$APPIMAGE` set). Flatpak, standalone ELF builds, or
+    // read-only install directories (e.g. `C:\Program Files\Qlen\`) safely stage into Downloads.
     let appimage_env = std::env::var("APPIMAGE").ok();
-    let can_in_place_swap =
-        can_in_place_swap_asset(std::env::consts::OS, &asset_name, appimage_env.as_deref());
     let swap_target = resolve_update_swap_target(current_exe, &asset_name, appimage_env.as_deref());
+    let swap_parent = swap_target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let can_in_place_swap =
+        can_in_place_swap_asset(std::env::consts::OS, &asset_name, appimage_env.as_deref())
+            && is_dir_writable(&swap_parent);
 
     let stage_dir = if can_in_place_swap {
-        swap_target
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf()
+        swap_parent
     } else {
-        // macOS `.dmg`: stage directly inside `~/Downloads` (never inside `Qlen.app/Contents/MacOS/`).
-        let home = std::env::var("HOME").ok();
+        // Read-only install dir, macOS `.dmg`, or Linux non-AppImage: stage inside Downloads.
+        let home = std::env::var("HOME")
+            .ok()
+            .or_else(|| std::env::var("USERPROFILE").ok());
         let downloads = resolve_macos_dmg_staging_dir(home.as_deref());
         let _ = fs::create_dir_all(&downloads);
         downloads
@@ -688,36 +692,55 @@ pub fn download_verify_and_apply_update(
             note: "Verified SHA-256 and swapped binary atomically; relaunched updated Qlen.".into(),
         })
     } else {
-        // macOS `.dmg`: stage verified image cleanly in ~/Downloads and open it for 1-drag replace.
-        let final_dmg = stage_dir.join(&asset_name);
-        if final_dmg.exists() {
-            let _ = fs::remove_file(&final_dmg);
+        // Non-in-place asset (macOS `.dmg`, Linux ELF/Flatpak, or read-only Windows dir):
+        // stage verified file cleanly in Downloads.
+        let final_asset = stage_dir.join(&asset_name);
+        if final_asset.exists() {
+            let _ = fs::remove_file(&final_asset);
         }
-        fs::rename(&staged_path, &final_dmg)?;
+        crate::config::atomic_rename_with_retry(&staged_path, &final_asset)?;
         #[cfg(target_os = "macos")]
         {
-            let _ = Command::new("open").arg(&final_dmg).spawn();
+            let _ = Command::new("open").arg(&final_asset).spawn();
         }
         Ok(AppliedUpdateReport {
             previous_version: current_version.to_string(),
             new_version: report.latest_version,
             verified_sha256: verified_sha,
-            installed_path: final_dmg.display().to_string(),
+            installed_path: final_asset.display().to_string(),
             relaunched: false,
             note: format!(
-                "Verified SHA-256 and opened {} in Finder.",
-                final_dmg.display()
+                "Verified SHA-256 and saved update to {}.",
+                final_asset.display()
             ),
         })
+    }
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".qlen-write-probe-{}.tmp", std::process::id()));
+    match fs::File::create(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
     }
 }
 
 fn curl_binary() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        let sys = PathBuf::from(r"C:\Windows\System32\curl.exe");
-        if sys.exists() {
-            return sys;
+        if let Some(sys_root) = std::env::var_os("SystemRoot").filter(|v| !v.is_empty()) {
+            let sys = PathBuf::from(sys_root).join("System32").join("curl.exe");
+            if sys.exists() {
+                return sys;
+            }
+        }
+        let fallback = PathBuf::from(r"C:\Windows\System32\curl.exe");
+        if fallback.exists() {
+            return fallback;
         }
         PathBuf::from("curl.exe")
     }
@@ -804,10 +827,17 @@ fn https_get_bytes(url: &str) -> UpdateResult<Vec<u8>> {
 }
 
 fn https_download_to_path(url: &str, dest: &Path) -> UpdateResult<()> {
+    use std::io::Read;
+    use std::process::Stdio;
+
     validate_github_https_url(url)?;
+    // Stream curl stdout directly into a Rust `File` (UTF-16 `CreateFileW` on Windows) instead of
+    // passing `-o <dest>`, because Windows `curl.exe` uses ANSI `fopen()` and breaks on non-ASCII
+    // usernames or paths.
+    let mut file = fs::File::create(dest)?;
     let mut cmd = Command::new(curl_binary());
     configure_silent_command(&mut cmd);
-    let out = cmd
+    let mut child = cmd
         .args([
             "--proto",
             "=https",
@@ -821,17 +851,39 @@ fn https_download_to_path(url: &str, dest: &Path) -> UpdateResult<()> {
             "180",
             "-H",
             concat!("User-Agent: Qlen/", env!("CARGO_PKG_VERSION")),
-            "-o",
+            url,
         ])
-        .arg(dest)
-        .arg(url)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| UpdateError::Network(format!("curl download launch failed: {e}")))?;
 
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| UpdateError::Network("curl stdout unavailable".into()))?;
+    let mut stderr_pipe = child.stderr.take();
+    let copy_res = std::io::copy(&mut stdout, &mut file);
+    drop(stdout);
+
+    let mut stderr_buf = Vec::new();
+    if let Some(ref mut err_stream) = stderr_pipe {
+        let _ = err_stream.read_to_end(&mut stderr_buf);
+    }
+    let status = child
+        .wait()
+        .map_err(|e| UpdateError::Network(format!("curl wait failed: {e}")))?;
+
+    if let Err(io_err) = copy_res {
+        let _ = fs::remove_file(dest);
+        return Err(UpdateError::Io(io_err));
+    }
+
+    if !status.success() {
+        let _ = fs::remove_file(dest);
+        let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_string();
         return Err(UpdateError::Network(if stderr.is_empty() {
-            format!("download failed with status {}", out.status)
+            format!("download failed with status {status}")
         } else {
             stderr
         }));

@@ -5,9 +5,10 @@ use qlen_core::{AudioTrackConfig, BitstreamFormat, EncodedPacket, MediaKind};
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFTransform, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio, MFStartup, MFTEnumEx,
-    MFSTARTUP_NOSOCKET, MFT_CATEGORY_AUDIO_ENCODER, MFT_ENUM_FLAG_ALL, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFSTARTUP_NOSOCKET, MFT_CATEGORY_AUDIO_ENCODER, MFT_ENUM_FLAG_ALL, MFT_ENUM_FLAG_LOCALMFT,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AAC_PAYLOAD_TYPE,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
@@ -77,43 +78,24 @@ impl WinMfAacEncoder {
             guidMajorType: MFMediaType_Audio,
             guidSubtype: MFAudioFormat_AAC,
         };
-        let mut raw_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
-        let mut count: u32 = 0;
-        unsafe {
-            MFTEnumEx(
-                MFT_CATEGORY_AUDIO_ENCODER,
-                MFT_ENUM_FLAG_ALL | MFT_ENUM_FLAG_SORTANDFILTER,
-                None,
-                Some(&out_info),
-                &mut raw_ptr,
-                &mut count,
-            )
-            .map_err(|e| AudioError::InitFailed(format!("MFTEnumEx(AAC) failed: {e}")))?;
+        // Prefer built-in synchronous local AAC MFT first so third-party async codec packs never
+        // break synchronous ProcessInput/ProcessOutput; fall back to ALL if none found.
+        let mut activates = enum_aac_activates(
+            &out_info,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+        )?;
+        if activates.is_empty() {
+            activates =
+                enum_aac_activates(&out_info, MFT_ENUM_FLAG_ALL | MFT_ENUM_FLAG_SORTANDFILTER)?;
+        }
+        if activates.is_empty() {
+            return Err(AudioError::InitFailed(
+                "Windows AAC Encoder MFT not found".into(),
+            ));
         }
 
-        let mut activate: Option<IMFActivate> = None;
-        if !raw_ptr.is_null() && count > 0 {
-            unsafe {
-                let slice = std::slice::from_raw_parts_mut(raw_ptr, count as usize);
-                for slot in slice {
-                    if let Some(a) = slot.take() {
-                        activate = Some(a);
-                        break;
-                    }
-                }
-                CoTaskMemFree(Some(raw_ptr.cast()));
-            }
-        }
-
-        let activate = activate
-            .ok_or_else(|| AudioError::InitFailed("Windows AAC Encoder MFT not found".into()))?;
-        let transform: IMFTransform = unsafe {
-            activate
-                .ActivateObject()
-                .map_err(|e| AudioError::InitFailed(format!("ActivateObject(AAC) failed: {e}")))?
-        };
-
-        // Configure input: 16-bit signed PCM, stereo, 48 kHz (required by Windows AAC MFT).
+        // Configure input (16-bit PCM, stereo, 48 kHz) and output (raw AAC-LC), trying every
+        // enumerated MFT candidate in order until one activates and accepts both media types.
         let in_mt = unsafe {
             MFCreateMediaType()
                 .map_err(|e| AudioError::InitFailed(format!("MFCreateMediaType(in): {e}")))?
@@ -140,12 +122,8 @@ impl WinMfAacEncoder {
             in_mt
                 .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sample_rate * 4)
                 .map_err(mf_err("in avg"))?;
-            transform
-                .SetInputType(0, &in_mt, 0)
-                .map_err(mf_err("AAC SetInputType"))?;
         }
 
-        // Configure output: raw AAC-LC (payload_type = 0 -> raw access units for MP4 mdat).
         let out_mt = unsafe {
             MFCreateMediaType()
                 .map_err(|e| AudioError::InitFailed(format!("MFCreateMediaType(out): {e}")))?
@@ -172,10 +150,32 @@ impl WinMfAacEncoder {
             out_mt
                 .SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)
                 .map_err(mf_err("out payload"))?;
-            transform
-                .SetOutputType(0, &out_mt, 0)
-                .map_err(mf_err("AAC SetOutputType"))?;
         }
+
+        let mut chosen_transform: Option<IMFTransform> = None;
+        let mut last_err = String::new();
+        for activate in activates {
+            let transform: IMFTransform = match unsafe { activate.ActivateObject() } {
+                Ok(t) => t,
+                Err(e) => {
+                    last_err = format!("ActivateObject(AAC): {e}");
+                    continue;
+                }
+            };
+            if let Err(e) = unsafe { transform.SetInputType(0, &in_mt, 0) } {
+                last_err = format!("AAC SetInputType: {e}");
+                continue;
+            }
+            if let Err(e) = unsafe { transform.SetOutputType(0, &out_mt, 0) } {
+                last_err = format!("AAC SetOutputType: {e}");
+                continue;
+            }
+            chosen_transform = Some(transform);
+            break;
+        }
+        let transform = chosen_transform.ok_or_else(|| {
+            AudioError::InitFailed(format!("No usable Windows AAC Encoder MFT: {last_err}"))
+        })?;
 
         let stream_info = unsafe {
             transform
@@ -424,6 +424,38 @@ impl AudioEncoder for WinMfAacEncoder {
         packets.extend(self.drain_available_output()?);
         Ok(packets)
     }
+}
+
+fn enum_aac_activates(
+    out_info: &MFT_REGISTER_TYPE_INFO,
+    flags: windows::Win32::Media::MediaFoundation::MFT_ENUM_FLAG,
+) -> AudioResult<Vec<IMFActivate>> {
+    let mut raw_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_AUDIO_ENCODER,
+            flags,
+            None,
+            Some(out_info),
+            &mut raw_ptr,
+            &mut count,
+        )
+        .map_err(|e| AudioError::InitFailed(format!("MFTEnumEx(AAC) failed: {e}")))?;
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    if !raw_ptr.is_null() && count > 0 {
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(raw_ptr, count as usize);
+            for slot in slice {
+                if let Some(a) = slot.take() {
+                    out.push(a);
+                }
+            }
+            CoTaskMemFree(Some(raw_ptr.cast()));
+        }
+    }
+    Ok(out)
 }
 
 fn mf_err(ctx: &'static str) -> impl FnOnce(windows::core::Error) -> AudioError {

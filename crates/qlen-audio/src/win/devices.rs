@@ -1,7 +1,8 @@
 use std::mem::size_of;
 
-use windows::core::PWSTR;
+use windows::core::{GUID, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
     DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
@@ -52,7 +53,7 @@ pub fn list_wasapi_devices() -> AudioResult<Vec<AudioDeviceInfo>> {
             };
             let name = device_friendly_name(&dev).unwrap_or_else(|| "Audio Device".into());
             let (rate, channels, mask) = query_native_mix_format(&dev).unwrap_or((48_000, 2, 0x3));
-            let is_bluetooth = looks_like_bluetooth(&name);
+            let is_bluetooth = is_bluetooth_endpoint(&dev, &id, &name);
             let is_default = default_id.as_deref() == Some(id.as_str());
 
             out.push(AudioDeviceInfo {
@@ -126,15 +127,49 @@ pub fn extract_channel_mask(wf: &WAVEFORMATEX) -> u32 {
     }
 }
 
+/// DEVPKEY_Device_EnumeratorName (`{A45C254E-DF1C-4EFD-8020-67D146A850E0}`, pid 24).
+const PKEY_DEVICE_ENUMERATOR_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xa45c_254e_df1c_4efd_8020_67d1_46a8_50e0),
+    pid: 24,
+};
+
+fn is_bluetooth_endpoint(dev: &IMMDevice, id: &str, friendly_name: &str) -> bool {
+    if looks_like_bluetooth(friendly_name) || looks_like_bluetooth(id) {
+        return true;
+    }
+    unsafe {
+        if let Ok(store) = dev.OpenPropertyStore(STGM_READ) {
+            if let Ok(mut prop) = store.GetValue(&PKEY_DEVICE_ENUMERATOR_NAME) {
+                let text = prop.to_string();
+                let _ = PropVariantClear(&mut prop);
+                let upper = text.to_ascii_uppercase();
+                if upper.contains("BTHENUM")
+                    || upper.contains("BTHHFENUM")
+                    || upper.starts_with("BTH")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn looks_like_bluetooth(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
     l.contains("bluetooth")
         || l.contains("hands-free")
         || l.contains("bthhf")
+        || l.contains("bthenum")
+        || l.contains("a2dp")
         || l.contains("airpods")
         || l.contains("wh-1000")
+        || l.contains("wf-1000")
         || l.contains("bose qc")
+        || l.contains("quietcomfort")
         || l.contains("buds")
+        || l.contains("soundcore")
+        || l.contains("momentum")
 }
 
 /// Checks whether the active default playback & mic devices belong to the same Bluetooth headset

@@ -19,11 +19,11 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
-use super::d3d::{create_shared_d3d11_device, SharedD3d11};
+use super::d3d::{create_shared_d3d11_device_for_monitor, SharedD3d11};
 use super::monitors::enumerate_monitors_with_handles;
 use super::{CropRect, WinGpuFrame};
 use crate::{
@@ -83,16 +83,19 @@ unsafe impl Send for WgcCaptureStream {}
 
 impl WgcCaptureStream {
     pub fn start(config: CaptureSessionConfig) -> CaptureResult<Self> {
-        let shared = create_shared_d3d11_device()?;
-
-        let (item, is_hdr, crop_rect) = match &config.target {
+        let (target_hmon, item, is_hdr, crop_rect) = match &config.target {
             CaptureTarget::PrimaryMonitor => {
                 let monitors = enumerate_monitors_with_handles()?;
                 let mon = monitors
                     .into_iter()
                     .find(|m| m.info.is_primary)
                     .ok_or_else(|| CaptureError::TargetNotFound("no primary monitor".into()))?;
-                (create_item_for_monitor(mon.handle)?, mon.info.is_hdr, None)
+                (
+                    Some(mon.handle),
+                    create_item_for_monitor(mon.handle)?,
+                    mon.info.is_hdr,
+                    None,
+                )
             }
             CaptureTarget::MonitorId(id) => {
                 let monitors = enumerate_monitors_with_handles()?;
@@ -100,11 +103,18 @@ impl WgcCaptureStream {
                     .into_iter()
                     .find(|m| m.info.id == *id)
                     .ok_or_else(|| CaptureError::TargetNotFound(format!("monitor {id}")))?;
-                (create_item_for_monitor(mon.handle)?, mon.info.is_hdr, None)
+                (
+                    Some(mon.handle),
+                    create_item_for_monitor(mon.handle)?,
+                    mon.info.is_hdr,
+                    None,
+                )
             }
             CaptureTarget::WindowId(hwnd_val) => {
                 let hwnd = HWND(*hwnd_val as usize as *mut core::ffi::c_void);
-                (create_item_for_window(hwnd)?, false, None)
+                let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                let opt_hmon = if hmon.is_invalid() { None } else { Some(hmon) };
+                (opt_hmon, create_item_for_window(hwnd)?, false, None)
             }
             CaptureTarget::Region {
                 monitor_id,
@@ -127,12 +137,15 @@ impl WgcCaptureStream {
                     height: (*height).max(16),
                 };
                 (
+                    Some(mon.handle),
                     create_item_for_monitor(mon.handle)?,
                     mon.info.is_hdr,
                     Some(crop),
                 )
             }
         };
+
+        let shared = create_shared_d3d11_device_for_monitor(target_hmon)?;
 
         let item_size = item.Size().map_err(|e| {
             CaptureError::InitFailed(format!("GraphicsCaptureItem::Size failed: {e}"))

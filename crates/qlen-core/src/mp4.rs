@@ -175,14 +175,9 @@ pub fn write_fast_start_mp4_to_path(
         report
     };
 
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp_path, path)?;
-        } else {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err.into());
-        }
+    if let Err(err) = crate::config::atomic_rename_with_retry(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
 
     Ok(report)

@@ -34,7 +34,46 @@ pub enum UiLaunchStrategy {
 }
 
 pub fn default_data_paths() -> (PathBuf, PathBuf) {
-    (default_clips_dir(), default_config_path())
+    #[cfg(target_os = "windows")]
+    let clips = resolve_windows_videos_dir().unwrap_or_else(default_clips_dir);
+    #[cfg(not(target_os = "windows"))]
+    let clips = default_clips_dir();
+    (clips, default_config_path())
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_videos_dir() -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};
+
+    let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_Videos, KNOWN_FOLDER_FLAG(0), None) };
+    if let Ok(pwstr) = raw {
+        let videos = unsafe { pwstr.to_string().ok() };
+        unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
+        if let Some(dir) = videos.filter(|d| !d.is_empty()) {
+            return Some(PathBuf::from(dir).join("Qlen"));
+        }
+    }
+    None
+}
+
+fn show_daemon_fatal_error(title: &str, message: &str) {
+    eprintln!("{title}: {message}");
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let w_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let w_msg: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                PCWSTR(w_msg.as_ptr()),
+                PCWSTR(w_title.as_ptr()),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
 }
 
 /// Waits up to 5 seconds for `old_pid` to terminate after an atomic self-update before deleting
@@ -296,7 +335,8 @@ pub fn sync_windows_autostart(enabled: bool) {
 
         if enabled {
             if let Ok(exe) = env::current_exe() {
-                let cmd_line = format!("\"{}\" --background\0", exe.display());
+                let permanent = resolve_permanent_windows_exe(&exe);
+                let cmd_line = format!("\"{}\" --background\0", permanent.display());
                 let wide: Vec<u16> = cmd_line.encode_utf16().collect();
                 let bytes: &[u8] = unsafe {
                     std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2)
@@ -563,7 +603,10 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
     ) {
         Ok(h) => h,
         Err(err) => {
-            eprintln!("Failed to start loopback HTTP server: {err}");
+            show_daemon_fatal_error(
+                "Qlen Startup Error",
+                &format!("Failed to start local HTTP server: {err}"),
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -577,7 +620,10 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
     ) {
         Ok(s) => s,
         Err(err) => {
-            eprintln!("Failed to start loopback IPC server: {err}");
+            show_daemon_fatal_error(
+                "Qlen Startup Error",
+                &format!("Failed to start local IPC server: {err}"),
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -625,23 +671,37 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
                         duration_secs: None,
                         out_path: None,
                     });
-                    if resp.ok {
-                        hud_tray.set_mode(HudMode::SavedToast {
-                            message: "Saved clip".into(),
-                        });
+                    if hud_tray.is_excluded_from_capture() {
+                        if resp.ok {
+                            hud_tray.set_mode(HudMode::SavedToast {
+                                message: "Saved clip".into(),
+                            });
+                        } else {
+                            warn!(error = %resp.message, "Tray SaveReplay failed");
+                            hud_tray.set_mode(HudMode::SavedToast {
+                                message: "Clip failed".into(),
+                            });
+                        }
                     }
                 }
                 TrayAction::ToggleRecord => {
                     let resp = rt_tray.handle_command(IpcCommand::RecordToggle { out_path: None });
-                    if resp.ok && resp.message.contains("saved") {
-                        hud_tray.set_mode(HudMode::SavedToast {
-                            message: "Saved video".into(),
-                        });
+                    if hud_tray.is_excluded_from_capture() {
+                        if resp.ok && resp.message.contains("saved") {
+                            hud_tray.set_mode(HudMode::SavedToast {
+                                message: "Saved video".into(),
+                            });
+                        } else if !resp.ok {
+                            warn!(error = %resp.message, "Tray ToggleRecord failed");
+                            hud_tray.set_mode(HudMode::SavedToast {
+                                message: "Record failed".into(),
+                            });
+                        }
                     }
                 }
                 TrayAction::DropBookmark => {
                     let resp = rt_tray.handle_command(IpcCommand::Mark { label: None });
-                    if resp.ok {
+                    if resp.ok && hud_tray.is_excluded_from_capture() {
                         hud_tray.set_mode(HudMode::SavedToast {
                             message: "Bookmark".into(),
                         });
@@ -671,7 +731,7 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
                             TrayVisualState::Recording,
                             format!("Qlen  ·  Recording {m:02}:{s:02}"),
                         );
-                        if c.show_hud_pill {
+                        if c.show_hud_pill && hud_sync.is_excluded_from_capture() {
                             hud_sync.set_mode(HudMode::Recording {
                                 elapsed_secs: st.elapsed_secs,
                             });
@@ -688,7 +748,27 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
                         // The floating pill only appears while actively recording or as a 2s save toast.
                         hud_sync.set_mode(HudMode::Hidden);
                     }
-                    RecorderState::Idle | RecorderState::Stopping | RecorderState::Error => {
+                    RecorderState::Error => {
+                        let detail = st.last_error.as_deref().unwrap_or("Capture error");
+                        let short: String = detail.chars().take(72).collect();
+                        tray_sync
+                            .set_state(TrayVisualState::Idle, format!("Qlen  ·  Error: {short}"));
+                        if hud_sync.is_excluded_from_capture() {
+                            let toast_msg = if detail.to_ascii_lowercase().contains("disk")
+                                || detail.to_ascii_lowercase().contains("space")
+                            {
+                                "Disk full"
+                            } else {
+                                "Record error"
+                            };
+                            hud_sync.set_mode(HudMode::SavedToast {
+                                message: toast_msg.into(),
+                            });
+                        } else {
+                            hud_sync.set_mode(HudMode::Hidden);
+                        }
+                    }
+                    RecorderState::Idle | RecorderState::Stopping => {
                         tray_sync.set_state(TrayVisualState::Idle, "Qlen  ·  Idle".to_string());
                         hud_sync.set_mode(HudMode::Hidden);
                     }
@@ -704,23 +784,37 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
                     duration_secs: None,
                     out_path: None,
                 });
-                if resp.ok {
-                    hud_hk.set_mode(HudMode::SavedToast {
-                        message: "Saved clip".into(),
-                    });
+                if hud_hk.is_excluded_from_capture() {
+                    if resp.ok {
+                        hud_hk.set_mode(HudMode::SavedToast {
+                            message: "Saved clip".into(),
+                        });
+                    } else {
+                        warn!(error = %resp.message, "Hotkey SaveReplay failed");
+                        hud_hk.set_mode(HudMode::SavedToast {
+                            message: "Clip failed".into(),
+                        });
+                    }
                 }
             }
             HotkeyAction::ToggleRecord => {
                 let resp = rt_hk.handle_command(IpcCommand::RecordToggle { out_path: None });
-                if resp.ok && resp.message.contains("saved") {
-                    hud_hk.set_mode(HudMode::SavedToast {
-                        message: "Saved video".into(),
-                    });
+                if hud_hk.is_excluded_from_capture() {
+                    if resp.ok && resp.message.contains("saved") {
+                        hud_hk.set_mode(HudMode::SavedToast {
+                            message: "Saved video".into(),
+                        });
+                    } else if !resp.ok {
+                        warn!(error = %resp.message, "Hotkey ToggleRecord failed");
+                        hud_hk.set_mode(HudMode::SavedToast {
+                            message: "Record failed".into(),
+                        });
+                    }
                 }
             }
             HotkeyAction::AddBookmark => {
                 let resp = rt_hk.handle_command(IpcCommand::Mark { label: None });
-                if resp.ok {
+                if resp.ok && hud_hk.is_excluded_from_capture() {
                     hud_hk.set_mode(HudMode::SavedToast {
                         message: "Bookmark".into(),
                     });

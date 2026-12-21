@@ -544,7 +544,6 @@ fn capture_engine_worker(
         }
     };
 
-    let encoder_name = encoder.capability().display_name.clone();
     let frame_period_us = (1_000_000i64 / i64::from(fps)).max(1);
     let silence_frames_per_tick =
         ((u64::from(TARGET_SAMPLE_RATE) / u64::from(fps)).max(160)) as usize;
@@ -599,7 +598,16 @@ fn capture_engine_worker(
                 warn!("Skipping default Bluetooth mic under AutoSafe to preserve Hi-Fi A2DP audio");
                 None
             } else {
-                Some(AudioSourceSpec::DefaultMic)
+                #[cfg(target_os = "windows")]
+                let has_mic = qlen_audio::win::wasapi::has_active_mic_endpoint();
+                #[cfg(not(target_os = "windows"))]
+                let has_mic = true;
+                if has_mic {
+                    Some(AudioSourceSpec::DefaultMic)
+                } else {
+                    tracing::debug!("No active default microphone detected; omitting Track 2");
+                    None
+                }
             }
         }
         MicInputMode::Specific(id) => Some(AudioSourceSpec::MicDevice(id.clone())),
@@ -647,14 +655,58 @@ fn capture_engine_worker(
     let warmup_pkts = match encoder.encode(&latest_frame, true) {
         Ok(p) => p,
         Err(err) => {
-            for t in &mut audio_tracks {
-                t.stream.stop();
+            // If HEVC/AV1 warmup fails at MFT activation/SetOutputType (common on older GPUs or
+            // broken drivers), automatically fall back to H.264 (which itself falls back to SW MFT).
+            if cfg.video_codec != VideoCodec::H264 {
+                warn!(
+                    codec = ?cfg.video_codec,
+                    error = %err,
+                    "Encoder warmup failed; falling back to H.264"
+                );
+                match enc_backend.create_encoder(VideoEncoderConfig {
+                    width,
+                    height,
+                    fps_num: fps,
+                    fps_den: 1,
+                    codec: VideoCodec::H264,
+                    bitrate_bps,
+                    keyframe_interval_secs: cfg.keyframe_interval_secs.clamp(1, 5),
+                    hdr_mode: cfg.hdr_mode,
+                }) {
+                    Ok(mut h264_enc) => match h264_enc.encode(&latest_frame, true) {
+                        Ok(p) => {
+                            encoder = h264_enc;
+                            p
+                        }
+                        Err(e2) => {
+                            for t in &mut audio_tracks {
+                                t.stream.stop();
+                            }
+                            stream.stop();
+                            let _ = init_tx.send(Err(format!("encoder warmup failed: {e2}")));
+                            return;
+                        }
+                    },
+                    Err(e2) => {
+                        for t in &mut audio_tracks {
+                            t.stream.stop();
+                        }
+                        stream.stop();
+                        let _ = init_tx.send(Err(format!("encoder warmup fallback failed: {e2}")));
+                        return;
+                    }
+                }
+            } else {
+                for t in &mut audio_tracks {
+                    t.stream.stop();
+                }
+                stream.stop();
+                let _ = init_tx.send(Err(format!("encoder warmup failed: {err}")));
+                return;
             }
-            stream.stop();
-            let _ = init_tx.send(Err(format!("encoder warmup failed: {err}")));
-            return;
         }
     };
+    let encoder_name = encoder.capability().display_name.clone();
 
     let mut ring = EncodedPacketRing::new(
         cfg.replay_duration_secs.clamp(5, 600),
@@ -838,63 +890,83 @@ fn capture_engine_worker(
                         .iter()
                         .map(|t| t.encoder.track_config())
                         .collect();
-                    let mux =
-                        match write_fast_start_mp4_to_path(&out_path, &vcfg, &acfgs, &snap.packets)
-                        {
-                            Ok(r) => r,
-                            Err(e) => {
-                                let _ = reply.send(Err(format!("failed to mux replay clip: {e}")));
-                                continue;
-                            }
-                        };
-                    let size_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-                    if size_bytes == 0 {
-                        let _ = reply.send(Err("muxed replay file was empty".into()));
-                        continue;
-                    }
-                    let file_name = out_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("clip.mp4")
-                        .to_string();
+                    let audio_track_count = audio_tracks.len() as u8;
+                    let recent_markers = replay_markers.clone();
+                    let target_title_clone = target_title.clone();
 
-                    // Rebase recent Alt+M markers that fall within this replay clip window.
-                    let clip_start_us = snap.origin_pts_us;
-                    let clip_end_us = clip_start_us + (mux.duration_ms as i64) * 1_000;
-                    let clip_markers: Vec<TimelineMarker> = replay_markers
-                        .iter()
-                        .filter(|(abs_us, _)| *abs_us >= clip_start_us && *abs_us <= clip_end_us)
-                        .map(|(abs_us, m)| TimelineMarker {
-                            t_ms: ((*abs_us - clip_start_us) / 1_000).max(0) as u64,
-                            kind: m.kind,
-                            label: m.label.clone(),
-                        })
-                        .collect();
-                    write_sidecar_for_output(
-                        &out_path,
-                        &file_name,
-                        mux.duration_ms,
-                        &vcfg,
-                        fps,
-                        audio_tracks.len() as u8,
-                        capture_mode,
-                        target_title.clone(),
-                        &clip_markers,
-                    );
-                    info!(
-                        path = %out_path.display(),
-                        duration_ms = mux.duration_ms,
-                        size_bytes,
-                        "Saved Instant Replay clip from RAM ring"
-                    );
-                    let _ = reply.send(Ok(SavedMediaInfo {
-                        path: out_path,
-                        file_name,
-                        duration_ms: mux.duration_ms,
-                        size_bytes,
-                        markers_count: clip_markers.len(),
-                        is_clip: true,
-                    }));
+                    // Offload disk muxing + atomic rename + sidecar write onto a dedicated worker
+                    // thread so the 60 fps capture loop NEVER freezes on slow HDDs or OneDrive sync.
+                    let spawn_res =
+                        thread::Builder::new()
+                            .name("qlen-replay-mux".into())
+                            .spawn(move || {
+                                let mux = match write_fast_start_mp4_to_path(
+                                    &out_path,
+                                    &vcfg,
+                                    &acfgs,
+                                    &snap.packets,
+                                ) {
+                                    Ok(r) => r,
+                                    Err(e) => {
+                                        let _ = reply
+                                            .send(Err(format!("failed to mux replay clip: {e}")));
+                                        return;
+                                    }
+                                };
+                                let size_bytes =
+                                    fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+                                if size_bytes == 0 {
+                                    let _ = reply.send(Err("muxed replay file was empty".into()));
+                                    return;
+                                }
+                                let file_name = out_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("clip.mp4")
+                                    .to_string();
+
+                                let clip_start_us = snap.origin_pts_us;
+                                let clip_end_us = clip_start_us + (mux.duration_ms as i64) * 1_000;
+                                let clip_markers: Vec<TimelineMarker> = recent_markers
+                                    .iter()
+                                    .filter(|(abs_us, _)| {
+                                        *abs_us >= clip_start_us && *abs_us <= clip_end_us
+                                    })
+                                    .map(|(abs_us, m)| TimelineMarker {
+                                        t_ms: ((*abs_us - clip_start_us) / 1_000).max(0) as u64,
+                                        kind: m.kind,
+                                        label: m.label.clone(),
+                                    })
+                                    .collect();
+                                write_sidecar_for_output(
+                                    &out_path,
+                                    &file_name,
+                                    mux.duration_ms,
+                                    &vcfg,
+                                    fps,
+                                    audio_track_count,
+                                    capture_mode,
+                                    target_title_clone,
+                                    &clip_markers,
+                                );
+                                info!(
+                                    path = %out_path.display(),
+                                    duration_ms = mux.duration_ms,
+                                    size_bytes,
+                                    "Saved Instant Replay clip from RAM ring"
+                                );
+                                let _ = reply.send(Ok(SavedMediaInfo {
+                                    path: out_path,
+                                    file_name,
+                                    duration_ms: mux.duration_ms,
+                                    size_bytes,
+                                    markers_count: clip_markers.len(),
+                                    is_clip: true,
+                                }));
+                            });
+                    if let Err(e) = spawn_res {
+                        warn!(error = %e, "Failed to spawn replay mux worker thread");
+                    }
                 }
                 EngineCommand::AddMarker { label, reply } => {
                     let abs_us = (shared_monotonic_us() - base_pts_us).max(0);
@@ -1001,12 +1073,17 @@ fn capture_engine_worker(
         force_next_keyframe = false;
         frame_idx = frame_idx.saturating_add(1);
 
+        let mut disk_write_err: Option<String> = None;
+
         match encoder.encode(&latest_frame, force_kf) {
             Ok(pkts) => {
                 for p in pkts {
                     if let Some(ref mut rec) = active_rec {
-                        if let Err(e) = rec.writer.push_packet(p.clone()) {
-                            warn!(error = %e, "Failed writing video packet to fMP4");
+                        if disk_write_err.is_none() {
+                            if let Err(e) = rec.writer.push_packet(p.clone()) {
+                                warn!(error = %e, "Failed writing video packet to fMP4");
+                                disk_write_err = Some(e.to_string());
+                            }
                         }
                     }
                     ring.push(p);
@@ -1029,13 +1106,57 @@ fn capture_engine_worker(
                 }
                 let frames = chunk.stereo_f32.len() / 2;
                 let chunk_pts = (chunk.pts_us - base_pts_us).max(0);
+
+                // Pad exact silent PCM across any >1 AAC frame gap (e.g. after 120 ms silence
+                // hysteresis or WASAPI device reconnect) so contiguous AAC sample durations
+                // inside MP4 stay locked 1:1 with the video timeline (zero cumulative A/V drift!).
+                let pad_frames = compute_audio_gap_pad_frames(
+                    track.pts_cursor_us,
+                    chunk_pts,
+                    TARGET_SAMPLE_RATE,
+                );
+                if pad_frames > 0 {
+                    let mut remaining = pad_frames;
+                    let mut pad_pts = track.pts_cursor_us;
+                    let zero_chunk = [0.0f32; 1024 * 2];
+                    while remaining > 0 {
+                        let take = remaining.min(1024);
+                        if let Ok(apks) = track
+                            .encoder
+                            .encode_stereo_f32(&zero_chunk[..take * 2], pad_pts)
+                        {
+                            for p in apks {
+                                if let Some(ref mut rec) = active_rec {
+                                    if disk_write_err.is_none() {
+                                        if let Err(e) = rec.writer.push_packet(p.clone()) {
+                                            disk_write_err = Some(e.to_string());
+                                        }
+                                    }
+                                }
+                                ring.push(p);
+                            }
+                        }
+                        let step_us = ((take as i64) * 1_000_000
+                            + i64::from(TARGET_SAMPLE_RATE) / 2)
+                            / i64::from(TARGET_SAMPLE_RATE);
+                        pad_pts += step_us;
+                        remaining -= take;
+                    }
+                    track.pts_cursor_us = pad_pts;
+                }
+
+                let encode_pts = track.pts_cursor_us.max(chunk_pts);
                 if let Ok(apks) = track
                     .encoder
-                    .encode_stereo_f32(&chunk.stereo_f32, chunk_pts)
+                    .encode_stereo_f32(&chunk.stereo_f32, encode_pts)
                 {
                     for p in apks {
                         if let Some(ref mut rec) = active_rec {
-                            let _ = rec.writer.push_packet(p.clone());
+                            if disk_write_err.is_none() {
+                                if let Err(e) = rec.writer.push_packet(p.clone()) {
+                                    disk_write_err = Some(e.to_string());
+                                }
+                            }
                         }
                         ring.push(p);
                     }
@@ -1043,7 +1164,7 @@ fn capture_engine_worker(
                 let chunk_dur_us = ((frames as i64) * 1_000_000
                     + i64::from(TARGET_SAMPLE_RATE) / 2)
                     / i64::from(TARGET_SAMPLE_RATE);
-                track.pts_cursor_us = chunk_pts + chunk_dur_us;
+                track.pts_cursor_us = encode_pts + chunk_dur_us;
             }
             // Keep silent loopback tracks locked to the shared monotonic video clock (`rel_pts_us`)
             // with >= 120 ms burst-jitter hysteresis so Bluetooth/Sonar/20 ms WASAPI bursts never
@@ -1062,13 +1183,62 @@ fn capture_engine_worker(
                 {
                     for p in apks {
                         if let Some(ref mut rec) = active_rec {
-                            let _ = rec.writer.push_packet(p.clone());
+                            if disk_write_err.is_none() {
+                                if let Err(e) = rec.writer.push_packet(p.clone()) {
+                                    disk_write_err = Some(e.to_string());
+                                }
+                            }
                         }
                         ring.push(p);
                     }
                 }
                 track.pts_cursor_us += sil_dur_us;
                 silence_iters += 1;
+            }
+        }
+
+        // If disk became full (ENOSPC) or inaccessible mid-recording, cleanly finalize all
+        // prior intact GOPs, stop the recording, and notify Tray/HUD/UI immediately.
+        if let Some(io_err) = disk_write_err {
+            if let Some(rec) = active_rec.take() {
+                warn!(
+                    path = %rec.path.display(),
+                    error = %io_err,
+                    "Disk write failed mid-recording; finalizing intact footage and stopping cleanly"
+                );
+                let duration_ms = rec.writer.finalize().unwrap_or(0);
+                let file_name = rec
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("recording.mp4")
+                    .to_string();
+                let vcfg = encoder.track_config();
+                write_sidecar_for_output(
+                    &rec.path,
+                    &file_name,
+                    duration_ms,
+                    &vcfg,
+                    fps,
+                    audio_tracks.len() as u8,
+                    capture_mode,
+                    target_title.clone(),
+                    &rec.markers,
+                );
+                let snap = {
+                    let mut st = status.lock();
+                    st.state = RecorderState::Error;
+                    st.elapsed_secs = 0;
+                    st.active_output_path = None;
+                    st.markers_in_session = 0;
+                    st.last_error = Some(format!(
+                        "Recording stopped (disk full or I/O error): {io_err}"
+                    ));
+                    st.clone()
+                };
+                if let Some(ref cb) = state_listener {
+                    cb(snap);
+                }
             }
         }
 
@@ -1260,6 +1430,27 @@ fn config_capture_fingerprint(cfg: &AppConfig) -> String {
 /// track so 20-80 ms Bluetooth / Sonar / WASAPI bursts never cause audible clicks or A/V drift.
 pub(crate) const AUDIO_SILENCE_GRACE_US: i64 = 120_000;
 
+/// Minimum gap (> 1 AAC-LC frame = 1024 / 48000s = 21.333 ms) before padding exact silent PCM
+/// samples ahead of resuming audio so contiguous AAC sample packing never accumulates A/V drift.
+pub(crate) const AUDIO_GAP_PAD_THRESHOLD_US: i64 = 21_333;
+
+/// Computes how many stereo PCM frames of silence must be padded before an audio chunk at
+/// `chunk_pts_us` when the track's encoded cursor is at `pts_cursor_us`.
+pub(crate) fn compute_audio_gap_pad_frames(
+    pts_cursor_us: i64,
+    chunk_pts_us: i64,
+    sample_rate: u32,
+) -> usize {
+    let gap_us = chunk_pts_us.saturating_sub(pts_cursor_us);
+    if gap_us <= AUDIO_GAP_PAD_THRESHOLD_US {
+        return 0;
+    }
+    let sr = u64::from(sample_rate.max(8_000));
+    let frames = ((gap_us as u64).saturating_mul(sr) + 500_000) / 1_000_000;
+    // Cap at 5 seconds per burst to protect against clock anomalies while closing normal gaps.
+    frames.min(sr * 5) as usize
+}
+
 /// Returns `true` only when an audio track trails the shared monotonic video clock by at least
 /// `sil_dur_us + grace_us`.
 pub(crate) fn should_inject_silence(
@@ -1334,5 +1525,18 @@ mod tests {
             sil_dur,
             AUDIO_SILENCE_GRACE_US
         ));
+    }
+
+    #[test]
+    fn audio_gap_padding_eliminates_120ms_desync_on_silence_resume() {
+        // Normal 10-20 ms WASAPI packet cadence needs zero padding.
+        assert_eq!(compute_audio_gap_pad_frames(100_000, 120_000, 48_000), 0);
+        // After 120 ms silence hysteresis, resuming audio pads exact 5760 frames (120 ms at 48 kHz).
+        assert_eq!(
+            compute_audio_gap_pad_frames(1_000_000, 1_120_000, 48_000),
+            5760
+        );
+        // Overlapping or backwards PTS never panics or underflows.
+        assert_eq!(compute_audio_gap_pad_frames(200_000, 150_000, 48_000), 0);
     }
 }

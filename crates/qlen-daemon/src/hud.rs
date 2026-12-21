@@ -40,11 +40,12 @@ pub mod win {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetSystemMetrics, KillTimer, PostMessageW, RegisterClassW, SetLayeredWindowAttributes,
-        SetTimer, SetWindowDisplayAffinity, ShowWindow, TranslateMessage, LWA_ALPHA, MSG,
-        SM_CXSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_DESTROY,
-        WM_PAINT, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        GetSystemMetrics, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+        SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, ShowWindow,
+        TranslateMessage, LWA_ALPHA, MSG, SM_CXSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
+        WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_POPUP,
     };
 
     use super::HudMode;
@@ -150,7 +151,7 @@ pub mod win {
                 unsafe {
                     let _ = PostMessageW(
                         Some(HWND(raw as *mut core::ffi::c_void)),
-                        WM_QUIT,
+                        WM_CLOSE,
                         WPARAM(0),
                         LPARAM(0),
                     );
@@ -316,7 +317,18 @@ pub mod win {
                             let s = elapsed_secs % 60;
                             (ACCENT_RED, format!("REC  {m:02}:{s:02}"))
                         }
-                        HudMode::SavedToast { message } => (SAVED_GREEN, message),
+                        HudMode::SavedToast { message } => {
+                            let lower = message.to_ascii_lowercase();
+                            let dot = if lower.contains("fail")
+                                || lower.contains("error")
+                                || lower.contains("full")
+                            {
+                                ACCENT_RED
+                            } else {
+                                SAVED_GREEN
+                            };
+                            (dot, message)
+                        }
                     };
 
                     let dot_brush = CreateSolidBrush(dot_color);
@@ -376,7 +388,18 @@ pub mod win {
                 }
                 LRESULT(0)
             }
-            WM_DESTROY => LRESULT(0),
+            WM_CLOSE => {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                LRESULT(0)
+            }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
     }

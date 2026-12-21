@@ -11,8 +11,9 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
     ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_COMPARISON_NEVER, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-    D3D11_SAMPLER_DESC, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SAMPLER_DESC,
+    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VIEWPORT,
@@ -144,8 +145,10 @@ impl GpuNv12Converter {
                 .map_err(|e| EncodeError::InitFailed(format!("CreateVideoProcessor failed: {e}")))?
         };
 
-        // 4 VRAM NV12 surfaces: plenty of headroom for low-latency async MFT input queueing.
-        let mut nv12_pool = Vec::with_capacity(4);
+        // 8 VRAM NV12 surfaces: generous headroom so async NVENC/AMF/QSV MFTs never read an
+        // in-flight texture being overwritten by the next frame.
+        const NV12_POOL_SIZE: usize = 8;
+        let mut nv12_pool = Vec::with_capacity(NV12_POOL_SIZE);
         let nv12_desc = D3D11_TEXTURE2D_DESC {
             Width: out_width,
             Height: out_height,
@@ -167,7 +170,7 @@ impl GpuNv12Converter {
         };
         vpov_desc.Anonymous.Texture2D.MipSlice = 0;
 
-        for _ in 0..4 {
+        for _ in 0..NV12_POOL_SIZE {
             let mut tex: Option<ID3D11Texture2D> = None;
             unsafe {
                 device
@@ -223,10 +226,11 @@ impl GpuNv12Converter {
             src_tex.GetDesc(&mut src_desc);
         }
 
-        // Clear cached input views whenever source dimensions change to avoid stale VRAM refs.
+        // Rebuild video processor enumerator/views whenever source dimensions change (e.g.
+        // user resizes a captured window or game switches fullscreen resolution) so AMD/Intel/NVIDIA
+        // drivers never reject VideoProcessorBlt with E_INVALIDARG.
         if (src_desc.Width, src_desc.Height) != self.last_src_dims {
-            self.input_view_cache.clear();
-            self.last_src_dims = (src_desc.Width, src_desc.Height);
+            self.recreate_video_processor(src_desc.Width, src_desc.Height)?;
         }
 
         // If the source is HDR and user selected ToneMapSdr (default), run the GPU HLSL tone-map pass first.
@@ -287,12 +291,24 @@ impl GpuNv12Converter {
         self.pool_idx = (self.pool_idx + 1) % self.nv12_pool.len();
 
         let src_rect = match crop {
-            Some(c) => RECT {
-                left: c.x as i32,
-                top: c.y as i32,
-                right: (c.x + c.width).min(src_desc.Width) as i32,
-                bottom: (c.y + c.height).min(src_desc.Height) as i32,
-            },
+            Some(c) => {
+                let left = c.x.min(src_desc.Width.saturating_sub(2));
+                let top = c.y.min(src_desc.Height.saturating_sub(2));
+                let right =
+                    c.x.saturating_add(c.width)
+                        .min(src_desc.Width)
+                        .max(left.saturating_add(2).min(src_desc.Width));
+                let bottom =
+                    c.y.saturating_add(c.height)
+                        .min(src_desc.Height)
+                        .max(top.saturating_add(2).min(src_desc.Height));
+                RECT {
+                    left: left as i32,
+                    top: top as i32,
+                    right: right as i32,
+                    bottom: bottom as i32,
+                }
+            }
             None => RECT {
                 left: 0,
                 top: 0,
@@ -333,9 +349,69 @@ impl GpuNv12Converter {
             let _ = std::mem::ManuallyDrop::into_inner(stream.pInputSurface);
             blt_res
                 .map_err(|e| EncodeError::EncodeFailed(format!("VideoProcessorBlt failed: {e}")))?;
+            // Ensure the D3D11 VideoProcessor commands are flushed before MF's D3D11 context reads NV12.
+            self.context.Flush();
         }
 
         Ok(result_tex)
+    }
+
+    fn recreate_video_processor(&mut self, src_width: u32, src_height: u32) -> EncodeResult<()> {
+        self.input_view_cache.clear();
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputWidth: src_width.max(16),
+            InputHeight: src_height.max(16),
+            OutputWidth: self.out_width.max(16),
+            OutputHeight: self.out_height.max(16),
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            ..Default::default()
+        };
+        let vp_enum = unsafe {
+            self.video_device
+                .CreateVideoProcessorEnumerator(&content_desc)
+                .map_err(|e| {
+                    EncodeError::EncodeFailed(format!(
+                        "CreateVideoProcessorEnumerator(resize) failed: {e}"
+                    ))
+                })?
+        };
+        let vp = unsafe {
+            self.video_device
+                .CreateVideoProcessor(&vp_enum, 0)
+                .map_err(|e| {
+                    EncodeError::EncodeFailed(format!("CreateVideoProcessor(resize) failed: {e}"))
+                })?
+        };
+        let mut vpov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        vpov_desc.Anonymous.Texture2D.MipSlice = 0;
+
+        for (tex, vpov) in &mut self.nv12_pool {
+            let mut new_vpov: Option<ID3D11VideoProcessorOutputView> = None;
+            unsafe {
+                self.video_device
+                    .CreateVideoProcessorOutputView(
+                        &*tex,
+                        &vp_enum,
+                        &vpov_desc,
+                        Some(&mut new_vpov),
+                    )
+                    .map_err(|e| {
+                        EncodeError::EncodeFailed(format!(
+                            "CreateVideoProcessorOutputView(resize) failed: {e}"
+                        ))
+                    })?;
+            }
+            *vpov = new_vpov
+                .ok_or_else(|| EncodeError::EncodeFailed("null VideoProcessorOutputView".into()))?;
+        }
+        self.vp_enum = vp_enum;
+        self.vp = vp;
+        self.last_src_dims = (src_width, src_height);
+        Ok(())
     }
 
     fn run_hdr_tonemap(
@@ -515,4 +591,169 @@ fn compile_hlsl(source: &str, entry_z: &[u8], target_z: &[u8]) -> EncodeResult<V
             .to_vec()
     };
     Ok(bytes)
+}
+
+/// CPU staging + BT.709 BGRA -> NV12 fallback converter used ONLY when no Hardware MFT works
+/// (e.g. VMs, RDP, Radeon RX 6400/6500 XT, NVIDIA MX-series GPUs, or basic display drivers).
+pub struct CpuNv12Converter {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    out_width: u32,
+    out_height: u32,
+    staging: Option<(ID3D11Texture2D, u32, u32)>,
+    nv12_buf: Vec<u8>,
+}
+
+impl CpuNv12Converter {
+    pub fn new(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        out_width: u32,
+        out_height: u32,
+    ) -> Self {
+        let out_width = (out_width & !1).max(16);
+        let out_height = (out_height & !1).max(16);
+        let nv12_size = (out_width as usize) * (out_height as usize) * 3 / 2;
+        Self {
+            device,
+            context,
+            out_width,
+            out_height,
+            staging: None,
+            nv12_buf: vec![0u8; nv12_size],
+        }
+    }
+
+    pub fn convert_to_nv12_bytes(
+        &mut self,
+        src_tex: &ID3D11Texture2D,
+        crop: Option<CropRect>,
+    ) -> EncodeResult<&[u8]> {
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            src_tex.GetDesc(&mut src_desc);
+        }
+        let src_w = src_desc.Width.max(2);
+        let src_h = src_desc.Height.max(2);
+
+        let needs_staging = match &self.staging {
+            Some((_, w, h)) => *w != src_w || *h != src_h,
+            None => true,
+        };
+        if needs_staging {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: src_w,
+                Height: src_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: src_desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut tex))
+                    .map_err(|e| {
+                        EncodeError::EncodeFailed(format!("CreateTexture2D(staging) failed: {e}"))
+                    })?;
+            }
+            let tex =
+                tex.ok_or_else(|| EncodeError::EncodeFailed("null staging texture".into()))?;
+            self.staging = Some((tex, src_w, src_h));
+        }
+
+        let staging_tex = &self
+            .staging
+            .as_ref()
+            .ok_or_else(|| EncodeError::EncodeFailed("staging missing".into()))?
+            .0;
+
+        let (crop_x, crop_y, crop_w, crop_h) = match crop {
+            Some(c) => {
+                let left = c.x.min(src_w.saturating_sub(2));
+                let top = c.y.min(src_h.saturating_sub(2));
+                let right =
+                    c.x.saturating_add(c.width)
+                        .min(src_w)
+                        .max(left.saturating_add(2).min(src_w));
+                let bottom =
+                    c.y.saturating_add(c.height)
+                        .min(src_h)
+                        .max(top.saturating_add(2).min(src_h));
+                (left, top, right - left, bottom - top)
+            }
+            None => (0, 0, src_w, src_h),
+        };
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.context.CopyResource(staging_tex, src_tex);
+            self.context
+                .Map(staging_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| EncodeError::EncodeFailed(format!("Map(staging) failed: {e}")))?;
+        }
+
+        let row_pitch = mapped.RowPitch as usize;
+        let out_w = self.out_width as usize;
+        let out_h = self.out_height as usize;
+        let y_plane_len = out_w * out_h;
+        let is_bgra8 = src_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+
+        if !mapped.pData.is_null() && is_bgra8 {
+            let src_bytes = unsafe {
+                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), row_pitch * src_h as usize)
+            };
+            let (y_plane, uv_plane) = self.nv12_buf.split_at_mut(y_plane_len);
+
+            // Fast integer BT.709 studio-range BGRA8 -> NV12 conversion.
+            for dy in 0..out_h {
+                let sy = (crop_y as usize) + (dy * (crop_h as usize)) / out_h;
+                let row_off = sy * row_pitch;
+                let y_row = &mut y_plane[dy * out_w..(dy + 1) * out_w];
+                let write_uv = (dy & 1) == 0;
+                let mut uv_row = if write_uv {
+                    Some(&mut uv_plane[(dy / 2) * out_w..(dy / 2 + 1) * out_w])
+                } else {
+                    None
+                };
+
+                for dx in 0..out_w {
+                    let sx = (crop_x as usize) + (dx * (crop_w as usize)) / out_w;
+                    let px = row_off + sx * 4;
+                    let b = i32::from(src_bytes[px]);
+                    let g = i32::from(src_bytes[px + 1]);
+                    let r = i32::from(src_bytes[px + 2]);
+
+                    let y = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
+                    y_row[dx] = y.clamp(16, 235) as u8;
+
+                    if let Some(ref mut uv) = uv_row {
+                        if (dx & 1) == 0 {
+                            let u = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128;
+                            let v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
+                            uv[dx] = u.clamp(16, 240) as u8;
+                            uv[dx + 1] = v.clamp(16, 240) as u8;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Non-BGRA8 fallback fill (mid-gray neutral frame rather than panicking).
+            self.nv12_buf[..y_plane_len].fill(16);
+            self.nv12_buf[y_plane_len..].fill(128);
+        }
+
+        unsafe {
+            self.context.Unmap(staging_tex, 0);
+        }
+
+        Ok(&self.nv12_buf)
+    }
 }

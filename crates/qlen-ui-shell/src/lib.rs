@@ -141,27 +141,33 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
 }
 
 /// Discovers a live running Qlen daemon's loopback HTTP server and probes `127.0.0.1:http_port`
-/// health so stale discovery files left behind after a crash never brick the UI.
+/// health with bounded retries (up to ~1.5s) so brief AV/CPU stalls on startup never split-brain
+/// the UI into a duplicate standalone engine, while stale crash files still recover cleanly.
 pub fn discover_running_daemon_http() -> Option<(u16, String)> {
     let raw = fs::read_to_string(default_ipc_discovery_path()).ok()?;
     let info: DaemonEndpointInfo = serde_json::from_str(&raw).ok()?;
     if info.http_port == 0 || info.token.is_empty() {
         return None;
     }
-    if probe_http_health(info.http_port, &info.token) {
-        Some((info.http_port, info.token))
-    } else {
-        None
+    let backoffs_ms = [0u64, 150, 350, 500];
+    for delay_ms in backoffs_ms {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        if probe_http_health(info.http_port, &info.token) {
+            return Some((info.http_port, info.token));
+        }
     }
+    None
 }
 
 fn probe_http_health(port: u16, token: &str) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(350)) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(450)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
     let req = format!(
         "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
     );

@@ -498,7 +498,8 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
             )
         }
         ("GET", "/api/clips") => {
-            let clips = scan_clips_dir(&clips_dir);
+            let active_path = state.runtime.live_status().active_output_path;
+            let clips = scan_clips_dir(&clips_dir, active_path.as_deref());
             let total_bytes: u64 = clips.iter().map(|c| c.size_bytes).sum();
             let max_gb = state.config.lock().retention_max_gb;
             write_json_response(
@@ -1006,7 +1007,10 @@ fn copy_exact_bytes<R: Read, W: Write>(
     Ok(())
 }
 
-fn scan_clips_dir(dir: &Path) -> Vec<ClipListItem> {
+fn scan_clips_dir(dir: &Path, active_output_path: Option<&str>) -> Vec<ClipListItem> {
+    let active_file_name = active_output_path
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|n| n.to_str());
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
         return out;
@@ -1023,6 +1027,10 @@ fn scan_clips_dir(dir: &Path) -> Vec<ClipListItem> {
         else {
             continue;
         };
+        // Skip the actively-recording fMP4 until recording stops and it is finalized.
+        if active_file_name.is_some_and(|active| active.eq_ignore_ascii_case(&file_name)) {
+            continue;
+        }
         let meta = match entry.metadata() {
             Ok(m) => m,
             Err(_) => continue,
@@ -1424,7 +1432,7 @@ mod tests {
         // 5. `_rec.mp4` recordings are classified as recordings (`is_clip = false`), not clips.
         let rec_mp4 = dir.path().join("Qlen_12345_rec.mp4");
         fs::copy(&mp4, &rec_mp4).expect("copy rec");
-        let scanned = scan_clips_dir(dir.path());
+        let scanned = scan_clips_dir(dir.path(), None);
         let rec_item = scanned
             .iter()
             .find(|c| c.file_name == "Qlen_12345_rec.mp4")

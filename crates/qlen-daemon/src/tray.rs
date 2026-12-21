@@ -27,11 +27,11 @@ pub mod win {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, RegisterClassW,
-        RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON,
-        MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-        WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_QUIT, WM_RBUTTONUP,
-        WNDCLASSW,
+        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage,
+        RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
+        TranslateMessage, HICON, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_NULL, WM_RBUTTONUP, WNDCLASSW,
     };
 
     use super::TrayAction;
@@ -135,7 +135,7 @@ pub mod win {
                 unsafe {
                     let _ = PostMessageW(
                         Some(HWND(raw as *mut core::ffi::c_void)),
-                        WM_QUIT,
+                        WM_CLOSE,
                         WPARAM(0),
                         LPARAM(0),
                     );
@@ -293,7 +293,18 @@ pub mod win {
                 }
                 LRESULT(0)
             }
-            WM_DESTROY => LRESULT(0),
+            WM_CLOSE => {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                LRESULT(0)
+            }
             other => {
                 let tb = WM_TASKBAR_CREATED.load(Ordering::Acquire);
                 if tb != 0 && other == tb {
@@ -312,7 +323,11 @@ pub mod win {
     fn dispatch_action(action: TrayAction) {
         let cb = shared().lock().callback.clone();
         if let Some(cb) = cb {
-            cb(action);
+            // Run tray actions off the Win32 message loop so Save Replay / Stop Recording never
+            // freeze the tray menu or Windows taskbar message pump.
+            let _ = thread::Builder::new()
+                .name("qlen-tray-action".into())
+                .spawn(move || cb(action));
         }
     }
 
