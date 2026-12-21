@@ -4,7 +4,7 @@ use std::process::{Command, ExitCode};
 use std::sync::Arc;
 
 use qlen_core::{repair_fmp4_in_place, AppConfig};
-use qlen_daemon::ipc::{default_ipc_discovery_path, DaemonRuntime, IpcCommand, IpcServer};
+use qlen_daemon::ipc::{default_ipc_discovery_path, DaemonRuntime, IpcServer};
 use qlen_daemon::selftest::{run_probe, run_selftest_core, run_selftest_live};
 use qlen_hotkey::{plan_combat_tolerant_registrations, HotkeyAction, KeyCombo};
 use tracing::{info, warn};
@@ -93,6 +93,7 @@ fn cmd_serve() -> ExitCode {
     let (_tray, _hud, _hotkeys) = {
         use qlen_daemon::hud::{win::FloatingHud, HudMode};
         use qlen_daemon::icons::TrayVisualState;
+        use qlen_daemon::ipc::IpcCommand;
         use qlen_daemon::tray::{win::NativeTray, TrayAction};
 
         let hud = Arc::new(FloatingHud::start());
