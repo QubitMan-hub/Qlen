@@ -1,4 +1,6 @@
 use std::env;
+#[cfg(target_os = "windows")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
@@ -324,6 +326,181 @@ pub fn sync_windows_autostart(enabled: bool) {
     }
 }
 
+/// Whether the current OS supports a Desktop shortcut toggle inside Qlen.
+pub fn desktop_shortcut_supported() -> bool {
+    cfg!(any(target_os = "windows", target_os = "linux"))
+}
+
+/// Resolves the user's Desktop shortcut file path (`Qlen.lnk` on Windows, `Qlen.desktop` on Linux).
+pub fn desktop_shortcut_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{
+            FOLDERID_Desktop, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG,
+        };
+
+        let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, KNOWN_FOLDER_FLAG(0), None) };
+        if let Ok(pwstr) = raw {
+            let desktop = unsafe { pwstr.to_string().ok() };
+            unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
+            if let Some(dir) = desktop {
+                if !dir.is_empty() {
+                    return Some(PathBuf::from(dir).join("Qlen.lnk"));
+                }
+            }
+        }
+        std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Desktop").join("Qlen.lnk"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(dir) = std::env::var_os("XDG_DESKTOP_DIR") {
+            let p = PathBuf::from(dir);
+            if p.is_dir() {
+                return Some(p.join("Qlen.desktop"));
+            }
+        }
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Desktop").join("Qlen.desktop"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Returns `true` if Qlen's Desktop shortcut currently exists.
+pub fn desktop_shortcut_exists() -> bool {
+    desktop_shortcut_path().is_some_and(|p| p.exists())
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_permanent_windows_exe(current_exe: &Path) -> PathBuf {
+    let lower = current_exe.to_string_lossy().to_ascii_lowercase();
+    let in_ephemeral_dir = lower.contains("\\downloads\\") || lower.contains("\\temp\\");
+    if in_ephemeral_dir {
+        let stable_dir = qlen_core::default_local_data_dir();
+        if std::fs::create_dir_all(&stable_dir).is_ok() {
+            let stable_exe = stable_dir.join("Qlen.exe");
+            if stable_exe != current_exe && std::fs::copy(current_exe, &stable_exe).is_ok() {
+                return stable_exe;
+            }
+            if stable_exe.exists() {
+                return stable_exe;
+            }
+        }
+    }
+    current_exe.to_path_buf()
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn create_windows_lnk(lnk_path: &Path, target_exe: &Path) -> Result<(), String> {
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+    let hr_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let should_uninit = hr_init.is_ok();
+
+    let result = (|| -> Result<(), String> {
+        let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| format!("CoCreateInstance(ShellLink) failed: {e}"))?;
+
+        let target_w: Vec<u16> = target_exe
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let desc_w: Vec<u16> = "Qlen Screen & Game Recorder\0".encode_utf16().collect();
+        let work_dir = target_exe
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_string_lossy();
+        let work_w: Vec<u16> = work_dir.encode_utf16().chain(std::iter::once(0)).collect();
+        let lnk_w: Vec<u16> = lnk_path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe {
+            link.SetPath(PCWSTR(target_w.as_ptr()))
+                .map_err(|e| format!("IShellLinkW::SetPath failed: {e}"))?;
+            link.SetWorkingDirectory(PCWSTR(work_w.as_ptr()))
+                .map_err(|e| format!("IShellLinkW::SetWorkingDirectory failed: {e}"))?;
+            link.SetDescription(PCWSTR(desc_w.as_ptr()))
+                .map_err(|e| format!("IShellLinkW::SetDescription failed: {e}"))?;
+            link.SetIconLocation(PCWSTR(target_w.as_ptr()), 0)
+                .map_err(|e| format!("IShellLinkW::SetIconLocation failed: {e}"))?;
+            let persist: IPersistFile = link
+                .cast()
+                .map_err(|e| format!("QueryInterface(IPersistFile) failed: {e}"))?;
+            persist
+                .Save(PCWSTR(lnk_w.as_ptr()), true)
+                .map_err(|e| format!("IPersistFile::Save failed: {e}"))?;
+        }
+        Ok(())
+    })();
+
+    if should_uninit {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+/// Creates or removes the Qlen Desktop shortcut cleanly with zero console popups.
+pub fn set_desktop_shortcut(enabled: bool) -> Result<Option<PathBuf>, String> {
+    let Some(lnk_path) = desktop_shortcut_path() else {
+        return Err("Desktop shortcut is not supported on this platform".to_string());
+    };
+
+    if !enabled {
+        if lnk_path.exists() {
+            std::fs::remove_file(&lnk_path)
+                .map_err(|e| format!("Failed to remove Desktop shortcut: {e}"))?;
+        }
+        return Ok(None);
+    }
+
+    if let Some(parent) = lnk_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let current = env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+        let target = resolve_permanent_windows_exe(&current);
+        create_windows_lnk(&lnk_path, &target)?;
+        Ok(Some(lnk_path))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let exec_path = env::var_os("APPIMAGE")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| env::current_exe().ok())
+            .ok_or_else(|| "Unable to locate Qlen executable".to_string())?;
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Qlen\nComment=Zero-copy screen and game recorder\nExec=\"{}\"\nIcon=com.qubitman.Qlen\nTerminal=false\nCategories=AudioVideo;Video;Recorder;\n",
+            exec_path.display()
+        );
+        std::fs::write(&lnk_path, entry)
+            .map_err(|e| format!("Failed writing Desktop entry: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&lnk_path, std::fs::Permissions::from_mode(0o755));
+        }
+        Ok(Some(lnk_path))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        Err("Desktop shortcut is not supported on this platform".to_string())
+    }
+}
+
 /// Starts the headless native tray daemon (`0.000%` idle CPU, `<10 MB` private RAM, zero WebView
 /// initialization inside the daemon process).
 pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) -> ExitCode {
@@ -507,11 +684,9 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
                             TrayVisualState::Armed,
                             format!("Qlen  ·  Replay Armed ({}s)", c.replay_duration_secs),
                         );
-                        if c.show_hud_pill {
-                            hud_sync.set_mode(HudMode::Armed);
-                        } else {
-                            hud_sync.set_mode(HudMode::Hidden);
-                        }
+                        // Stay invisible on the desktop while merely armed (tray icon already shows Armed).
+                        // The floating pill only appears while actively recording or as a 2s save toast.
+                        hud_sync.set_mode(HudMode::Hidden);
                     }
                     RecorderState::Idle | RecorderState::Stopping | RecorderState::Error => {
                         tray_sync.set_state(TrayVisualState::Idle, "Qlen  ·  Idle".to_string());
@@ -940,5 +1115,33 @@ fn cmd_export(args: &[String]) -> ExitCode {
             eprintln!("Export planning failed: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_shortcut_path_matches_platform() {
+        let p = desktop_shortcut_path();
+        if desktop_shortcut_supported() {
+            assert!(p.is_some());
+        } else {
+            assert!(p.is_none());
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_lnk_creation_writes_valid_shell_link() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lnk = dir.path().join("Qlen.lnk");
+        let exe = env::current_exe().expect("current_exe");
+        create_windows_lnk(&lnk, &exe).expect("create_windows_lnk");
+        let bytes = std::fs::read(&lnk).expect("read lnk");
+        assert!(bytes.len() > 76, "lnk file too small");
+        // Windows Shell Link (.lnk) HeaderSize magic = 0x0000004C
+        assert_eq!(&bytes[0..4], &[0x4C, 0x00, 0x00, 0x00]);
     }
 }

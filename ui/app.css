@@ -157,6 +157,30 @@ button {
   padding: 18px 24px 32px;
 }
 
+.shortcut-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 14px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--qlen-border-subtle);
+}
+
+.shortcut-banner-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--qlen-text-secondary);
+}
+
+.shortcut-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .capture-strip {
   display: flex;
   flex-wrap: wrap;

@@ -1105,9 +1105,69 @@
     });
   }
 
+  // Desktop shortcut first-run strip + Settings switch
+  async function loadShortcutState() {
+    if (!api.baseUrl) return;
+    const banner = $('shortcut-banner');
+    const row = $('cfg-desktop-shortcut-row');
+    const chk = $('cfg-desktop-shortcut');
+    try {
+      const res = await apiFetch('/api/shortcut');
+      if (!res.supported) {
+        if (banner) banner.classList.add('hidden');
+        if (row) row.classList.add('hidden');
+        return;
+      }
+      if (row) row.classList.remove('hidden');
+      if (chk) chk.checked = !!res.exists;
+      if (banner) {
+        banner.classList.toggle('hidden', !!res.exists || !!res.dismissed);
+      }
+    } catch (_) {}
+  }
+
+  async function setDesktopShortcut(enabled, dismiss) {
+    if (!api.baseUrl) return;
+    const banner = $('shortcut-banner');
+    const chk = $('cfg-desktop-shortcut');
+    try {
+      const res = await apiFetch('/api/shortcut', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled, dismiss: !!dismiss })
+      });
+      if (chk) chk.checked = !!res.exists;
+      if (banner && (res.exists || res.dismissed)) {
+        banner.classList.add('hidden');
+      }
+      if (enabled === true) {
+        showToast('Added Qlen shortcut to Desktop.');
+      } else if (enabled === false) {
+        showToast('Removed Desktop shortcut.');
+      }
+    } catch (err) {
+      showToast(`Shortcut update failed: ${err.message}`, true);
+      loadShortcutState();
+    }
+  }
+
+  const addShortcutBtn = $('add-shortcut-btn');
+  const dismissShortcutBtn = $('dismiss-shortcut-btn');
+  const cfgShortcutChk = $('cfg-desktop-shortcut');
+  if (addShortcutBtn) {
+    addShortcutBtn.addEventListener('click', () => setDesktopShortcut(true, true));
+  }
+  if (dismissShortcutBtn) {
+    dismissShortcutBtn.addEventListener('click', () => setDesktopShortcut(null, true));
+  }
+  if (cfgShortcutChk) {
+    cfgShortcutChk.addEventListener('change', (e) => setDesktopShortcut(e.target.checked, true));
+  }
+
   switchView(state.view);
   loadLibrary();
   loadSettingsAndProbe();
+  loadShortcutState();
   pollLiveStatus();
   setInterval(pollLiveStatus, 1000);
 })();

@@ -7,9 +7,14 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HudMode {
     Hidden,
+    #[allow(dead_code)]
     Armed,
-    Recording { elapsed_secs: u64 },
-    SavedToast { message: String },
+    Recording {
+        elapsed_secs: u64,
+    },
+    SavedToast {
+        message: String,
+    },
 }
 
 #[cfg(target_os = "windows")]

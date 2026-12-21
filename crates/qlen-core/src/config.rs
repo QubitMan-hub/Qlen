@@ -128,6 +128,9 @@ pub struct AppConfig {
     pub retention_max_gb: u32,
     #[serde(default)]
     pub launch_at_startup: bool,
+    /// Set once the user either adds or dismisses the first-run Desktop shortcut prompt.
+    #[serde(default)]
+    pub desktop_shortcut_prompt_dismissed: bool,
     /// Persisted Linux Wayland `xdg-desktop-portal` ScreenCast restore token (`persist_mode = 2`).
     #[serde(default)]
     pub portal_restore_token: Option<String>,
@@ -154,6 +157,7 @@ impl Default for AppConfig {
             output_dir: None,
             retention_max_gb: 50,
             launch_at_startup: false,
+            desktop_shortcut_prompt_dismissed: false,
             portal_restore_token: None,
             audio: AudioConfig::default(),
             hotkeys: HotkeyConfig::default(),

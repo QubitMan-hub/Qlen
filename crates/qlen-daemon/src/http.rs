@@ -23,7 +23,10 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::ipc::{DaemonRuntime, IpcCommand};
-use crate::runner::sync_windows_autostart;
+use crate::runner::{
+    desktop_shortcut_exists, desktop_shortcut_path, desktop_shortcut_supported,
+    set_desktop_shortcut, sync_windows_autostart,
+};
 
 const MAX_HEADER_LINES: usize = 64;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -464,6 +467,80 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                     "total_bytes": total_bytes,
                     "retention_max_gb": max_gb,
                     "clips": clips,
+                }),
+            )
+        }
+        ("GET", "/api/shortcut") => {
+            let dismissed = state.config.lock().desktop_shortcut_prompt_dismissed;
+            let supported = desktop_shortcut_supported();
+            let exists = supported && desktop_shortcut_exists();
+            let path = desktop_shortcut_path().map(|p| p.display().to_string());
+            write_json_response(
+                &mut stream,
+                200,
+                cors,
+                &serde_json::json!({
+                    "supported": supported,
+                    "exists": exists,
+                    "dismissed": dismissed,
+                    "path": path,
+                }),
+            )
+        }
+        ("POST", "/api/shortcut") => {
+            #[derive(Deserialize)]
+            struct ShortcutReq {
+                enabled: Option<bool>,
+                #[serde(default)]
+                dismiss: bool,
+            }
+            let req = match serde_json::from_slice::<ShortcutReq>(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return write_json_response(
+                        &mut stream,
+                        400,
+                        cors,
+                        &serde_json::json!({ "error": format!("invalid shortcut JSON: {e}") }),
+                    );
+                }
+            };
+            let mut created_path: Option<String> = None;
+            if let Some(enabled) = req.enabled {
+                match set_desktop_shortcut(enabled) {
+                    Ok(p) => {
+                        created_path = p.map(|pb| pb.display().to_string());
+                    }
+                    Err(e) => {
+                        return write_json_response(
+                            &mut stream,
+                            500,
+                            cors,
+                            &serde_json::json!({ "error": e }),
+                        );
+                    }
+                }
+            }
+            if req.dismiss || req.enabled == Some(true) {
+                let mut updated = state.config.lock().clone();
+                if !updated.desktop_shortcut_prompt_dismissed {
+                    updated.desktop_shortcut_prompt_dismissed = true;
+                    let _ = save_config_atomic(&state.config_path, &updated);
+                    state.runtime.apply_updated_config(updated);
+                }
+            }
+            let supported = desktop_shortcut_supported();
+            let exists = supported && desktop_shortcut_exists();
+            write_json_response(
+                &mut stream,
+                200,
+                cors,
+                &serde_json::json!({
+                    "ok": true,
+                    "supported": supported,
+                    "exists": exists,
+                    "dismissed": state.config.lock().desktop_shortcut_prompt_dismissed,
+                    "path": created_path.or_else(|| desktop_shortcut_path().map(|p| p.display().to_string())),
                 }),
             )
         }
