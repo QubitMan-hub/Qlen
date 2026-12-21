@@ -1,4 +1,6 @@
-use std::fs;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use bytes::Bytes;
@@ -9,12 +11,14 @@ use qlen_core::{
 
 use crate::{ExportError, ExportResult};
 
-/// Pure-Rust, zero-dependency, keyframe-accurate lossless MP4 trimmer (Stage 3 #10).
+const MAX_MOOV_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_MOOF_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Pure-Rust, zero-dependency, streaming keyframe-accurate lossless MP4 & fMP4 trimmer.
 ///
-/// Parses the input ISO BMFF MP4 sample tables (`stsd`, `stts`, `stss`, `stsz`, `stco`/`co64`),
-/// anchors the cut point cleanly on the nearest video IDR keyframe at or before `start_ms`,
-/// extracts all video and audio samples within `[anchored_start, end_ms]` with ZERO re-encoding
-/// and ZERO quality loss, and writes a fresh Fast-Start MP4 directly.
+/// Streams directly from disk (never calls `fs::read()` on multi-GB recordings) and supports BOTH
+/// standard Fast-Start MP4s (`stsz`/`stco`/`co64`) and fragmented fMP4s (`moof`/`traf`/`trun`),
+/// anchoring the cut cleanly on the nearest video IDR keyframe at or before `start_ms`.
 pub fn lossless_trim_mp4(
     input_path: &Path,
     output_path: &Path,
@@ -27,10 +31,15 @@ pub fn lossless_trim_mp4(
         ));
     }
 
-    let raw = fs::read(input_path).map_err(|e| {
-        ExportError::Failed(format!("failed to read {}: {e}", input_path.display()))
+    let mut file = File::open(input_path).map_err(|e| {
+        ExportError::Failed(format!("failed to open {}: {e}", input_path.display()))
     })?;
-    let parsed = parse_mp4_tracks(&raw)?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| ExportError::Failed(format!("metadata failed: {e}")))?
+        .len();
+
+    let parsed = parse_mp4_tracks_streaming(&mut file, file_len)?;
 
     let video = parsed
         .video
@@ -57,12 +66,18 @@ pub fn lossless_trim_mp4(
         if s.pts_us > end_us && !packets.is_empty() {
             break;
         }
-        let end = (s.offset as usize).saturating_add(s.size as usize);
-        if end > raw.len() {
+        let end = s.offset.saturating_add(u64::from(s.size));
+        if end > file_len {
             return Err(ExportError::Failed(
                 "MP4 sample offset out of bounds".into(),
             ));
         }
+        let mut buf = vec![0u8; s.size as usize];
+        file.seek(SeekFrom::Start(s.offset))
+            .map_err(|e| ExportError::Failed(format!("seek video sample: {e}")))?;
+        file.read_exact(&mut buf)
+            .map_err(|e| ExportError::Failed(format!("read video sample: {e}")))?;
+
         let rebased_pts = s.pts_us.saturating_sub(origin_pts_us);
         packets.push(EncodedPacket {
             track_id: 0,
@@ -75,7 +90,7 @@ pub fn lossless_trim_mp4(
                 VideoCodec::Av1 => BitstreamFormat::Raw,
                 VideoCodec::H264 | VideoCodec::Hevc => BitstreamFormat::LengthPrefixed4,
             },
-            data: Bytes::copy_from_slice(&raw[s.offset as usize..end]),
+            data: Bytes::from(buf),
         });
     }
 
@@ -99,8 +114,12 @@ pub fn lossless_trim_mp4(
             if s.pts_us > end_us {
                 break;
             }
-            let end = (s.offset as usize).saturating_add(s.size as usize);
-            if end > raw.len() {
+            let end = s.offset.saturating_add(u64::from(s.size));
+            if end > file_len {
+                continue;
+            }
+            let mut buf = vec![0u8; s.size as usize];
+            if file.seek(SeekFrom::Start(s.offset)).is_err() || file.read_exact(&mut buf).is_err() {
                 continue;
             }
             let rebased_pts = s.pts_us.saturating_sub(origin_pts_us);
@@ -112,7 +131,7 @@ pub fn lossless_trim_mp4(
                 duration_us: s.duration_us,
                 is_keyframe: true,
                 format: BitstreamFormat::Raw,
-                data: Bytes::copy_from_slice(&raw[s.offset as usize..end]),
+                data: Bytes::from(buf),
             });
             added = true;
         }
@@ -134,11 +153,15 @@ struct ParsedSample {
 }
 
 struct ParsedVideoTrack {
+    mp4_track_id: u32,
+    timescale: u32,
     config: VideoTrackConfig,
     samples: Vec<ParsedSample>,
 }
 
 struct ParsedAudioTrack {
+    mp4_track_id: u32,
+    timescale: u32,
     config: AudioTrackConfig,
     samples: Vec<ParsedSample>,
 }
@@ -148,39 +171,310 @@ struct ParsedMp4 {
     audio: Vec<ParsedAudioTrack>,
 }
 
-fn parse_mp4_tracks(data: &[u8]) -> ExportResult<ParsedMp4> {
-    let mut moov: Option<&[u8]> = None;
-    let mut pos = 0usize;
-    while pos + 8 <= data.len() {
-        let (fourcc, hdr_len, box_size) = read_box_hdr(data, pos)?;
-        if &fourcc == b"moov" {
-            moov = Some(&data[pos + hdr_len..pos + box_size]);
+fn read_file_box_hdr(
+    file: &mut File,
+    pos: u64,
+    file_len: u64,
+) -> ExportResult<([u8; 4], u64, u64)> {
+    let mut hdr = [0u8; 16];
+    let to_read = (file_len - pos).min(16) as usize;
+    file.seek(SeekFrom::Start(pos))
+        .map_err(|e| ExportError::Failed(format!("seek box header: {e}")))?;
+    file.read_exact(&mut hdr[..to_read])
+        .map_err(|e| ExportError::Failed(format!("read box header: {e}")))?;
+    let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let fourcc = [hdr[4], hdr[5], hdr[6], hdr[7]];
+    let (box_size, hdr_len) = if size32 == 1 {
+        if to_read < 16 {
+            return Err(ExportError::Failed("truncated 64-bit box header".into()));
+        }
+        let sz = u64::from_be_bytes([
+            hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+        ]);
+        (sz, 16u64)
+    } else if size32 == 0 {
+        (file_len - pos, 8u64)
+    } else {
+        (u64::from(size32), 8u64)
+    };
+    if box_size < hdr_len || pos.saturating_add(box_size) > file_len {
+        return Err(ExportError::Failed("corrupt MP4 box bounds".into()));
+    }
+    Ok((fourcc, hdr_len, box_size))
+}
+
+fn parse_mp4_tracks_streaming(file: &mut File, file_len: u64) -> ExportResult<ParsedMp4> {
+    let mut moov_buf: Option<Vec<u8>> = None;
+    let mut moof_positions: Vec<(u64, u64, u64)> = Vec::new(); // (moof_start, payload_start, payload_len)
+
+    let mut pos: u64 = 0;
+    while pos + 8 <= file_len {
+        let Ok((fourcc, hdr_len, box_size)) = read_file_box_hdr(file, pos, file_len) else {
             break;
+        };
+        if &fourcc == b"moov" {
+            let payload_len = box_size - hdr_len;
+            if payload_len > MAX_MOOV_BYTES {
+                return Err(ExportError::Failed("moov exceeds 32 MiB limit".into()));
+            }
+            let mut buf = vec![0u8; payload_len as usize];
+            file.seek(SeekFrom::Start(pos + hdr_len))
+                .map_err(|e| ExportError::Failed(format!("seek moov: {e}")))?;
+            file.read_exact(&mut buf)
+                .map_err(|e| ExportError::Failed(format!("read moov: {e}")))?;
+            moov_buf = Some(buf);
+        } else if &fourcc == b"moof" {
+            let payload_len = box_size - hdr_len;
+            if payload_len <= MAX_MOOF_BYTES {
+                moof_positions.push((pos, pos + hdr_len, payload_len));
+            }
         }
         pos += box_size;
     }
-    let moov = moov.ok_or_else(|| ExportError::Failed("missing moov box".into()))?;
 
+    let moov = moov_buf.ok_or_else(|| ExportError::Failed("missing moov box".into()))?;
     let mut video: Option<ParsedVideoTrack> = None;
     let mut audio: Vec<ParsedAudioTrack> = Vec::new();
+    let mut trex_defaults: HashMap<u32, (u32, u32, u32)> = HashMap::new(); // tid -> (dur, size, flags)
 
     let mut mpos = 0usize;
     while mpos + 8 <= moov.len() {
-        let (fourcc, hdr_len, box_size) = read_box_hdr(moov, mpos)?;
+        let (fourcc, hdr_len, box_size) = read_box_hdr(&moov, mpos)?;
+        let payload = &moov[mpos + hdr_len..mpos + box_size];
         if &fourcc == b"trak" {
-            let trak_payload = &moov[mpos + hdr_len..mpos + box_size];
-            if let Some(parsed) = parse_single_trak(trak_payload)? {
+            if let Some(parsed) = parse_single_trak(payload)? {
                 match parsed {
                     SingleTrak::Video(v) if video.is_none() => video = Some(v),
                     SingleTrak::Audio(a) => audio.push(a),
                     _ => {}
                 }
             }
+        } else if &fourcc == b"mvex" {
+            parse_mvex_defaults(payload, &mut trex_defaults);
         }
         mpos += box_size;
     }
 
+    // If fragmented fMP4 (`moof` boxes present), populate samples directly from every `moof`/`traf`.
+    if !moof_positions.is_empty() {
+        for (moof_start, payload_start, payload_len) in moof_positions {
+            let mut moof_data = vec![0u8; payload_len as usize];
+            file.seek(SeekFrom::Start(payload_start))
+                .map_err(|e| ExportError::Failed(format!("seek moof: {e}")))?;
+            file.read_exact(&mut moof_data)
+                .map_err(|e| ExportError::Failed(format!("read moof: {e}")))?;
+            append_moof_samples(
+                moof_start,
+                &moof_data,
+                &trex_defaults,
+                video.as_mut(),
+                &mut audio,
+            )?;
+        }
+    }
+
     Ok(ParsedMp4 { video, audio })
+}
+
+fn parse_mvex_defaults(mvex: &[u8], out: &mut HashMap<u32, (u32, u32, u32)>) {
+    let mut pos = 0usize;
+    while pos + 8 <= mvex.len() {
+        let Ok((fourcc, hdr_len, box_size)) = read_box_hdr(mvex, pos) else {
+            break;
+        };
+        let payload = &mvex[pos + hdr_len..pos + box_size];
+        if &fourcc == b"trex" && payload.len() >= 24 {
+            let tid = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            let def_dur = u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]);
+            let def_sz = u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]);
+            let def_fl = u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]);
+            out.insert(tid, (def_dur, def_sz, def_fl));
+        }
+        pos += box_size;
+    }
+}
+
+fn append_moof_samples(
+    moof_start: u64,
+    moof_payload: &[u8],
+    trex_defaults: &HashMap<u32, (u32, u32, u32)>,
+    mut video: Option<&mut ParsedVideoTrack>,
+    audio: &mut [ParsedAudioTrack],
+) -> ExportResult<()> {
+    let mut pos = 0usize;
+    while pos + 8 <= moof_payload.len() {
+        let (fourcc, hdr_len, box_size) = read_box_hdr(moof_payload, pos)?;
+        if &fourcc == b"traf" {
+            let traf = &moof_payload[pos + hdr_len..pos + box_size];
+            parse_traf_into_tracks(moof_start, traf, trex_defaults, video.as_deref_mut(), audio)?;
+        }
+        pos += box_size;
+    }
+    Ok(())
+}
+
+fn parse_traf_into_tracks(
+    moof_start: u64,
+    traf: &[u8],
+    trex_defaults: &HashMap<u32, (u32, u32, u32)>,
+    video: Option<&mut ParsedVideoTrack>,
+    audio: &mut [ParsedAudioTrack],
+) -> ExportResult<()> {
+    let Some(tfhd) = find_child_box(traf, b"tfhd") else {
+        return Ok(());
+    };
+    if tfhd.len() < 8 {
+        return Ok(());
+    }
+    let tf_flags = u32::from_be_bytes([0, tfhd[1], tfhd[2], tfhd[3]]);
+    let track_id = u32::from_be_bytes([tfhd[4], tfhd[5], tfhd[6], tfhd[7]]);
+    let (mut def_dur, mut def_sz, mut def_fl) = trex_defaults
+        .get(&track_id)
+        .copied()
+        .unwrap_or((1500, 0, 0));
+
+    let mut cur = 8usize;
+    let mut base_data_offset = moof_start;
+    if (tf_flags & 0x000001) != 0 && cur + 8 <= tfhd.len() {
+        base_data_offset = u64::from_be_bytes([
+            tfhd[cur],
+            tfhd[cur + 1],
+            tfhd[cur + 2],
+            tfhd[cur + 3],
+            tfhd[cur + 4],
+            tfhd[cur + 5],
+            tfhd[cur + 6],
+            tfhd[cur + 7],
+        ]);
+        cur += 8;
+    }
+    if (tf_flags & 0x000002) != 0 {
+        cur += 4; // sample_description_index
+    }
+    if (tf_flags & 0x000008) != 0 && cur + 4 <= tfhd.len() {
+        def_dur = u32::from_be_bytes([tfhd[cur], tfhd[cur + 1], tfhd[cur + 2], tfhd[cur + 3]]);
+        cur += 4;
+    }
+    if (tf_flags & 0x000010) != 0 && cur + 4 <= tfhd.len() {
+        def_sz = u32::from_be_bytes([tfhd[cur], tfhd[cur + 1], tfhd[cur + 2], tfhd[cur + 3]]);
+        cur += 4;
+    }
+    if (tf_flags & 0x000020) != 0 && cur + 4 <= tfhd.len() {
+        def_fl = u32::from_be_bytes([tfhd[cur], tfhd[cur + 1], tfhd[cur + 2], tfhd[cur + 3]]);
+    }
+
+    let base_dts_ticks: u64 = find_child_box(traf, b"tfdt")
+        .and_then(|tfdt| {
+            if tfdt.len() >= 12 && tfdt[0] == 1 {
+                Some(u64::from_be_bytes([
+                    tfdt[4], tfdt[5], tfdt[6], tfdt[7], tfdt[8], tfdt[9], tfdt[10], tfdt[11],
+                ]))
+            } else if tfdt.len() >= 8 && tfdt[0] == 0 {
+                Some(u64::from(u32::from_be_bytes([
+                    tfdt[4], tfdt[5], tfdt[6], tfdt[7],
+                ])))
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    let (timescale, samples_out, is_video): (u32, &mut Vec<ParsedSample>, bool) =
+        if let Some(v) = video.filter(|v| v.mp4_track_id == track_id) {
+            (v.timescale, &mut v.samples, true)
+        } else if let Some(a) = audio.iter_mut().find(|a| a.mp4_track_id == track_id) {
+            (a.timescale, &mut a.samples, false)
+        } else {
+            return Ok(());
+        };
+
+    let mut dts_ticks = base_dts_ticks;
+    let mut tpos = 0usize;
+    while tpos + 8 <= traf.len() {
+        let (fourcc, hdr_len, box_size) = read_box_hdr(traf, tpos)?;
+        if &fourcc == b"trun" {
+            let trun = &traf[tpos + hdr_len..tpos + box_size];
+            if trun.len() >= 8 {
+                let flags = u32::from_be_bytes([0, trun[1], trun[2], trun[3]]);
+                let count = u32::from_be_bytes([trun[4], trun[5], trun[6], trun[7]]) as usize;
+                let mut c = 8usize;
+                let data_offset: i64 = if (flags & 0x000001) != 0 && c + 4 <= trun.len() {
+                    let v = i32::from_be_bytes([trun[c], trun[c + 1], trun[c + 2], trun[c + 3]]);
+                    c += 4;
+                    i64::from(v)
+                } else {
+                    0
+                };
+                let first_sample_flags = if (flags & 0x000004) != 0 && c + 4 <= trun.len() {
+                    let v = u32::from_be_bytes([trun[c], trun[c + 1], trun[c + 2], trun[c + 3]]);
+                    c += 4;
+                    Some(v)
+                } else {
+                    None
+                };
+
+                let mut file_offset = if data_offset >= 0 {
+                    base_data_offset.saturating_add(data_offset as u64)
+                } else {
+                    base_data_offset.saturating_sub(data_offset.unsigned_abs())
+                };
+
+                for idx in 0..count {
+                    let dur = if (flags & 0x000100) != 0 && c + 4 <= trun.len() {
+                        let v =
+                            u32::from_be_bytes([trun[c], trun[c + 1], trun[c + 2], trun[c + 3]]);
+                        c += 4;
+                        v
+                    } else {
+                        def_dur
+                    };
+                    let size = if (flags & 0x000200) != 0 && c + 4 <= trun.len() {
+                        let v =
+                            u32::from_be_bytes([trun[c], trun[c + 1], trun[c + 2], trun[c + 3]]);
+                        c += 4;
+                        v
+                    } else {
+                        def_sz
+                    };
+                    let sample_flags = if (flags & 0x000400) != 0 && c + 4 <= trun.len() {
+                        let v =
+                            u32::from_be_bytes([trun[c], trun[c + 1], trun[c + 2], trun[c + 3]]);
+                        c += 4;
+                        v
+                    } else if idx == 0 {
+                        first_sample_flags.unwrap_or(def_fl)
+                    } else {
+                        def_fl
+                    };
+                    if (flags & 0x000800) != 0 {
+                        c += 4; // composition time offset
+                    }
+
+                    let pts_us =
+                        ((u128::from(dts_ticks) * 1_000_000u128) / u128::from(timescale)) as i64;
+                    let duration_us = ((u128::from(dur) * 1_000_000u128
+                        + u128::from(timescale) / 2)
+                        / u128::from(timescale))
+                    .max(1) as u32;
+                    // In ISO BMFF sample_flags, bit 16 (0x00010000) = sample_is_non_sync_sample.
+                    let is_keyframe = !is_video || ((sample_flags & 0x0001_0000) == 0);
+
+                    samples_out.push(ParsedSample {
+                        offset: file_offset,
+                        size,
+                        pts_us,
+                        duration_us,
+                        is_keyframe,
+                    });
+                    file_offset = file_offset.saturating_add(u64::from(size));
+                    dts_ticks = dts_ticks.saturating_add(u64::from(dur));
+                }
+            }
+        }
+        tpos += box_size;
+    }
+
+    Ok(())
 }
 
 enum SingleTrak {
@@ -188,7 +482,20 @@ enum SingleTrak {
     Audio(ParsedAudioTrack),
 }
 
+fn parse_tkhd_track_id(tkhd: &[u8]) -> u32 {
+    if tkhd.len() >= 24 && tkhd[0] == 1 {
+        u32::from_be_bytes([tkhd[20], tkhd[21], tkhd[22], tkhd[23]])
+    } else if tkhd.len() >= 16 && tkhd[0] == 0 {
+        u32::from_be_bytes([tkhd[12], tkhd[13], tkhd[14], tkhd[15]])
+    } else {
+        1
+    }
+}
+
 fn parse_single_trak(trak: &[u8]) -> ExportResult<Option<SingleTrak>> {
+    let mp4_track_id = find_child_box(trak, b"tkhd")
+        .map(parse_tkhd_track_id)
+        .unwrap_or(1);
     let Some(mdia) = find_child_box(trak, b"mdia") else {
         return Ok(None);
     };
@@ -213,56 +520,59 @@ fn parse_single_trak(trak: &[u8]) -> ExportResult<Option<SingleTrak>> {
     let sample_sizes = find_child_box(stbl, b"stsz")
         .map(parse_stsz)
         .unwrap_or_default();
-    if sample_sizes.is_empty() {
-        return Ok(None);
-    }
-    let sample_durations = find_child_box(stbl, b"stts")
-        .map(parse_stts)
-        .unwrap_or_default();
-    let sync_set: std::collections::HashSet<u32> = find_child_box(stbl, b"stss")
-        .map(parse_stss)
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    let chunk_offsets = if let Some(co64) = find_child_box(stbl, b"co64") {
-        parse_co64(co64)
-    } else if let Some(stco) = find_child_box(stbl, b"stco") {
-        parse_stco(stco)
-    } else {
-        Vec::new()
-    };
-    let stsc = find_child_box(stbl, b"stsc")
-        .map(parse_stsc)
-        .unwrap_or_default();
-
-    let sample_offsets = expand_sample_offsets(&sample_sizes, &chunk_offsets, &stsc);
-    if sample_offsets.len() != sample_sizes.len() {
-        return Err(ExportError::Failed(
-            "failed to reconstruct MP4 sample chunk offsets".into(),
-        ));
-    }
 
     let mut samples = Vec::with_capacity(sample_sizes.len());
-    let mut cur_ticks = 0u64;
-    for (idx, (&size, &offset)) in sample_sizes.iter().zip(&sample_offsets).enumerate() {
-        let dur_ticks = sample_durations.get(idx).copied().unwrap_or(1500);
-        let pts_us = ((u128::from(cur_ticks) * 1_000_000u128) / u128::from(timescale)) as i64;
-        let duration_us =
-            ((u128::from(dur_ticks) * 1_000_000u128) / u128::from(timescale)).max(1) as u32;
-        let is_keyframe = sync_set.is_empty() || sync_set.contains(&((idx + 1) as u32));
-        cur_ticks = cur_ticks.saturating_add(u64::from(dur_ticks));
-        samples.push(ParsedSample {
-            offset,
-            size,
-            pts_us,
-            duration_us,
-            is_keyframe,
-        });
+    if !sample_sizes.is_empty() {
+        let sample_durations = find_child_box(stbl, b"stts")
+            .map(parse_stts)
+            .unwrap_or_default();
+        let sync_set: std::collections::HashSet<u32> = find_child_box(stbl, b"stss")
+            .map(parse_stss)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let chunk_offsets = if let Some(co64) = find_child_box(stbl, b"co64") {
+            parse_co64(co64)
+        } else if let Some(stco) = find_child_box(stbl, b"stco") {
+            parse_stco(stco)
+        } else {
+            Vec::new()
+        };
+        let stsc = find_child_box(stbl, b"stsc")
+            .map(parse_stsc)
+            .unwrap_or_default();
+
+        let sample_offsets = expand_sample_offsets(&sample_sizes, &chunk_offsets, &stsc);
+        if sample_offsets.len() != sample_sizes.len() {
+            return Err(ExportError::Failed(
+                "failed to reconstruct MP4 sample chunk offsets".into(),
+            ));
+        }
+
+        let mut cur_ticks = 0u64;
+        for (idx, (&size, &offset)) in sample_sizes.iter().zip(&sample_offsets).enumerate() {
+            let dur_ticks = sample_durations.get(idx).copied().unwrap_or(1500);
+            let pts_us = ((u128::from(cur_ticks) * 1_000_000u128) / u128::from(timescale)) as i64;
+            let duration_us = ((u128::from(dur_ticks) * 1_000_000u128 + u128::from(timescale) / 2)
+                / u128::from(timescale))
+            .max(1) as u32;
+            let is_keyframe = sync_set.is_empty() || sync_set.contains(&((idx + 1) as u32));
+            cur_ticks = cur_ticks.saturating_add(u64::from(dur_ticks));
+            samples.push(ParsedSample {
+                offset,
+                size,
+                pts_us,
+                duration_us,
+                is_keyframe,
+            });
+        }
     }
 
     if &handler_type == b"vide" {
         let vcfg = parse_video_stsd(stsd)?;
         return Ok(Some(SingleTrak::Video(ParsedVideoTrack {
+            mp4_track_id,
+            timescale,
             config: vcfg,
             samples,
         })));
@@ -275,6 +585,8 @@ fn parse_single_trak(trak: &[u8]) -> ExportResult<Option<SingleTrak>> {
         };
         let acfg = parse_audio_stsd(stsd, name, timescale)?;
         return Ok(Some(SingleTrak::Audio(ParsedAudioTrack {
+            mp4_track_id,
+            timescale,
             config: acfg,
             samples,
         })));
@@ -710,10 +1022,61 @@ mod tests {
         assert_eq!(rep.audio_tracks, 1);
         assert!((2900..=3200).contains(&rep.duration_ms));
 
-        let trimmed_bytes = fs::read(&dst).expect("read trimmed");
+        let trimmed_bytes = std::fs::read(&dst).expect("read trimmed");
         let info = inspect_mp4(&trimmed_bytes).expect("inspect trimmed");
         assert!(info.fast_start);
         assert_eq!(info.first_video_sync_sample, Some(1));
+        assert_eq!(info.track_count, 2);
+    }
+
+    #[test]
+    fn lossless_trim_supports_fragmented_fmp4_streaming() {
+        let dir = tempdir().expect("tempdir");
+        let src = dir.path().join("frag_source.mp4");
+        let dst = dir.path().join("frag_trimmed.mp4");
+
+        let idr: Vec<u8> = vec![
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x29, 0xAC, 0xD9, 0x00, 0x00, 0x00, 0x01,
+            0x68, 0xEE, 0x3C, 0xB0, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xA0,
+        ];
+        let p_frame: Vec<u8> = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x24, 0x6C];
+
+        let vcfg = VideoTrackConfig::new_h264(1920, 1080, 30, 1);
+        let acfg = vec![AudioTrackConfig::new_aac(1, "System Audio", 48_000, 2)];
+        let mut fw = qlen_core::Fmp4Writer::create_with_audio(&src, vcfg, acfg).expect("fmp4");
+        for i in 0..90i64 {
+            let pts_us = i * 33_333;
+            let is_kf = i % 30 == 0;
+            fw.push_packet(EncodedPacket {
+                track_id: 0,
+                media: MediaKind::Video,
+                pts_us,
+                dts_us: pts_us,
+                duration_us: 33_333,
+                is_keyframe: is_kf,
+                format: BitstreamFormat::AnnexB,
+                data: Bytes::from(if is_kf { idr.clone() } else { p_frame.clone() }),
+            })
+            .expect("push video");
+            fw.push_packet(EncodedPacket {
+                track_id: 1,
+                media: MediaKind::Audio,
+                pts_us,
+                dts_us: pts_us,
+                duration_us: 21_333,
+                is_keyframe: true,
+                format: BitstreamFormat::Raw,
+                data: Bytes::from_static(&[0x21, 0x10, 0x04, 0x60]),
+            })
+            .expect("push audio");
+        }
+        fw.finalize().expect("finalize fmp4");
+
+        let rep = lossless_trim_mp4(&src, &dst, 1_100, 2_900).expect("trim fmp4");
+        assert!(rep.first_video_sample_is_keyframe);
+        assert_eq!(rep.audio_tracks, 1);
+        let info = inspect_mp4(&std::fs::read(&dst).expect("read dst")).expect("inspect dst");
+        assert!(info.fast_start);
         assert_eq!(info.track_count, 2);
     }
 }

@@ -21,7 +21,7 @@
   /* Text / Foreground Hierarchy */
   --qlen-text-primary: #F4F4F5;     /* Crisp snow white (primary labels, headings) */
   --qlen-text-secondary: #A1A1AA;   /* Cool neutral gray (metadata, captions) */
-  --qlen-text-muted: #71717A;       /* Hints, keyboard shortcuts, disabled copy */
+  --qlen-text-muted: #8C8C96;       /* Hints, keyboard shortcuts, disabled copy (>=4.5:1 AA on obsidian) */
 
   /* Brand & Semantic Accents */
   --qlen-accent: #FF3B30;           /* Vermilion Signal Red (Record, primary CTA, active trim) */

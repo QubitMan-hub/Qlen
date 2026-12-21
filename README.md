@@ -5,45 +5,50 @@
 <p align="center">
   <a href="https://github.com/QubitMan-hub/Qlen/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/QubitMan-hub/Qlen/ci.yml?branch=main&style=flat-square&label=CI&color=22C55E&labelColor=111318" alt="CI status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-F4F4F5?style=flat-square&labelColor=111318" alt="GPL-3.0 License"></a>
-  <img src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-A1A1AA?style=flat-square&labelColor=111318" alt="Windows, macOS, Linux">
+  <img src="https://img.shields.io/badge/v0.1.0-Windows%2010%2F11-22C55E?style=flat-square&labelColor=111318" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/built%20with-Rust-FF3B30?style=flat-square&labelColor=111318" alt="Built with Rust">
 </p>
 
 <p align="center">
-  <sub><b>Early Development (Pre-v0.1.0)</b> &middot; <a href="https://github.com/QubitMan-hub/Qlen/releases">Releases</a> &middot; <a href="docs/DESIGN.md">Design System</a> &middot; Dropping a &#9733; Star helps a lot!</sub>
+  <sub><b>v0.1.0 (Windows 10/11 Focus; macOS &amp; Linux in progress for v0.2)</b> &middot; <a href="https://github.com/QubitMan-hub/Qlen/releases">Releases</a> &middot; <a href="docs/DESIGN.md">Design System</a> &middot; Dropping a &#9733; Star helps a lot!</sub>
 </p>
 
-Got tired of screen recorders tanking FPS, chewing through SSD writes, or hiding simple clipping behind Electron bloat, ads, and forced accounts, so I built **Qlen**. It sits quietly in your system tray at **~8.7 MB RAM** until you hit **Alt+F9** to record or **Alt+F10** to save the last 2 minutes straight from RAM in **~41 ms**.
+Got tired of screen recorders tanking FPS, chewing through SSD writes, or hiding simple clipping behind Electron bloat, ads, and forced accounts, so I built **Qlen**. It sits quietly in your Windows system tray at **0.00% idle CPU** and **~2.8 MB private RAM** until you hit **Alt+F9** to record or **Alt+F10** to save the last 2 minutes straight from RAM in **~43 ms**.
 
-## Measured footprint
+## Platform Status
 
-| Metric | Measured (Windows 1080p60 live) |
+| Platform | Target | Status |
+| :--- | :--- | :--- |
+| **Windows 10 / 11 (x64)** | **v0.1.0** | Live zero-copy WGC capture, Media Foundation NVENC/QSV/AMF encode, WASAPI multi-track audio, crash-safe fMP4, RAM replay ring, single portable `Qlen.exe` |
+| **macOS 13+** | **v0.2 (In Progress)** | CoreGraphics/VideoToolbox/CoreAudio foundation and `.dmg` packaging scaffold in repo; full live `ScreenCaptureKit` capture, menu bar tray, and global hotkeys planned for v0.2 |
+| **Linux (Wayland / X11)** | **v0.2 (In Progress)** | DRM/VA-API/PipeWire probe, `qlen-kms-helper` scaffold, and AppImage/Flatpak packaging in repo; full live PipeWire DMA-BUF capture and portal shortcuts planned for v0.2 |
+
+## Measured Footprint (Windows 11, 1080p60 Live)
+
+| Metric | Measured Result |
 | :--- | :--- |
-| **Idle daemon RAM** | **`2.8 MB`** private (`9.9 MB` pre-GPU / `14.8 MB` tray working set), **`0.00%`** CPU |
-| **UI window RAM when closed** | **0 MB** (on-demand OS WebView exits completely on close) |
-| **Replay buffer SSD writes** | **0 bytes** while buffering (in-RAM keyframe-aligned ring) |
-| **Instant Replay clip save** | **~43 ms** (direct fast-start MP4 mux, zero re-encoding) |
-| **Active 1080p60 GPU + Audio** | **~2.1 to 2.8% CPU** (in-process WGC + Media Foundation + WASAPI) |
-| **Single portable executable** | **`3.24 MB`** `Qlen.exe` (daemon + on-demand UI + CLI, zero FFmpeg required) |
+| **Idle tray daemon CPU** | **`0.000%`** (event-driven blocking sockets, zero polling wakeups) |
+| **Idle tray daemon RAM** | **`2.8 MB`** private (`9.9 MB` pre-tray / `14.7 MB` tray working set) |
+| **UI window RAM when closed** | **`0 MB`** (on-demand Edge WebView2 child process exits completely on close) |
+| **Replay buffer SSD writes** | **`0 bytes`** while buffering (in-RAM keyframe-aligned ring) |
+| **Instant Replay clip save** | **`~43 ms`** (direct fast-start MP4 mux, zero re-encoding) |
+| **Active 1080p60 GPU + Audio** | **`~2.1 to 2.9%` CPU** (in-process WGC + Media Foundation + WASAPI) |
+| **Single portable executable** | **`~3.3 MB`** `Qlen.exe` (daemon + on-demand UI + CLI, zero FFmpeg required to record or trim) |
 
-## Download & Install
+## What Makes It Different
 
-Zero setup wizards and zero external runtime downloads:
-
-- **Windows 10/11:** Download `Qlen.exe` (~3.2 MB) and run it. No installer required.
-- **macOS 13+:** Download `Qlen.dmg` and drag `Qlen.app` into `/Applications`.
-- **Linux (Wayland & X11):** Download `Qlen.AppImage`, make it executable, and run it (Flatpak manifest included in `packaging/linux/`).
-
-In-app updates verify `SHA256SUMS.txt` from GitHub Releases and swap atomically without manual restarts.
-
-## What makes it different
-
-- **True zero-copy GPU capture:** Keeps frames on the GPU from capture to hardware encoder (`WGC + NVENC / Quick Sync / AMF` on Windows, `ScreenCaptureKit + VideoToolbox` on macOS, `PipeWire + VA-API` on Linux).
-- **In-RAM replay buffer + crash-safe fMP4:** Continuous replay without burning SSD lifespan, plus fragmented MP4 writing with automatic in-place repair if your PC crashes or loses power.
-- **Per-app isolated audio + clean mic:** Splits Game/App, Voice chat, Mic, and Music into separate tracks so you can mute copyrighted music or loud teammates *after* recording. Includes optional pure-Rust `nnnoiseless` (RNNoise) mic cleanup.
-- **10-second share loop:** Lossless stream-copy trim, 1-click Discord `10 MB` / `50 MB` auto-fit straight to your clipboard (`Ctrl+V`), 9:16 vertical crop, GIF/WebP loops, and YouTube upload with auto chapters from `Alt+M` markers.
-- **10-bit HDR capture:** Records native HDR10 masters without washed-out colors, and only tone-maps to SDR when sharing to web/Discord.
+- **True zero-copy GPU capture:** Keeps frames in VRAM from Windows Graphics Capture to hardware NVENC / Quick Sync / AMF encoding with zero CPU pixel readback.
+- **In-RAM replay buffer + crash-safe fMP4:** Continuous Instant Replay without burning SSD lifespan, plus fragmented MP4 recording with automatic in-place startup repair if your PC crashes or loses power.
+- **Per-app isolated audio + clean mic:** Captures system/game loopback and optional microphone on separate exact-sync 48 kHz AAC-LC tracks, with Bluetooth A2DP protection, XLR auto-centering, adaptive noise gate, and optional pure-Rust `nnnoiseless` (RNNoise) cleanup.
+- **10-second share loop:** Pure-Rust streaming lossless trim (supports both MP4 and fMP4), 1-click Discord `10 MB` / `50 MB` clipboard copy (`Ctrl+V`), 9:16 vertical crop, GIF loops, and YouTube upload with auto `0:00` chapters from `Alt+M` markers.
+- **10-bit HDR support:** Records native HDR10 masters or tone-maps to Rec.709 SDR on the GPU without washed-out colors.
 - **Zero bloat policy:** No Electron, no background browser, no accounts, no cloud lock-in, no telemetry, no watermarks.
+
+## Download & Install (Windows v0.1.0)
+
+1. Download **`Qlen.exe`** (~3.3 MB) from [Releases](https://github.com/QubitMan-hub/Qlen/releases) and double-click it (zero installer wizard, zero external runtime setup).
+2. Config is stored cleanly in `%APPDATA%\Qlen\config.json` and WebView2 cache in `%LOCALAPPDATA%\Qlen\WebView2` (never leaves stray files next to `Qlen.exe`).
+3. In-app updates verify `SHA256SUMS.txt` over TLS 1.2+ from GitHub Releases and swap atomically with automatic rollback.
 
 ## Hotkeys
 
@@ -53,17 +58,17 @@ In-app updates verify `SHA256SUMS.txt` from GitHub Releases and swap atomically 
 | **`Alt+F10`** | Save instant replay clip from RAM |
 | **`Alt+M`** | Drop timeline bookmark (auto-becomes YouTube chapter) |
 
-## Build from source
+## Build From Source
 
-Requires [Rust stable](https://rustup.rs/) (Windows 10/11, macOS 13+, or Linux).
+Requires [Rust stable](https://rustup.rs/) (Windows 10/11 for live v0.1.0 recording; workspace builds and tests cleanly on Windows, macOS, and Linux).
 
 ```bash
 git clone https://github.com/QubitMan-hub/Qlen.git
 cd Qlen
-cargo build --release
+cargo build --release --bin Qlen
 ```
 
-Run the live hardware probe or selftest:
+Run the hardware probe or selftest:
 
 ```bash
 cargo run --release --bin Qlen -- probe

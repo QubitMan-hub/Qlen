@@ -14,13 +14,10 @@ name = "Qlen"
 path = "src/main.rs"
 
 [dependencies]
-parking_lot.workspace = true
-serde_json.workspace = true
 tracing-subscriber.workspace = true
 qlen-core.workspace = true
 qlen-daemon = { path = "../qlen-daemon" }
-tao = "0.32"
-wry = "0.50"
+qlen-ui-shell = { path = "../qlen-ui-shell" }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winresource = "0.1"

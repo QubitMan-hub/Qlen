@@ -154,8 +154,59 @@ button {
 .library-view {
   max-width: 1120px;
   margin: 0 auto;
-  padding: 20px 24px 32px;
+  padding: 18px 24px 32px;
 }
+
+.capture-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 16px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--qlen-border-subtle);
+}
+
+.capture-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--qlen-status-idle);
+  flex-shrink: 0;
+}
+.status-dot.is-armed { background: var(--qlen-status-armed); }
+.status-dot.is-recording { background: var(--qlen-accent); }
+
+.status-text {
+  font-size: 12px;
+  color: var(--qlen-text-primary);
+}
+
+.capture-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.target-select {
+  max-width: 240px;
+  text-overflow: ellipsis;
+}
+
+.btn-recording {
+  background: var(--qlen-bg-elevated) !important;
+  color: var(--qlen-text-primary) !important;
+  border: 1px solid var(--qlen-accent) !important;
+}
+.btn-recording .q-icon { color: var(--qlen-accent); }
 
 .library-toolbar {
   display: flex;
@@ -398,10 +449,10 @@ button {
 }
 
 .toast {
-  position: absolute;
-  right: 16px;
-  bottom: 16px;
-  padding: 7px 12px;
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  padding: 8px 14px;
   border-radius: var(--qlen-radius-sm);
   background: var(--qlen-bg-elevated);
   border: 1px solid var(--qlen-border-default);
@@ -411,10 +462,29 @@ button {
   gap: 8px;
   font-size: 12px;
   color: var(--qlen-text-primary);
-  z-index: 40;
+  z-index: 60;
+  max-width: 420px;
 }
 
+.toast.is-error { border-color: rgba(255, 59, 48, 0.55); }
 .toast-icon-ok { color: var(--qlen-status-saved); }
+.toast-icon-err { color: var(--qlen-accent); }
+
+.video-error {
+  position: absolute;
+  inset: 0;
+  background: rgba(11, 12, 16, 0.92);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  color: var(--qlen-text-secondary);
+  z-index: 20;
+}
+.video-error p { margin: 0; color: var(--qlen-text-primary); }
 
 /* Precision Timeline Scrubber */
 .timeline-bar {
@@ -620,6 +690,10 @@ button {
   transition: background var(--qlen-dur-fast) var(--qlen-ease-out);
 }
 .btn-secondary:hover { background: var(--qlen-bg-hover); }
+.btn-secondary:disabled, .btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
 
 .btn-primary {
   height: 32px;
@@ -796,7 +870,43 @@ input[type="range"].q-slider::-webkit-slider-thumb {
 .setting-label { color: var(--qlen-text-primary); font-weight: 500; }
 .setting-desc { font-size: 12px; color: var(--qlen-text-secondary); }
 
-.q-select, .q-number {
+/* Subtle Obsidian / Snow Switches (DESIGN.md: zero harsh raw checkboxes) */
+input[type="checkbox"].q-switch {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 34px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--qlen-bg-active);
+  border: 1px solid var(--qlen-border-default);
+  position: relative;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--qlen-dur-fast) var(--qlen-ease-out),
+              border-color var(--qlen-dur-fast) var(--qlen-ease-out);
+}
+input[type="checkbox"].q-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--qlen-text-secondary);
+  transition: transform var(--qlen-dur-fast) var(--qlen-ease-out),
+              background var(--qlen-dur-fast) var(--qlen-ease-out);
+}
+input[type="checkbox"].q-switch:checked {
+  background: var(--qlen-text-primary);
+  border-color: var(--qlen-text-primary);
+}
+input[type="checkbox"].q-switch:checked::after {
+  transform: translateX(16px);
+  background: var(--qlen-bg-canvas);
+}
+
+.q-select, .q-number, .q-text {
   height: 30px;
   padding: 0 10px;
   border-radius: var(--qlen-radius-sm);
@@ -804,6 +914,7 @@ input[type="range"].q-slider::-webkit-slider-thumb {
   border: 1px solid var(--qlen-border-default);
   color: var(--qlen-text-primary);
 }
+.q-text { width: 240px; }
 
 .warn-banner {
   margin-top: 10px;

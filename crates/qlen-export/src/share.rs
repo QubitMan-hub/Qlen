@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::trim::lossless_trim_mp4;
 use crate::{plan_export, ExportError, ExportPlan, ExportPreset, ExportResult};
 
-/// Extended 10-second Share targets matching DESIGN.md & COMPETITIVE_ADOPTIONS.md Stage 3 #10.
+/// Extended 10-second Share targets matching DESIGN.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShareTarget {
@@ -39,8 +39,35 @@ pub struct ShareOutcome {
     pub output_bytes: u64,
 }
 
-/// Executes a 1-click Share workflow (lossless-first, clipboard copy with retry loop,
-/// YouTube Studio 1-click launch + `0:00` chapters from `<clip>.qlen.json` markers).
+fn configure_silent_command(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
+    }
+}
+
+fn unique_sibling_path(parent: &Path, stem: &str, suffix: &str, ext: &str) -> PathBuf {
+    let first = parent.join(format!("{stem}{suffix}.{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..1000u32 {
+        let cand = parent.join(format!("{stem}{suffix}_{n}.{ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    parent.join(format!("{stem}{suffix}_{}.{ext}", std::process::id()))
+}
+
+/// Executes a 1-click Share workflow (lossless-first, clipboard copy with valid Win32 owner HWND
+/// & retry loop, YouTube upload launch + rebased `0:00` chapters from `<clip>.qlen.json` markers).
 pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
     if !req.input_path.exists() {
         return Err(ExportError::Failed(format!(
@@ -56,24 +83,40 @@ pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
         .and_then(|s| s.to_str())
         .unwrap_or("clip");
 
-    // Step 1: If user trimmed, produce an instant lossless stream-copy trim first (0 quality loss!).
-    let trimmed_opt = match (req.trim_start_ms, req.trim_end_ms) {
+    // Step 1: If user trimmed, produce an instant lossless stream-copy trim first (0 quality loss).
+    let (trimmed_opt, trimmed_duration_ms) = match (req.trim_start_ms, req.trim_end_ms) {
         (Some(s), Some(e)) if e > s => {
-            let trimmed = parent.join(format!("{stem}_trim.mp4"));
-            let _ = lossless_trim_mp4(&req.input_path, &trimmed, s, e)?;
-            Some(trimmed)
+            let trimmed = unique_sibling_path(parent, stem, "_trim", "mp4");
+            let rep = lossless_trim_mp4(&req.input_path, &trimmed, s, e)?;
+            (Some(trimmed), Some(rep.duration_ms))
         }
-        _ => None,
+        _ => (None, None),
     };
     let working_path = trimmed_opt.as_deref().unwrap_or(&req.input_path);
     let working_bytes = std::fs::metadata(working_path)
         .map(|m| m.len())
         .unwrap_or(0);
 
-    let sidecar = ClipSidecar::load(&sidecar_path_for_clip(&req.input_path)).ok();
-    let duration_secs = sidecar
-        .as_ref()
-        .map(|sc| (sc.duration_ms as f64 / 1000.0).max(1.0))
+    let mut sidecar = ClipSidecar::load(&sidecar_path_for_clip(&req.input_path)).ok();
+    if let (Some(sc), Some(s), Some(e)) = (sidecar.as_mut(), req.trim_start_ms, req.trim_end_ms) {
+        if e > s {
+            // Rebase sidecar duration and Alt+M chapters accurately to the trimmed sub-clip!
+            sc.duration_ms = trimmed_duration_ms.unwrap_or(e.saturating_sub(s));
+            sc.markers.retain(|m| m.t_ms >= s && m.t_ms <= e);
+            for m in &mut sc.markers {
+                m.t_ms = m.t_ms.saturating_sub(s);
+            }
+        }
+    }
+
+    let duration_secs = trimmed_duration_ms
+        .map(|ms| (ms as f64 / 1000.0).max(0.5))
+        .or_else(|| {
+            sidecar
+                .as_ref()
+                .filter(|sc| sc.duration_ms > 0)
+                .map(|sc| (sc.duration_ms as f64 / 1000.0).max(0.5))
+        })
         .unwrap_or(30.0);
     let source_height = sidecar.as_ref().map(|sc| sc.height).unwrap_or(1080);
 
@@ -84,14 +127,17 @@ pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
             } else {
                 false
             };
+            let mb = working_bytes as f64 / (1024.0 * 1024.0);
+            let summary = if copied {
+                format!("Copied original {mb:.1} MB clip (lossless). Press Ctrl+V.")
+            } else {
+                format!("Prepared original {mb:.1} MB clip (clipboard unavailable).")
+            };
             Ok(ShareOutcome {
                 output_path: working_path.to_path_buf(),
                 copied_to_clipboard: copied,
                 chapters_copied: None,
-                summary: format!(
-                    "Copied original {:.1} MB clip (lossless). Press Ctrl+V.",
-                    working_bytes as f64 / (1024.0 * 1024.0)
-                ),
+                summary,
                 output_bytes: working_bytes,
             })
         }
@@ -100,22 +146,28 @@ pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
                 .as_ref()
                 .filter(|sc| !sc.markers.is_empty())
                 .map(ClipSidecar::to_youtube_chapters);
-            if let Some(ref ch) = chapters {
-                let _ = copy_text_to_clipboard(ch);
-            }
+            let chapters_copied_ok = if let Some(ref ch) = chapters {
+                copy_text_to_clipboard(ch).is_ok()
+            } else {
+                false
+            };
             let _ = reveal_in_file_manager(working_path);
-            let _ = open_url("https://studio.youtube.com/channel/UC/videos/upload?d=ud");
+            let _ = open_url("https://www.youtube.com/upload");
             let marker_count = sidecar.as_ref().map(|s| s.markers.len()).unwrap_or(0);
             Ok(ShareOutcome {
                 output_path: working_path.to_path_buf(),
-                copied_to_clipboard: chapters.is_some(),
+                copied_to_clipboard: chapters_copied_ok,
                 chapters_copied: chapters,
-                summary: if marker_count > 0 {
+                summary: if marker_count > 0 && chapters_copied_ok {
                     format!(
-                        "Opened YouTube Studio with {marker_count} chapters copied to clipboard."
+                        "Opened YouTube upload with {marker_count} chapters copied to clipboard."
+                    )
+                } else if marker_count > 0 {
+                    format!(
+                        "Opened YouTube upload ({marker_count} chapters prepared; clipboard busy)."
                     )
                 } else {
-                    "Opened YouTube Studio and highlighted lossless clip in Explorer.".to_string()
+                    "Opened YouTube upload and highlighted lossless clip in folder.".to_string()
                 },
                 output_bytes: working_bytes,
             })
@@ -134,7 +186,7 @@ pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
                     audio_bitrate_kbps,
                     target_height,
                 } => {
-                    let out = parent.join(format!("{stem}_discord.mp4"));
+                    let out = unique_sibling_path(parent, stem, "_discord", "mp4");
                     transcode_optional_ffmpeg(
                         working_path,
                         &out,
@@ -153,20 +205,22 @@ pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
             } else {
                 false
             };
+            let mb = final_bytes as f64 / (1024.0 * 1024.0);
+            let summary = if copied {
+                format!("Copied {mb:.1} MB clip ({preset:?}). Press Ctrl+V.")
+            } else {
+                format!("Saved {mb:.1} MB clip ({preset:?}, clipboard unavailable).")
+            };
             Ok(ShareOutcome {
                 output_path: final_path,
                 copied_to_clipboard: copied,
                 chapters_copied: None,
-                summary: format!(
-                    "Copied {:.1} MB clip ({:?}). Press Ctrl+V.",
-                    final_bytes as f64 / (1024.0 * 1024.0),
-                    preset
-                ),
+                summary,
                 output_bytes: final_bytes,
             })
         }
         ShareTarget::Vertical916 => {
-            let out = parent.join(format!("{stem}_9x16.mp4"));
+            let out = unique_sibling_path(parent, stem, "_9x16", "mp4");
             transcode_optional_ffmpeg(
                 working_path,
                 &out,
@@ -182,19 +236,22 @@ pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
             } else {
                 false
             };
+            let mb = final_bytes as f64 / (1024.0 * 1024.0);
+            let summary = if copied {
+                format!("Exported 9:16 vertical clip ({mb:.1} MB) and copied. Press Ctrl+V.")
+            } else {
+                format!("Exported 9:16 vertical clip ({mb:.1} MB).")
+            };
             Ok(ShareOutcome {
                 output_path: out,
                 copied_to_clipboard: copied,
                 chapters_copied: None,
-                summary: format!(
-                    "Exported 9:16 vertical clip ({:.1} MB) & copied.",
-                    final_bytes as f64 / (1024.0 * 1024.0)
-                ),
+                summary,
                 output_bytes: final_bytes,
             })
         }
         ShareTarget::GifLoop => {
-            let out = parent.join(format!("{stem}.gif"));
+            let out = unique_sibling_path(parent, stem, "", "gif");
             export_gif_optional_ffmpeg(working_path, &out)?;
             let final_bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
             let copied = if req.copy_to_clipboard {
@@ -202,18 +259,44 @@ pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
             } else {
                 false
             };
+            let mb = final_bytes as f64 / (1024.0 * 1024.0);
+            let summary = if copied {
+                format!("Exported {mb:.1} MB GIF loop and copied. Press Ctrl+V.")
+            } else {
+                format!("Exported {mb:.1} MB GIF loop.")
+            };
             Ok(ShareOutcome {
                 output_path: out,
                 copied_to_clipboard: copied,
                 chapters_copied: None,
-                summary: format!(
-                    "Exported {:.1} MB GIF loop & copied to clipboard.",
-                    final_bytes as f64 / (1024.0 * 1024.0)
-                ),
+                summary,
                 output_bytes: final_bytes,
             })
         }
     }
+}
+
+fn input_is_hdr_pq(input: &Path) -> bool {
+    let mut cmd = Command::new("ffprobe");
+    configure_silent_command(&mut cmd);
+    let Ok(out) = cmd
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=color_transfer,color_primaries",
+            "-of",
+            "default=noprint_wrappers=1",
+        ])
+        .arg(input)
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    text.contains("smpte2084") || text.contains("arib-std-b67") || text.contains("bt2020")
 }
 
 fn transcode_optional_ffmpeg(
@@ -225,56 +308,92 @@ fn transcode_optional_ffmpeg(
     sdr_tonemap: bool,
     vertical_9x16: bool,
 ) -> ExportResult<()> {
+    let is_hdr = sdr_tonemap && input_is_hdr_pq(input);
     let mut filters = Vec::new();
     if vertical_9x16 {
         filters.push("crop=ih*9/16:ih,scale=1080:1920".to_string());
     } else if let Some(h) = target_height {
         filters.push(format!("scale=-2:{h}"));
     }
-    if sdr_tonemap {
+    if is_hdr {
+        // Real Hable HDR10 PQ -> Rec.709 SDR tone-mapping chain.
+        filters.push(
+            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+                .to_string(),
+        );
+    } else if sdr_tonemap {
         filters.push("format=yuv420p".to_string());
     }
 
-    let mut cmd = Command::new("ffmpeg");
-    cmd.arg("-y").arg("-i").arg(input);
-    if !filters.is_empty() {
-        cmd.arg("-vf").arg(filters.join(","));
-    }
-    cmd.args([
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-b:v",
-        &format!("{video_kbps}k"),
-        "-maxrate",
-        &format!("{video_kbps}k"),
-        "-bufsize",
-        &format!("{}k", video_kbps * 2),
-        "-c:a",
-        "aac",
-        "-b:a",
-        &format!("{audio_kbps}k"),
-        "-movflags",
-        "+faststart",
-    ])
-    .arg(output);
+    let run_ffmpeg = |vf: &[String]| -> ExportResult<std::process::Output> {
+        let mut cmd = Command::new("ffmpeg");
+        configure_silent_command(&mut cmd);
+        cmd.arg("-y").arg("-i").arg(input);
+        if !vf.is_empty() {
+            cmd.arg("-vf").arg(vf.join(","));
+        }
+        cmd.args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-b:v",
+            &format!("{video_kbps}k"),
+            "-maxrate",
+            &format!("{video_kbps}k"),
+            "-bufsize",
+            &format!("{}k", video_kbps * 2),
+            "-c:a",
+            "aac",
+            "-b:a",
+            &format!("{audio_kbps}k"),
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(output);
+        cmd.output().map_err(|_| {
+            ExportError::Failed(
+                "Re-encoding requires FFmpeg on PATH (Windows: run `winget install Gyan.FFmpeg`). Lossless Trim and Original Share work with zero external tools."
+                    .to_string(),
+            )
+        })
+    };
 
-    let status = cmd.status().map_err(|e| {
-        ExportError::Failed(format!(
-            "re-encode requires ffmpeg on PATH (lossless trim/original work without ffmpeg): {e}"
-        ))
-    })?;
-    if !status.success() {
-        return Err(ExportError::Failed(
-            "ffmpeg transcode exited non-zero".into(),
-        ));
+    let out = run_ffmpeg(&filters)?;
+    if out.status.success() {
+        return Ok(());
     }
-    Ok(())
+
+    // If zscale/tonemap filter was unavailable in this FFmpeg build, retry cleanly with basic yuv420p.
+    if is_hdr {
+        let mut fallback = Vec::new();
+        if vertical_9x16 {
+            fallback.push("crop=ih*9/16:ih,scale=1080:1920".to_string());
+        } else if let Some(h) = target_height {
+            fallback.push(format!("scale=-2:{h}"));
+        }
+        fallback.push("format=yuv420p".to_string());
+        let retry = run_ffmpeg(&fallback)?;
+        if retry.status.success() {
+            return Ok(());
+        }
+    }
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let last_line = stderr
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("unknown error");
+    Err(ExportError::Failed(format!(
+        "ffmpeg transcode failed: {last_line}"
+    )))
 }
 
 fn export_gif_optional_ffmpeg(input: &Path, output: &Path) -> ExportResult<()> {
-    let status = Command::new("ffmpeg")
+    let mut cmd = Command::new("ffmpeg");
+    configure_silent_command(&mut cmd);
+    let out = cmd
         .arg("-y")
         .arg("-i")
         .arg(input)
@@ -285,9 +404,14 @@ fn export_gif_optional_ffmpeg(input: &Path, output: &Path) -> ExportResult<()> {
             "0",
         ])
         .arg(output)
-        .status()
-        .map_err(|e| ExportError::Failed(format!("GIF export requires ffmpeg on PATH: {e}")))?;
-    if !status.success() {
+        .output()
+        .map_err(|_| {
+            ExportError::Failed(
+                "GIF export requires FFmpeg on PATH (Windows: run `winget install Gyan.FFmpeg`)."
+                    .to_string(),
+            )
+        })?;
+    if !out.status.success() {
         return Err(ExportError::Failed(
             "ffmpeg GIF export exited non-zero".into(),
         ));
@@ -299,8 +423,10 @@ fn export_gif_optional_ffmpeg(input: &Path, output: &Path) -> ExportResult<()> {
 pub fn reveal_in_file_manager(path: &Path) -> ExportResult<()> {
     #[cfg(target_os = "windows")]
     {
+        let raw = path.to_string_lossy();
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
         let _ = Command::new("explorer.exe")
-            .arg(format!("/select,{}", path.display()))
+            .arg(format!("/select,{clean}"))
             .spawn();
     }
     #[cfg(target_os = "macos")]
@@ -316,11 +442,13 @@ pub fn reveal_in_file_manager(path: &Path) -> ExportResult<()> {
     Ok(())
 }
 
-/// Opens a URL in the user's default browser.
+/// Opens a URL in the user's default browser without flashing a console window.
 pub fn open_url(url: &str) -> ExportResult<()> {
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+        let mut cmd = Command::new("cmd");
+        configure_silent_command(&mut cmd);
+        let _ = cmd.args(["/C", "start", "", url]).spawn();
     }
     #[cfg(target_os = "macos")]
     {
@@ -334,7 +462,7 @@ pub fn open_url(url: &str) -> ExportResult<()> {
 }
 
 /// Copies a file path to the OS clipboard as a native file drop (`CF_HDROP` on Windows)
-/// with a retry loop for transient clipboard locks (ZergVOD Lesson #26).
+/// with a valid Win32 clipboard owner window and retry loop for transient clipboard locks.
 pub fn copy_file_to_clipboard(path: &Path) -> ExportResult<()> {
     #[cfg(target_os = "windows")]
     {
@@ -367,29 +495,58 @@ mod win_clipboard {
     use std::thread;
     use std::time::Duration;
 
-    use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
     use windows::Win32::UI::Shell::DROPFILES;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
 
     use crate::{ExportError, ExportResult};
 
     fn with_open_clipboard<F: FnOnce() -> ExportResult<()>>(f: F) -> ExportResult<()> {
+        // Per Win32 docs, `EmptyClipboard()` requires a valid non-null owner HWND passed to `OpenClipboard`.
+        let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let owner: Option<HWND> = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR::null(),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .ok()
+        };
+
+        let mut last_res = Err(ExportError::Failed(
+            "failed to open OS clipboard after 5 retries".into(),
+        ));
         for attempt in 0..5u32 {
-            if unsafe { OpenClipboard(None).is_ok() } {
+            if unsafe { OpenClipboard(owner).is_ok() } {
                 let _ = unsafe { EmptyClipboard() };
-                let res = f();
+                last_res = f();
                 let _ = unsafe { CloseClipboard() };
-                return res;
+                break;
             }
             thread::sleep(Duration::from_millis(40 * u64::from(attempt + 1)));
         }
-        Err(ExportError::Failed(
-            "failed to open OS clipboard after 5 retries".into(),
-        ))
+
+        if let Some(hwnd) = owner {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+        last_res
     }
 
     pub fn copy_file_hdrop(path: &Path) -> ExportResult<()> {
