@@ -51,6 +51,8 @@ pub mod win {
     const IDM_QUIT: usize = 1006;
 
     type TrayCallback = Arc<dyn Fn(TrayAction) + Send + Sync>;
+    type SniPixmap = (i32, i32, Vec<u8>);
+    type SniToolTip = (String, Vec<SniPixmap>, String, String);
 
     struct TrayShared {
         visual: TrayVisualState,
@@ -519,6 +521,8 @@ pub mod linux {
     const MENU_QUIT: i32 = 10;
 
     type TrayCallback = Arc<dyn Fn(TrayAction) + Send + Sync>;
+    type SniPixmap = (i32, i32, Vec<u8>);
+    type SniToolTip = (String, Vec<SniPixmap>, String, String);
 
     struct LinuxTrayState {
         visual: TrayVisualState,
@@ -575,13 +579,13 @@ pub mod linux {
         }
 
         #[zbus(property)]
-        fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+        fn icon_pixmap(&self) -> Vec<SniPixmap> {
             let visual = self.state.lock().visual;
             vec![(32, 32, render_concept_d_argb32(visual))]
         }
 
         #[zbus(property)]
-        fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
+        fn tool_tip(&self) -> SniToolTip {
             let st = self.state.lock();
             (
                 String::new(),
