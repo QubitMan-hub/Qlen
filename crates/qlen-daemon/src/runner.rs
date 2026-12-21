@@ -54,7 +54,18 @@ pub fn wait_for_pid_exit(old_pid: u32) {
             }
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let alive = unsafe { libc::kill(old_pid as libc::pid_t, 0) } == 0;
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
     {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
@@ -63,10 +74,13 @@ pub fn wait_for_pid_exit(old_pid: u32) {
     }
 }
 
-/// RAII guard for the OS single-instance daemon mutex (`Local\QlenDaemonSingleton` on Windows).
+/// RAII guard for the OS single-instance daemon lock (`Local\QlenDaemonSingleton` on Windows,
+/// advisory `flock(LOCK_EX | LOCK_NB)` on macOS and Linux).
 pub struct SingleInstanceGuard {
     #[cfg(target_os = "windows")]
     handle: windows::Win32::Foundation::HANDLE,
+    #[cfg(unix)]
+    _lock_file: std::fs::File,
 }
 
 impl SingleInstanceGuard {
@@ -89,7 +103,28 @@ impl SingleInstanceGuard {
             }
             Some(Self { handle })
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(unix)]
+        {
+            use std::fs::OpenOptions;
+            use std::os::fd::AsRawFd;
+
+            let dir = qlen_core::default_local_data_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let lock_path = dir.join("daemon.lock");
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .ok()?;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                return None;
+            }
+            Some(Self { _lock_file: file })
+        }
+        #[cfg(not(any(target_os = "windows", unix)))]
         {
             Some(Self {})
         }
@@ -273,15 +308,26 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
         }
     };
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     let (_tray, _hud, _hotkeys) = {
         use qlen_core::RecorderState;
 
-        use crate::hud::{win::FloatingHud, HudMode};
+        #[cfg(target_os = "linux")]
+        use crate::hud::linux::FloatingHud;
+        #[cfg(target_os = "macos")]
+        use crate::hud::mac::FloatingHud;
+        #[cfg(target_os = "windows")]
+        use crate::hud::win::FloatingHud;
+        use crate::hud::HudMode;
         use crate::icons::TrayVisualState;
-        use crate::tray::{win::NativeTray, TrayAction};
+        #[cfg(target_os = "linux")]
+        use crate::tray::linux::NativeTray;
+        #[cfg(target_os = "macos")]
+        use crate::tray::mac::NativeTray;
+        #[cfg(target_os = "windows")]
+        use crate::tray::win::NativeTray;
+        use crate::tray::TrayAction;
 
-        let hud = Arc::new(FloatingHud::start());
         let initial_visual = if cfg.instant_replay_enabled {
             TrayVisualState::Armed
         } else {
@@ -293,6 +339,7 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
             "Qlen  ·  Idle".to_string()
         };
 
+        let hud = Arc::new(FloatingHud::start());
         let rt_tray = Arc::clone(&runtime);
         let hud_tray = Arc::clone(&hud);
         let tray = Arc::new(NativeTray::start(
@@ -379,43 +426,48 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
 
         let rt_hk = Arc::clone(&runtime);
         let hud_hk = Arc::clone(&hud);
-        let hotkeys =
-            qlen_hotkey::win::WinHotkeyService::start(hotkey_plan, move |action| match action {
-                HotkeyAction::SaveReplay => {
-                    let resp = rt_hk.handle_command(IpcCommand::SaveClip {
-                        duration_secs: None,
-                        out_path: None,
+        let on_hotkey = move |action: HotkeyAction| match action {
+            HotkeyAction::SaveReplay => {
+                let resp = rt_hk.handle_command(IpcCommand::SaveClip {
+                    duration_secs: None,
+                    out_path: None,
+                });
+                if resp.ok {
+                    hud_hk.set_mode(HudMode::SavedToast {
+                        message: "Saved clip".into(),
                     });
-                    if resp.ok {
-                        hud_hk.set_mode(HudMode::SavedToast {
-                            message: "Saved clip".into(),
-                        });
-                    }
                 }
-                HotkeyAction::ToggleRecord => {
-                    let resp = rt_hk.handle_command(IpcCommand::RecordToggle { out_path: None });
-                    if resp.ok && resp.message.contains("saved") {
-                        hud_hk.set_mode(HudMode::SavedToast {
-                            message: "Saved video".into(),
-                        });
-                    }
+            }
+            HotkeyAction::ToggleRecord => {
+                let resp = rt_hk.handle_command(IpcCommand::RecordToggle { out_path: None });
+                if resp.ok && resp.message.contains("saved") {
+                    hud_hk.set_mode(HudMode::SavedToast {
+                        message: "Saved video".into(),
+                    });
                 }
-                HotkeyAction::AddBookmark => {
-                    let resp = rt_hk.handle_command(IpcCommand::Mark { label: None });
-                    if resp.ok {
-                        hud_hk.set_mode(HudMode::SavedToast {
-                            message: "Bookmark".into(),
-                        });
-                    }
+            }
+            HotkeyAction::AddBookmark => {
+                let resp = rt_hk.handle_command(IpcCommand::Mark { label: None });
+                if resp.ok {
+                    hud_hk.set_mode(HudMode::SavedToast {
+                        message: "Bookmark".into(),
+                    });
                 }
-            })
-            .ok();
+            }
+        };
+
+        #[cfg(target_os = "windows")]
+        let hotkeys = qlen_hotkey::win::WinHotkeyService::start(hotkey_plan, on_hotkey).ok();
+        #[cfg(target_os = "macos")]
+        let hotkeys = qlen_hotkey::mac::MacHotkeyService::start(hotkey_plan, on_hotkey).ok();
+        #[cfg(target_os = "linux")]
+        let hotkeys = qlen_hotkey::linux::LinuxHotkeyService::start(hotkey_plan, on_hotkey).ok();
 
         (tray, hud, hotkeys)
     };
 
     // Auto-arm Instant Replay RAM ring asynchronously so IPC + loopback HTTP + UI respond in
-    // <50 ms immediately on launch without blocking on GPU/WGC warmup.
+    // <50 ms immediately on launch without blocking on GPU warmup.
     {
         let rt_arm = Arc::clone(&runtime);
         let _ = std::thread::Builder::new()
@@ -426,7 +478,7 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
     }
 
     // First-launch / manual launch clarity: open the clean UI window immediately unless started
-    // with `--background` (e.g. Windows startup autostart).
+    // with `--background` (e.g. OS login autostart).
     if open_ui_on_launch {
         spawn_ui_on_demand(ui_strategy, false);
     }
@@ -438,12 +490,39 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
         "Qlen headless daemon listening on 127.0.0.1"
     );
 
-    if let Err(err) = server.run_until_shutdown() {
-        eprintln!("IPC server terminated with error: {err}");
-        return ExitCode::FAILURE;
+    #[cfg(target_os = "macos")]
+    {
+        // On macOS, AppKit (NSStatusItem + capture-excluded NSWindow HUD + Carbon hotkeys)
+        // must drive the main thread event loop; run blocking IPC server on a background thread
+        // and stop the AppKit run loop cleanly on `IpcCommand::Shutdown`.
+        let ipc_join = std::thread::Builder::new()
+            .name("qlen-ipc-server".into())
+            .spawn(move || {
+                let res = server.run_until_shutdown();
+                crate::tray::mac::NativeTray::stop_event_loop();
+                res
+            })
+            .ok();
+
+        crate::tray::mac::NativeTray::run_event_loop();
+
+        if let Some(j) = ipc_join {
+            if let Ok(Err(err)) = j.join() {
+                eprintln!("IPC server terminated with error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        ExitCode::SUCCESS
     }
 
-    ExitCode::SUCCESS
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Err(err) = server.run_until_shutdown() {
+            eprintln!("IPC server terminated with error: {err}");
+            return ExitCode::FAILURE;
+        }
+        ExitCode::SUCCESS
+    }
 }
 
 pub fn spawn_ui_on_demand(strategy: UiLaunchStrategy, open_settings: bool) {

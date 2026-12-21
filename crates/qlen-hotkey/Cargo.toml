@@ -12,6 +12,16 @@ workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+parking_lot.workspace = true
+tracing.workspace = true
+x11rb = "0.13"
+zbus = { version = "5", features = ["blocking-api"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+parking_lot.workspace = true
+tracing.workspace = true
+
 [target.'cfg(target_os = "windows")'.dependencies]
 parking_lot.workspace = true
 tracing.workspace = true

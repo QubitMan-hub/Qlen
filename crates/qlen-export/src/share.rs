@@ -468,10 +468,20 @@ pub fn copy_file_to_clipboard(path: &Path) -> ExportResult<()> {
     {
         win_clipboard::copy_file_hdrop(path)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        mac_clipboard::copy_file_url(path)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_clipboard::copy_file_uri(path)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = path;
-        Ok(())
+        Err(ExportError::Failed(
+            "file clipboard copy is not supported on this OS".into(),
+        ))
     }
 }
 
@@ -481,10 +491,160 @@ pub fn copy_text_to_clipboard(text: &str) -> ExportResult<()> {
     {
         win_clipboard::copy_unicode_text(text)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        mac_clipboard::copy_utf8_text(text)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_clipboard::copy_utf8_text(text)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = text;
-        Ok(())
+        Err(ExportError::Failed(
+            "text clipboard copy is not supported on this OS".into(),
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac_clipboard {
+    use std::ffi::{c_char, CString};
+    use std::path::Path;
+
+    use crate::{ExportError, ExportResult};
+
+    extern "C" {
+        fn qlen_mac_copy_file_to_pasteboard(path_utf8: *const c_char) -> bool;
+        fn qlen_mac_copy_text_to_pasteboard(text_utf8: *const c_char) -> bool;
+    }
+
+    pub fn copy_file_url(path: &Path) -> ExportResult<()> {
+        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let c_path = CString::new(abs.to_string_lossy().as_bytes())
+            .map_err(|_| ExportError::Failed("clip path contains NUL byte".into()))?;
+        let ok = unsafe { qlen_mac_copy_file_to_pasteboard(c_path.as_ptr()) };
+        if ok {
+            Ok(())
+        } else {
+            Err(ExportError::Failed(
+                "NSPasteboard writeObjects(fileURL) failed".into(),
+            ))
+        }
+    }
+
+    pub fn copy_utf8_text(text: &str) -> ExportResult<()> {
+        let c_text = CString::new(text.as_bytes())
+            .map_err(|_| ExportError::Failed("clipboard text contains NUL byte".into()))?;
+        let ok = unsafe { qlen_mac_copy_text_to_pasteboard(c_text.as_ptr()) };
+        if ok {
+            Ok(())
+        } else {
+            Err(ExportError::Failed("NSPasteboard setString failed".into()))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_clipboard {
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use crate::{ExportError, ExportResult};
+
+    fn percent_encode_file_uri(path: &Path) -> String {
+        let raw = path.to_string_lossy();
+        let mut out = String::from("file://");
+        for b in raw.as_bytes() {
+            match *b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                    out.push(*b as char);
+                }
+                byte => {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut out, "%{byte:02X}");
+                }
+            }
+        }
+        out.push_str("\r\n");
+        out
+    }
+
+    fn pipe_to_cmd(program: &str, args: &[&str], payload: &[u8]) -> Result<(), String> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("{program} not available: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(payload)
+                .map_err(|e| format!("{program} stdin write failed: {e}"))?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("{program} wait failed: {e}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(format!("{program} exited with {}: {err}", output.status))
+        }
+    }
+
+    pub fn copy_file_uri(path: &Path) -> ExportResult<()> {
+        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let uri_list = percent_encode_file_uri(&abs);
+        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+
+        if is_wayland {
+            if pipe_to_cmd("wl-copy", &["-t", "text/uri-list"], uri_list.as_bytes()).is_ok() {
+                return Ok(());
+            }
+        }
+        if pipe_to_cmd(
+            "xclip",
+            &["-selection", "clipboard", "-t", "text/uri-list", "-i"],
+            uri_list.as_bytes(),
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+        if !is_wayland
+            && pipe_to_cmd("wl-copy", &["-t", "text/uri-list"], uri_list.as_bytes()).is_ok()
+        {
+            return Ok(());
+        }
+
+        Err(ExportError::Failed(
+            "Could not copy clip file to clipboard (install wl-clipboard on Wayland or xclip on X11)."
+                .into(),
+        ))
+    }
+
+    pub fn copy_utf8_text(text: &str) -> ExportResult<()> {
+        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        if is_wayland && pipe_to_cmd("wl-copy", &[], text.as_bytes()).is_ok() {
+            return Ok(());
+        }
+        if pipe_to_cmd("xclip", &["-selection", "clipboard", "-i"], text.as_bytes()).is_ok() {
+            return Ok(());
+        }
+        if pipe_to_cmd("xsel", &["--clipboard", "--input"], text.as_bytes()).is_ok() {
+            return Ok(());
+        }
+        if !is_wayland && pipe_to_cmd("wl-copy", &[], text.as_bytes()).is_ok() {
+            return Ok(());
+        }
+        Err(ExportError::Failed(
+            "Could not copy text to clipboard (install wl-clipboard on Wayland or xclip/xsel on X11)."
+                .into(),
+        ))
     }
 }
 

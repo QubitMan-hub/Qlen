@@ -361,3 +361,102 @@ pub mod win {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+pub mod mac {
+    use std::ffi::{c_char, CString};
+    use std::ptr;
+
+    use super::HudMode;
+
+    extern "C" {
+        fn qlen_mac_hud_update(mode: u32, elapsed_secs: u64, message_utf8: *const c_char);
+        fn qlen_mac_hud_is_excluded() -> bool;
+    }
+
+    /// Capture-excluded macOS floating HUD pill (`NSWindow` with `NSWindowSharingNone`).
+    pub struct FloatingHud;
+
+    impl FloatingHud {
+        pub fn start() -> Self {
+            Self
+        }
+
+        pub fn set_mode(&self, mode: HudMode) {
+            match mode {
+                HudMode::Hidden => unsafe { qlen_mac_hud_update(0, 0, ptr::null()) },
+                HudMode::Armed => unsafe { qlen_mac_hud_update(1, 0, ptr::null()) },
+                HudMode::Recording { elapsed_secs } => unsafe {
+                    qlen_mac_hud_update(2, elapsed_secs, ptr::null())
+                },
+                HudMode::SavedToast { message } => {
+                    let c = CString::new(message).unwrap_or_default();
+                    unsafe { qlen_mac_hud_update(3, 0, c.as_ptr()) };
+                }
+            }
+        }
+
+        pub fn is_excluded_from_capture(&self) -> bool {
+            unsafe { qlen_mac_hud_is_excluded() }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use std::collections::HashMap;
+    use std::thread;
+
+    use zbus::blocking::{Connection, Proxy};
+    use zbus::zvariant::Value;
+
+    use super::HudMode;
+
+    /// Zero-GTK Linux HUD backend: delivers non-blocking transient toast notifications via
+    /// `org.freedesktop.Notifications` (2s expiry) while keeping `qlen-daemon` GTK-free.
+    pub struct FloatingHud;
+
+    impl FloatingHud {
+        pub fn start() -> Self {
+            Self
+        }
+
+        pub fn set_mode(&self, mode: HudMode) {
+            if let HudMode::SavedToast { message } = mode {
+                thread::spawn(move || {
+                    let Ok(conn) = Connection::session() else {
+                        return;
+                    };
+                    let Ok(proxy) = Proxy::new(
+                        &conn,
+                        "org.freedesktop.Notifications",
+                        "/org/freedesktop/Notifications",
+                        "org.freedesktop.Notifications",
+                    ) else {
+                        return;
+                    };
+                    let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+                    hints.insert("transient", Value::from(true));
+                    let actions: Vec<&str> = Vec::new();
+                    let _: Result<u32, _> = proxy.call(
+                        "Notify",
+                        &(
+                            "Qlen",
+                            0u32,
+                            "com.qubitman.Qlen",
+                            "Qlen",
+                            message.as_str(),
+                            actions,
+                            hints,
+                            2000i32,
+                        ),
+                    );
+                });
+            }
+        }
+
+        pub fn is_excluded_from_capture(&self) -> bool {
+            true
+        }
+    }
+}

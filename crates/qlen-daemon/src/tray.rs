@@ -378,3 +378,546 @@ pub mod win {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+pub mod mac {
+    use std::ffi::{c_char, CString};
+    use std::sync::{Arc, OnceLock};
+
+    use parking_lot::Mutex;
+
+    use super::TrayAction;
+    use crate::icons::{tray_png_bytes, TrayVisualState};
+
+    type MacTrayCallback = extern "C" fn(action_id: u32);
+
+    extern "C" {
+        fn qlen_mac_ui_init(
+            icon_png: *const u8,
+            icon_len: usize,
+            initial_status_utf8: *const c_char,
+            initially_recording: bool,
+            cb: MacTrayCallback,
+        );
+        fn qlen_mac_tray_update(
+            icon_png: *const u8,
+            icon_len: usize,
+            status_utf8: *const c_char,
+            is_recording: bool,
+        );
+        pub(crate) fn qlen_mac_run_event_loop();
+        pub(crate) fn qlen_mac_stop_event_loop();
+    }
+
+    type TrayHandler = Arc<dyn Fn(TrayAction) + Send + Sync>;
+
+    static MAC_TRAY_CB: OnceLock<Mutex<Option<TrayHandler>>> = OnceLock::new();
+
+    fn mac_cb_slot() -> &'static Mutex<Option<TrayHandler>> {
+        MAC_TRAY_CB.get_or_init(|| Mutex::new(None))
+    }
+
+    extern "C" fn on_mac_tray_action(action_id: u32) {
+        let action = match action_id {
+            1 => TrayAction::SaveReplay,
+            2 => TrayAction::ToggleRecord,
+            3 => TrayAction::DropBookmark,
+            4 => TrayAction::OpenLibrary,
+            5 => TrayAction::OpenSettings,
+            6 => TrayAction::Quit,
+            _ => return,
+        };
+        let cb = mac_cb_slot().lock().clone();
+        if let Some(cb) = cb {
+            std::thread::spawn(move || cb(action));
+        }
+    }
+
+    /// Native macOS `NSStatusItem` menu bar icon + `NSMenu` using Concept D Split Aperture Q icons.
+    pub struct NativeTray;
+
+    impl NativeTray {
+        pub fn start(
+            initial_state: TrayVisualState,
+            initial_status: String,
+            callback: impl Fn(TrayAction) + Send + Sync + 'static,
+        ) -> Self {
+            *mac_cb_slot().lock() = Some(Arc::new(callback));
+            let png = tray_png_bytes(initial_state, false);
+            let status_c = CString::new(initial_status)
+                .unwrap_or_else(|_| CString::new("Qlen").unwrap_or_default());
+            unsafe {
+                qlen_mac_ui_init(
+                    png.as_ptr(),
+                    png.len(),
+                    status_c.as_ptr(),
+                    initial_state == TrayVisualState::Recording,
+                    on_mac_tray_action,
+                );
+            }
+            Self
+        }
+
+        pub fn set_state(&self, visual: TrayVisualState, status_label: String) {
+            let png = tray_png_bytes(visual, false);
+            let status_c = CString::new(status_label)
+                .unwrap_or_else(|_| CString::new("Qlen").unwrap_or_default());
+            unsafe {
+                qlen_mac_tray_update(
+                    png.as_ptr(),
+                    png.len(),
+                    status_c.as_ptr(),
+                    visual == TrayVisualState::Recording,
+                );
+            }
+        }
+
+        pub fn run_event_loop() {
+            unsafe { qlen_mac_run_event_loop() };
+        }
+
+        pub fn stop_event_loop() {
+            unsafe { qlen_mac_stop_event_loop() };
+        }
+    }
+
+    impl Drop for NativeTray {
+        fn drop(&mut self) {
+            *mac_cb_slot().lock() = None;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use parking_lot::Mutex;
+    use tracing::{info, warn};
+    use zbus::blocking::connection::Builder;
+    use zbus::blocking::{Connection, Proxy};
+    use zbus::interface;
+    use zbus::object_server::SignalEmitter;
+    use zbus::zvariant::{OwnedValue, Value};
+
+    use super::TrayAction;
+    use crate::icons::TrayVisualState;
+
+    const MENU_STATUS: i32 = 1;
+    const MENU_SEP_1: i32 = 2;
+    const MENU_SAVE_REPLAY: i32 = 3;
+    const MENU_TOGGLE_REC: i32 = 4;
+    const MENU_BOOKMARK: i32 = 5;
+    const MENU_SEP_2: i32 = 6;
+    const MENU_OPEN_LIB: i32 = 7;
+    const MENU_SETTINGS: i32 = 8;
+    const MENU_SEP_3: i32 = 9;
+    const MENU_QUIT: i32 = 10;
+
+    type TrayCallback = Arc<dyn Fn(TrayAction) + Send + Sync>;
+
+    struct LinuxTrayState {
+        visual: TrayVisualState,
+        status_label: String,
+        revision: u32,
+        dirty: bool,
+        callback: TrayCallback,
+    }
+
+    struct QlenStatusNotifierItem {
+        state: Arc<Mutex<LinuxTrayState>>,
+    }
+
+    #[interface(name = "org.kde.StatusNotifierItem")]
+    impl QlenStatusNotifierItem {
+        #[zbus(property)]
+        fn category(&self) -> &'static str {
+            "ApplicationStatus"
+        }
+
+        #[zbus(property)]
+        fn id(&self) -> &'static str {
+            "com.qubitman.Qlen"
+        }
+
+        #[zbus(property)]
+        fn title(&self) -> &'static str {
+            "Qlen"
+        }
+
+        #[zbus(property)]
+        fn status(&self) -> &'static str {
+            "Active"
+        }
+
+        #[zbus(property)]
+        fn window_id(&self) -> u32 {
+            0
+        }
+
+        #[zbus(property)]
+        fn item_is_menu(&self) -> bool {
+            false
+        }
+
+        #[zbus(property)]
+        fn menu(&self) -> zbus::zvariant::ObjectPath<'static> {
+            zbus::zvariant::ObjectPath::from_static_str_unchecked("/MenuBar")
+        }
+
+        #[zbus(property)]
+        fn icon_name(&self) -> &'static str {
+            ""
+        }
+
+        #[zbus(property)]
+        fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+            let visual = self.state.lock().visual;
+            vec![(32, 32, render_concept_d_argb32(visual))]
+        }
+
+        #[zbus(property)]
+        fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
+            let st = self.state.lock();
+            (
+                String::new(),
+                Vec::new(),
+                "Qlen".to_string(),
+                st.status_label.clone(),
+            )
+        }
+
+        fn activate(&self, _x: i32, _y: i32) {
+            let cb = Arc::clone(&self.state.lock().callback);
+            thread::spawn(move || cb(TrayAction::OpenLibrary));
+        }
+
+        fn secondary_activate(&self, _x: i32, _y: i32) {
+            let cb = Arc::clone(&self.state.lock().callback);
+            thread::spawn(move || cb(TrayAction::SaveReplay));
+        }
+
+        #[zbus(signal)]
+        async fn new_icon(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+        #[zbus(signal)]
+        async fn new_tool_tip(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+    }
+
+    type DbusMenuItem = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+
+    struct QlenDbusMenu {
+        state: Arc<Mutex<LinuxTrayState>>,
+    }
+
+    fn menu_props(pairs: &[(&str, Value<'_>)]) -> HashMap<String, OwnedValue> {
+        let mut map = HashMap::new();
+        for (k, v) in pairs {
+            if let Ok(ov) = OwnedValue::try_from(v.try_clone().unwrap_or_else(|_| Value::from("")))
+            {
+                map.insert((*k).to_string(), ov);
+            }
+        }
+        map
+    }
+
+    fn child_value(id: i32, props: HashMap<String, OwnedValue>) -> OwnedValue {
+        let tup: DbusMenuItem = (id, props, Vec::new());
+        OwnedValue::try_from(Value::from(tup)).unwrap_or_else(|_| OwnedValue::from(0i32))
+    }
+
+    #[interface(name = "com.canonical.dbusmenu")]
+    impl QlenDbusMenu {
+        #[zbus(property)]
+        fn version(&self) -> u32 {
+            3
+        }
+
+        #[zbus(property)]
+        fn status(&self) -> &'static str {
+            "normal"
+        }
+
+        fn get_layout(
+            &self,
+            _parent_id: i32,
+            _recursion_depth: i32,
+            _property_names: Vec<String>,
+        ) -> (u32, DbusMenuItem) {
+            let (rev, visual, status_label) = {
+                let st = self.state.lock();
+                (st.revision, st.visual, st.status_label.clone())
+            };
+            let is_rec = visual == TrayVisualState::Recording;
+            let mut children = vec![
+                child_value(
+                    MENU_STATUS,
+                    menu_props(&[
+                        ("label", Value::from(status_label.as_str())),
+                        ("enabled", Value::from(false)),
+                    ]),
+                ),
+                child_value(
+                    MENU_SEP_1,
+                    menu_props(&[("type", Value::from("separator"))]),
+                ),
+                child_value(
+                    MENU_SAVE_REPLAY,
+                    menu_props(&[("label", Value::from("Save Replay Clip"))]),
+                ),
+                child_value(
+                    MENU_TOGGLE_REC,
+                    menu_props(&[(
+                        "label",
+                        Value::from(if is_rec {
+                            "Stop Recording"
+                        } else {
+                            "Start Recording"
+                        }),
+                    )]),
+                ),
+            ];
+            if is_rec {
+                children.push(child_value(
+                    MENU_BOOKMARK,
+                    menu_props(&[("label", Value::from("Drop Bookmark"))]),
+                ));
+            }
+            children.extend([
+                child_value(
+                    MENU_SEP_2,
+                    menu_props(&[("type", Value::from("separator"))]),
+                ),
+                child_value(
+                    MENU_OPEN_LIB,
+                    menu_props(&[("label", Value::from("Open Library"))]),
+                ),
+                child_value(
+                    MENU_SETTINGS,
+                    menu_props(&[("label", Value::from("Settings"))]),
+                ),
+                child_value(
+                    MENU_SEP_3,
+                    menu_props(&[("type", Value::from("separator"))]),
+                ),
+                child_value(
+                    MENU_QUIT,
+                    menu_props(&[("label", Value::from("Quit Qlen"))]),
+                ),
+            ]);
+
+            let root: DbusMenuItem = (
+                0,
+                menu_props(&[("children-display", Value::from("submenu"))]),
+                children,
+            );
+            (rev, root)
+        }
+
+        fn event(&self, id: i32, event_id: &str, _data: OwnedValue, _timestamp: u32) {
+            if event_id != "clicked" {
+                return;
+            }
+            let action = match id {
+                MENU_SAVE_REPLAY => Some(TrayAction::SaveReplay),
+                MENU_TOGGLE_REC => Some(TrayAction::ToggleRecord),
+                MENU_BOOKMARK => Some(TrayAction::DropBookmark),
+                MENU_OPEN_LIB => Some(TrayAction::OpenLibrary),
+                MENU_SETTINGS => Some(TrayAction::OpenSettings),
+                MENU_QUIT => Some(TrayAction::Quit),
+                _ => None,
+            };
+            if let Some(a) = action {
+                let cb = Arc::clone(&self.state.lock().callback);
+                thread::spawn(move || cb(a));
+            }
+        }
+
+        fn about_to_show(&self, _id: i32) -> bool {
+            false
+        }
+
+        #[zbus(signal)]
+        async fn layout_updated(
+            emitter: &SignalEmitter<'_>,
+            revision: u32,
+            parent: i32,
+        ) -> zbus::Result<()>;
+    }
+
+    /// Zero-GTK Linux system tray implemented directly over D-Bus (`org.kde.StatusNotifierItem`
+    /// + `com.canonical.dbusmenu`) with Concept D Split Aperture Q Idle/Armed/Recording icons.
+    pub struct NativeTray {
+        state: Arc<Mutex<LinuxTrayState>>,
+        stop: Arc<AtomicBool>,
+        worker: Option<JoinHandle<()>>,
+    }
+
+    impl NativeTray {
+        pub fn start(
+            initial_state: TrayVisualState,
+            initial_status: String,
+            callback: impl Fn(TrayAction) + Send + Sync + 'static,
+        ) -> Self {
+            let state = Arc::new(Mutex::new(LinuxTrayState {
+                visual: initial_state,
+                status_label: initial_status,
+                revision: 1,
+                dirty: false,
+                callback: Arc::new(callback),
+            }));
+            let stop = Arc::new(AtomicBool::new(false));
+            let st_c = Arc::clone(&state);
+            let stop_c = Arc::clone(&stop);
+
+            let worker = thread::Builder::new()
+                .name("qlen-linux-sni-tray".into())
+                .spawn(move || run_sni_tray(st_c, stop_c))
+                .ok();
+
+            Self {
+                state,
+                stop,
+                worker,
+            }
+        }
+
+        pub fn set_state(&self, visual: TrayVisualState, status_label: String) {
+            let mut st = self.state.lock();
+            st.visual = visual;
+            st.status_label = status_label;
+            st.revision = st.revision.wrapping_add(1);
+            st.dirty = true;
+        }
+    }
+
+    impl Drop for NativeTray {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(h) = self.worker.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn run_sni_tray(state: Arc<Mutex<LinuxTrayState>>, stop: Arc<AtomicBool>) {
+        let service_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
+        let conn: Connection = match Builder::session()
+            .and_then(|b| b.name(service_name.as_str()))
+            .and_then(|b| {
+                b.serve_at(
+                    "/StatusNotifierItem",
+                    QlenStatusNotifierItem {
+                        state: Arc::clone(&state),
+                    },
+                )
+            })
+            .and_then(|b| {
+                b.serve_at(
+                    "/MenuBar",
+                    QlenDbusMenu {
+                        state: Arc::clone(&state),
+                    },
+                )
+            })
+            .and_then(|b| b.build())
+        {
+            Ok(c) => c,
+            Err(err) => {
+                warn!(error = %err, "Linux D-Bus StatusNotifierItem session unavailable");
+                return;
+            }
+        };
+
+        if let Ok(watcher) = Proxy::new(
+            &conn,
+            "org.kde.StatusNotifierWatcher",
+            "/StatusNotifierWatcher",
+            "org.kde.StatusNotifierWatcher",
+        ) {
+            let res: Result<(), _> =
+                watcher.call("RegisterStatusNotifierItem", &(service_name.as_str(),));
+            match res {
+                Ok(()) => {
+                    info!(service = %service_name, "Registered zero-GTK Linux StatusNotifierItem tray")
+                }
+                Err(err) => {
+                    warn!(error = %err, "StatusNotifierWatcher registration returned error")
+                }
+            }
+        }
+
+        while !stop.load(Ordering::Relaxed) {
+            let changed = {
+                let mut st = state.lock();
+                if st.dirty {
+                    st.dirty = false;
+                    Some(st.revision)
+                } else {
+                    None
+                }
+            };
+            if let Some(rev) = changed {
+                if let Ok(iface) = conn
+                    .object_server()
+                    .interface::<_, QlenStatusNotifierItem>("/StatusNotifierItem")
+                {
+                    let emitter = iface.signal_emitter();
+                    let _ = zbus::block_on(QlenStatusNotifierItem::new_icon(emitter));
+                    let _ = zbus::block_on(QlenStatusNotifierItem::new_tool_tip(emitter));
+                }
+                if let Ok(menu_iface) = conn
+                    .object_server()
+                    .interface::<_, QlenDbusMenu>("/MenuBar")
+                {
+                    let emitter = menu_iface.signal_emitter();
+                    let _ = zbus::block_on(QlenDbusMenu::layout_updated(emitter, rev, 0));
+                }
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+    }
+
+    /// Renders a 32x32 ARGB32 (big-endian per SNI spec) Split Aperture Q icon with semantic tail color.
+    fn render_concept_d_argb32(state: TrayVisualState) -> Vec<u8> {
+        let size = 32usize;
+        let mut argb = vec![0u8; size * size * 4];
+        let (tr, tg, tb) = match state {
+            TrayVisualState::Idle => (0xA1u8, 0xA1u8, 0xAAu8),
+            TrayVisualState::Armed => (0xF5u8, 0x9Eu8, 0x0Bu8),
+            TrayVisualState::Recording => (0xFFu8, 0x3Bu8, 0x30u8),
+        };
+        let cx = 15.5f32;
+        let cy = 15.5f32;
+        for y in 0..size {
+            for x in 0..size {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let off = (y * size + x) * 4;
+
+                let on_ring = (7.2..=12.4).contains(&dist) && !(dx > 3.0 && dy > 3.0);
+                let tail_proj = (dx + dy) * std::f32::consts::FRAC_1_SQRT_2;
+                let tail_perp = (dx - dy).abs() * std::f32::consts::FRAC_1_SQRT_2;
+                let on_tail = (4.8..=14.8).contains(&tail_proj) && tail_perp <= 2.4;
+
+                if on_tail {
+                    argb[off] = 0xFF;
+                    argb[off + 1] = tr;
+                    argb[off + 2] = tg;
+                    argb[off + 3] = tb;
+                } else if on_ring {
+                    argb[off] = 0xFF;
+                    argb[off + 1] = 0xF4;
+                    argb[off + 2] = 0xF4;
+                    argb[off + 3] = 0xF5;
+                }
+            }
+        }
+        argb
+    }
+}
