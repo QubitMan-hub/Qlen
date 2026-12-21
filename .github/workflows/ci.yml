@@ -23,11 +23,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux WebView build libraries
+      - name: Install Linux WebView & packaging validation tools
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev desktop-file-utils
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -46,10 +46,24 @@ jobs:
       - name: Run workspace unit & integration tests
         run: cargo test --workspace --all-targets
 
-      - name: Run daemon core selftest, native probe, CLI, KMS helper & UI bundle smoke
+      - name: Run unified Qlen binary, native probe & KMS helper smoke tests
         run: |
-          cargo run --bin qlen-daemon -- selftest
-          cargo run --bin qlen-daemon -- probe
-          cargo run --bin qlen -- help
-          cargo run --bin qlen-ui-shell -- --smoke
+          cargo run --bin Qlen -- --smoke
+          cargo run --bin Qlen -- selftest
+          cargo run --bin Qlen -- probe
+          cargo run --bin Qlen -- help
           cargo run --bin qlen-kms-helper -- --probe
+
+      - name: Validate macOS Qlen.app and Qlen.dmg packaging
+        if: runner.os == 'macOS'
+        run: |
+          chmod +x packaging/macos/build_dmg.sh
+          ./packaging/macos/build_dmg.sh target/debug/Qlen 0.1.0 arm64 /tmp/qlen-ci-dist
+          test -s /tmp/qlen-ci-dist/Qlen-0.1.0-macos-arm64.dmg
+
+      - name: Validate Linux Qlen.AppDir and FreeDesktop entry
+        if: runner.os == 'Linux'
+        run: |
+          chmod +x packaging/linux/build_appimage.sh
+          ./packaging/linux/build_appimage.sh target/debug/Qlen target/debug/qlen-kms-helper 0.1.0 x86_64 /tmp/qlen-ci-dist --appdir-only
+          test -x /tmp/qlen-ci-dist/Qlen.AppDir/AppRun

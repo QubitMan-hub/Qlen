@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.qubitman.Qlen</id>
+  <metadata_license>FSFAP</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>Qlen</name>
+  <summary>Ultra-lightweight zero-copy screen and game recorder</summary>
+  <description>
+    <p>
+      Qlen is a fast, bloat-free screen and game recorder with in-RAM Instant Replay,
+      crash-safe fMP4 recording, lossless keyframe-accurate trimming, isolated multi-track
+      audio, and an on-demand native UI that exits to 0 MB when closed.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.qubitman.Qlen.desktop</launchable>
+  <url type="homepage">https://github.com/QubitMan-hub/Qlen</url>
+  <url type="bugtracker">https://github.com/QubitMan-hub/Qlen/issues</url>
+  <content_rating type="oars-1.1" />
+</component>

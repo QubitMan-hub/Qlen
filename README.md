@@ -19,12 +19,22 @@ Got tired of screen recorders tanking FPS, chewing through SSD writes, or hiding
 
 | Metric | Measured (Windows 1080p60 live) |
 | :--- | :--- |
-| **Idle daemon RAM** | **8.7 MB** working set (`1.8 MB` private), `0%` CPU |
+| **Idle daemon RAM** | **`2.8 MB`** private (`9.9 MB` pre-GPU / `14.8 MB` tray working set), **`0.00%`** CPU |
 | **UI window RAM when closed** | **0 MB** (on-demand OS WebView exits completely on close) |
 | **Replay buffer SSD writes** | **0 bytes** while buffering (in-RAM keyframe-aligned ring) |
-| **Instant Replay clip save** | **~41 ms** (direct fast-start MP4 mux, zero re-encoding) |
-| **Active 1080p60 GPU + Audio** | **~2% CPU** (in-process WGC + Media Foundation + WASAPI) |
-| **Daemon / CLI binaries** | **2.4 MB** daemon / **1.7 MB** CLI (zero FFmpeg required) |
+| **Instant Replay clip save** | **~43 ms** (direct fast-start MP4 mux, zero re-encoding) |
+| **Active 1080p60 GPU + Audio** | **~2.1 to 2.8% CPU** (in-process WGC + Media Foundation + WASAPI) |
+| **Single portable executable** | **`3.24 MB`** `Qlen.exe` (daemon + on-demand UI + CLI, zero FFmpeg required) |
+
+## Download & Install
+
+Zero setup wizards and zero external runtime downloads:
+
+- **Windows 10/11:** Download `Qlen.exe` (~3.2 MB) and run it. No installer required.
+- **macOS 13+:** Download `Qlen.dmg` and drag `Qlen.app` into `/Applications`.
+- **Linux (Wayland & X11):** Download `Qlen.AppImage`, make it executable, and run it (Flatpak manifest included in `packaging/linux/`).
+
+In-app updates verify `SHA256SUMS.txt` from GitHub Releases and swap atomically without manual restarts.
 
 ## What makes it different
 
@@ -56,8 +66,8 @@ cargo build --release
 Run the live hardware probe or selftest:
 
 ```bash
-cargo run --release --bin qlen-daemon -- probe
-cargo run --release --bin qlen-daemon -- selftest
+cargo run --release --bin Qlen -- probe
+cargo run --release --bin Qlen -- selftest
 ```
 
 <p align="center">

@@ -1697,6 +1697,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "qlen-app"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "qlen-core",
+ "qlen-daemon",
+ "serde_json",
+ "tao",
+ "tracing-subscriber",
+ "winresource",
+ "wry",
+]
+
+[[package]]
 name = "qlen-audio"
 version = "0.1.0"
 dependencies = [

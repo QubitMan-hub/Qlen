@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Qlen</string>
+    <key>CFBundleExecutable</key>
+    <string>Qlen</string>
+    <key>CFBundleIconFile</key>
+    <string>Qlen.icns</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.qubitman.qlen</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Qlen</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>__QLEN_VERSION__</string>
+    <key>CFBundleVersion</key>
+    <string>__QLEN_VERSION__</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Qlen captures your screen or selected window directly on the GPU for ultra-lightweight recording and Instant Replay.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Qlen optionally records your microphone on an isolated audio track.</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>GPL-3.0-only</string>
+</dict>
+</plist>

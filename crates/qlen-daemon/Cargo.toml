@@ -13,7 +13,7 @@ name = "qlen-daemon"
 path = "src/main.rs"
 
 [[bin]]
-name = "qlen"
+name = "qlen-cli"
 path = "src/bin/qlen.rs"
 
 [dependencies]

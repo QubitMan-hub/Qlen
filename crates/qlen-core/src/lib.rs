@@ -8,6 +8,7 @@ pub mod packet;
 pub mod ring;
 pub mod sidecar;
 pub mod state;
+pub mod updater;
 
 pub use clock::{FakeClock, MonotonicClock, SystemMonotonicClock};
 pub use codec::{
@@ -31,3 +32,10 @@ pub use sidecar::{
     CURRENT_SIDECAR_VERSION,
 };
 pub use state::{ActiveSessionGuard, ActiveSessionRegistry, RecorderState, StateMachine};
+pub use updater::{
+    atomic_swap_binary_with_rollback, check_github_release, cleanup_stale_old_binary,
+    download_verify_and_apply_update, evaluate_release, expected_asset_name, is_newer_version,
+    lookup_sha256_in_manifest, parse_semver, sha256_file_hex, sha256_hex, verify_sha256_file,
+    AppliedUpdateReport, GitHubRelease, ReleaseAsset, Sha256, UpdateCheckReport, UpdateError,
+    UpdateResult, DEFAULT_GITHUB_REPO, SHA256SUMS_ASSET_NAME,
+};

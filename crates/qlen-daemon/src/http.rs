@@ -11,8 +11,9 @@ use parking_lot::Mutex;
 use qlen_audio::default_backend as default_audio_backend;
 use qlen_capture::default_backend as default_capture_backend;
 use qlen_core::{
-    save_config_atomic, sidecar_path_for_clip, AppConfig, CaptureModeKind, ClipSidecar, MarkerKind,
-    TimelineMarker, VideoCodec,
+    check_github_release, download_verify_and_apply_update, save_config_atomic,
+    sidecar_path_for_clip, AppConfig, CaptureModeKind, ClipSidecar, MarkerKind, TimelineMarker,
+    VideoCodec, DEFAULT_GITHUB_REPO,
 };
 use qlen_encode::default_backend as default_encode_backend;
 use qlen_export::{
@@ -87,7 +88,6 @@ impl LoopbackHttpServer {
         let _ = fs::create_dir_all(&clips_dir);
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
-        listener.set_nonblocking(true)?;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_c = Arc::clone(&stop_flag);
@@ -98,21 +98,25 @@ impl LoopbackHttpServer {
             config,
         });
 
+        // True event-driven blocking accept() -> 0 wakeups/sec and 0.000% CPU while idle.
         let worker = thread::Builder::new()
             .name("qlen-http".into())
             .spawn(move || {
-                while !stop_c.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
+                for incoming in listener.incoming() {
+                    if stop_c.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match incoming {
+                        Ok(stream) => {
                             let st = Arc::clone(&state);
                             thread::spawn(move || {
                                 let _ = handle_http_client(stream, &st);
                             });
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(20));
-                        }
                         Err(e) => {
+                            if stop_c.load(Ordering::Acquire) {
+                                break;
+                            }
                             warn!(error = %e, "HTTP accept error");
                             thread::sleep(Duration::from_millis(50));
                         }
@@ -128,7 +132,12 @@ impl LoopbackHttpServer {
     }
 
     pub fn stop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
+        self.stop_flag.store(true, Ordering::Release);
+        // Unblock blocking accept() immediately via loopback wake connection.
+        let _ = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], self.port)),
+            Duration::from_millis(100),
+        );
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
@@ -258,6 +267,51 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                 &mut stream,
                 400,
                 &serde_json::json!({ "error": format!("invalid config JSON: {e}") }),
+            ),
+        },
+        ("GET", "/api/update/check") => {
+            match check_github_release(DEFAULT_GITHUB_REPO, env!("CARGO_PKG_VERSION")) {
+                Ok(report) => write_json_response(&mut stream, 200, &report),
+                Err(e) => write_json_response(
+                    &mut stream,
+                    200,
+                    &serde_json::json!({
+                        "current_version": env!("CARGO_PKG_VERSION"),
+                        "latest_version": env!("CARGO_PKG_VERSION"),
+                        "update_available": false,
+                        "error": e.to_string(),
+                    }),
+                ),
+            }
+        }
+        ("POST", "/api/update/apply") => match std::env::current_exe() {
+            Ok(exe) => match download_verify_and_apply_update(
+                DEFAULT_GITHUB_REPO,
+                env!("CARGO_PKG_VERSION"),
+                &exe,
+                &[],
+            ) {
+                Ok(report) => {
+                    let res = write_json_response(&mut stream, 200, &report);
+                    if report.relaunched {
+                        // Exit old process cleanly after the new binary is running.
+                        thread::spawn(|| {
+                            thread::sleep(Duration::from_millis(350));
+                            std::process::exit(0);
+                        });
+                    }
+                    res
+                }
+                Err(e) => write_json_response(
+                    &mut stream,
+                    500,
+                    &serde_json::json!({ "error": e.to_string() }),
+                ),
+            },
+            Err(e) => write_json_response(
+                &mut stream,
+                500,
+                &serde_json::json!({ "error": format!("cannot locate current executable: {e}") }),
             ),
         },
         ("GET", "/api/probe") => {

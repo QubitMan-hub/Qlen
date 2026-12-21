@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=Qlen
+GenericName=Screen & Game Recorder
+Comment=Ultra-lightweight zero-copy screen and game recorder with Instant Replay
+Exec=Qlen
+Icon=com.qubitman.Qlen
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+Keywords=screen;recorder;replay;clip;capture;gaming;
+StartupWMClass=Qlen
+Actions=OpenLibrary;OpenSettings;
+
+[Desktop Action OpenLibrary]
+Name=Open Clip Library
+Exec=Qlen --ui
+
+[Desktop Action OpenSettings]
+Name=Settings
+Exec=Qlen --settings

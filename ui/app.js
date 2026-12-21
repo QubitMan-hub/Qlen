@@ -644,6 +644,53 @@
     saveConfig();
   });
 
+  // In-app SHA-256 verified GitHub Releases auto-updater
+  const checkUpdateBtn = $('check-update-btn');
+  const applyUpdateBtn = $('apply-update-btn');
+  if (checkUpdateBtn) {
+    checkUpdateBtn.addEventListener('click', async () => {
+      const desc = $('update-status-desc');
+      checkUpdateBtn.disabled = true;
+      desc.textContent = 'Checking GitHub Releases...';
+      try {
+        const res = await apiFetch('/api/update/check');
+        $('update-version-label').textContent = `Qlen v${res.current_version || '0.1.0'}`;
+        if (res.error) {
+          desc.textContent = `Update check unavailable: ${res.error}`;
+          applyUpdateBtn.classList.add('hidden');
+        } else if (res.update_available) {
+          desc.textContent = `Version ${res.latest_version} available. ${res.notes_summary || ''}`;
+          applyUpdateBtn.classList.remove('hidden');
+          showToast(`Qlen v${res.latest_version} is available.`);
+        } else {
+          desc.textContent = `You are up to date (v${res.current_version}).`;
+          applyUpdateBtn.classList.add('hidden');
+          showToast('Qlen is up to date.');
+        }
+      } catch (err) {
+        desc.textContent = `Update check failed: ${err.message}`;
+      } finally {
+        checkUpdateBtn.disabled = false;
+      }
+    });
+  }
+  if (applyUpdateBtn) {
+    applyUpdateBtn.addEventListener('click', async () => {
+      const desc = $('update-status-desc');
+      applyUpdateBtn.disabled = true;
+      desc.textContent = 'Downloading and verifying SHA-256 checksum...';
+      try {
+        const res = await apiFetch('/api/update/apply', { method: 'POST' });
+        desc.textContent = res.note || 'Update installed.';
+        showToast(res.note || 'Update installed.');
+      } catch (err) {
+        desc.textContent = `Update failed: ${err.message}`;
+        showToast(`Update failed: ${err.message}`);
+        applyUpdateBtn.disabled = false;
+      }
+    });
+  }
+
   renderMixer();
   switchView(state.view);
   loadLibrary();

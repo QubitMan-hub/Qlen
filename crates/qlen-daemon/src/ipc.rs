@@ -4,7 +4,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -100,6 +100,7 @@ pub struct DaemonRuntime {
     markers: Mutex<Vec<TimelineMarker>>,
     repaired_on_startup: Mutex<u32>,
     shutdown_flag: AtomicBool,
+    wake_port: AtomicU16,
 }
 
 impl DaemonRuntime {
@@ -113,7 +114,12 @@ impl DaemonRuntime {
             markers: Mutex::new(Vec::new()),
             repaired_on_startup: Mutex::new(0),
             shutdown_flag: AtomicBool::new(false),
+            wake_port: AtomicU16::new(0),
         }
+    }
+
+    pub fn set_wake_port(&self, port: u16) {
+        self.wake_port.store(port, Ordering::Release);
     }
 
     /// Scans `dir` on daemon startup for any unfinalized `.mp4` files outside `active_sessions`
@@ -276,6 +282,13 @@ impl DaemonRuntime {
             },
             IpcCommand::Shutdown => {
                 self.shutdown_flag.store(true, Ordering::SeqCst);
+                let port = self.wake_port.load(Ordering::Acquire);
+                if port > 0 {
+                    let _ = TcpStream::connect_timeout(
+                        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                        Duration::from_millis(100),
+                    );
+                }
                 IpcResponse::ok("shutting down", None)
             }
         }
@@ -332,6 +345,7 @@ impl IpcServer {
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
+        runtime.set_wake_port(port);
         let endpoint = DaemonEndpointInfo {
             port,
             http_port,
@@ -350,16 +364,22 @@ impl IpcServer {
     }
 
     pub fn run_until_shutdown(self) -> std::io::Result<()> {
-        self.listener.set_nonblocking(true)?;
-        while !self.runtime.should_shutdown() {
-            match self.listener.accept() {
-                Ok((stream, _peer)) => {
+        // True event-driven blocking accept() -> 0 wakeups/sec and 0.000% CPU while idle.
+        for incoming in self.listener.incoming() {
+            if self.runtime.should_shutdown() {
+                break;
+            }
+            match incoming {
+                Ok(stream) => {
                     let _ = self.handle_connection(stream);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(15));
+                    if self.runtime.should_shutdown() {
+                        break;
+                    }
                 }
                 Err(err) => {
+                    if self.runtime.should_shutdown() {
+                        break;
+                    }
                     warn!(error = %err, "IPC accept error");
                     std::thread::sleep(Duration::from_millis(50));
                 }
