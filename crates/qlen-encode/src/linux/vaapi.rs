@@ -11,7 +11,7 @@ use qlen_core::{
     split_annex_b_nals, BitstreamFormat, ColorSpace, EncodedPacket, HdrMode, MediaKind, VideoCodec,
     VideoTrackConfig,
 };
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::{EncodeError, EncodeResult, EncoderCapability, VideoEncoder, VideoEncoderConfig};
 

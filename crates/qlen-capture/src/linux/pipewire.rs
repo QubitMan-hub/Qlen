@@ -928,12 +928,12 @@ mod tests {
         let enum_pod = build_video_enum_format_pod();
         assert_eq!(enum_pod[1], SPA_TYPE_OBJECT);
         assert_eq!(enum_pod[0] as usize, (enum_pod.len() - 2) * 4);
-        assert!(enum_pod.len() % 2 == 0);
+        assert!(enum_pod.len().is_multiple_of(2));
 
         let buf_pod = build_video_buffers_param_pod(1920, 1080, SPA_VIDEO_FORMAT_BGRX);
         assert_eq!(buf_pod[1], SPA_TYPE_OBJECT);
         assert_eq!(buf_pod[3], SPA_PARAM_BUFFERS);
         assert_eq!(buf_pod[0] as usize, (buf_pod.len() - 2) * 4);
-        assert!(buf_pod.len() % 2 == 0);
+        assert!(buf_pod.len().is_multiple_of(2));
     }
 }
