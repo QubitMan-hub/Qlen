@@ -11,7 +11,7 @@
     <key>CFBundleIconFile</key>
     <string>Qlen.icns</string>
     <key>CFBundleIdentifier</key>
-    <string>com.qubitman.qlen</string>
+    <string>com.qubitman.Qlen</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>

@@ -548,6 +548,32 @@ where
     Ok(())
 }
 
+/// Resolves the actual binary path to swap during an atomic self-update.
+///
+/// When running inside a Linux AppImage, `std::env::current_exe()` points inside the read-only
+/// `/tmp/.mount_*` FUSE mount; `$APPIMAGE` holds the real writable `.AppImage` file on disk.
+pub fn resolve_update_swap_target(
+    current_exe: &Path,
+    asset_name: &str,
+    appimage_env: Option<&str>,
+) -> PathBuf {
+    if asset_name.ends_with(".AppImage") {
+        if let Some(ai) = appimage_env.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(ai);
+        }
+    }
+    current_exe.to_path_buf()
+}
+
+/// Resolves the staging directory for a downloaded macOS `.dmg` installer (`~/Downloads`, never
+/// inside `Qlen.app/Contents/MacOS/`).
+pub fn resolve_macos_dmg_staging_dir(home_env: Option<&str>) -> PathBuf {
+    if let Some(home) = home_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(home).join("Downloads");
+    }
+    std::env::temp_dir()
+}
+
 /// Downloads, SHA-256 verifies, and applies the latest release update for the running binary.
 pub fn download_verify_and_apply_update(
     repo: &str,
@@ -595,8 +621,26 @@ pub fn download_verify_and_apply_update(
     let expected_sha = lookup_sha256_in_manifest(&manifest_text, &asset_name)
         .ok_or_else(|| UpdateError::MissingDigest(asset_name.clone()))?;
 
-    let parent_dir = current_exe.parent().unwrap_or_else(|| Path::new("."));
-    let staged_path = parent_dir.join(format!("{asset_name}.qlen-update.tmp"));
+    // Portable single-executable self-update (Windows `Qlen.exe` & Linux `.AppImage`).
+    let can_in_place_swap = cfg!(target_os = "windows") || asset_name.ends_with(".AppImage");
+    let appimage_env = std::env::var("APPIMAGE").ok();
+    let swap_target = resolve_update_swap_target(current_exe, &asset_name, appimage_env.as_deref());
+
+    let stage_dir = if can_in_place_swap {
+        swap_target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    } else {
+        // macOS `.dmg`: stage directly inside `~/Downloads` (never inside `Qlen.app/Contents/MacOS/`).
+        let home = std::env::var("HOME").ok();
+        let downloads = resolve_macos_dmg_staging_dir(home.as_deref());
+        let _ = fs::create_dir_all(&downloads);
+        downloads
+    };
+
+    let staged_path = stage_dir.join(format!("{asset_name}.qlen-update.tmp"));
     let _ = fs::remove_file(&staged_path);
 
     https_download_to_path(&asset_url, &staged_path)?;
@@ -608,12 +652,9 @@ pub fn download_verify_and_apply_update(
         }
     };
 
-    // Portable single-executable self-update (Windows `Qlen.exe` & Linux `.AppImage`).
-    let can_in_place_swap = cfg!(target_os = "windows") || asset_name.ends_with(".AppImage");
-
     if can_in_place_swap {
         let relaunch_owned: Vec<String> = relaunch_args.iter().map(|s| (*s).to_string()).collect();
-        atomic_swap_binary_with_rollback(current_exe, &staged_path, |new_exe| {
+        atomic_swap_binary_with_rollback(&swap_target, &staged_path, |new_exe| {
             let mut cmd = Command::new(new_exe);
             cmd.args(&relaunch_owned);
             cmd.spawn()
@@ -624,14 +665,17 @@ pub fn download_verify_and_apply_update(
             previous_version: current_version.to_string(),
             new_version: report.latest_version,
             verified_sha256: verified_sha,
-            installed_path: current_exe.display().to_string(),
+            installed_path: swap_target.display().to_string(),
             relaunched: true,
             note: "Verified SHA-256 and swapped binary atomically; relaunched updated Qlen.".into(),
         })
     } else {
-        // macOS `.dmg`: stage verified image cleanly in Downloads and open it for 1-drag replace.
-        let final_dmg = parent_dir.join(&asset_name);
-        let _ = fs::rename(&staged_path, &final_dmg);
+        // macOS `.dmg`: stage verified image cleanly in ~/Downloads and open it for 1-drag replace.
+        let final_dmg = stage_dir.join(&asset_name);
+        if final_dmg.exists() {
+            let _ = fs::remove_file(&final_dmg);
+        }
+        fs::rename(&staged_path, &final_dmg)?;
         #[cfg(target_os = "macos")]
         {
             let _ = Command::new("open").arg(&final_dmg).spawn();
@@ -642,7 +686,10 @@ pub fn download_verify_and_apply_update(
             verified_sha256: verified_sha,
             installed_path: final_dmg.display().to_string(),
             relaunched: false,
-            note: "Verified SHA-256 and opened the new Qlen.dmg installer.".into(),
+            note: format!(
+                "Verified SHA-256 and opened {} in Finder.",
+                final_dmg.display()
+            ),
         })
     }
 }
@@ -896,5 +943,20 @@ mod tests {
             mac.asset_name.as_deref(),
             Some("Qlen-0.2.0-macos-arm64.dmg")
         );
+    }
+
+    #[test]
+    fn resolves_appimage_swap_target_and_macos_downloads_dir() {
+        let fuse_exe = Path::new("/tmp/.mount_QlenABC/usr/bin/Qlen");
+        let real_appimage = "/home/user/Applications/Qlen-0.2.0-linux-x86_64.AppImage";
+        let resolved = resolve_update_swap_target(
+            fuse_exe,
+            "Qlen-0.2.0-linux-x86_64.AppImage",
+            Some(real_appimage),
+        );
+        assert_eq!(resolved, PathBuf::from(real_appimage));
+
+        let dmg_dir = resolve_macos_dmg_staging_dir(Some("/Users/alex"));
+        assert_eq!(dmg_dir, PathBuf::from("/Users/alex").join("Downloads"));
     }
 }

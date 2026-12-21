@@ -128,6 +128,9 @@ pub struct AppConfig {
     pub retention_max_gb: u32,
     #[serde(default)]
     pub launch_at_startup: bool,
+    /// Persisted Linux Wayland `xdg-desktop-portal` ScreenCast restore token (`persist_mode = 2`).
+    #[serde(default)]
+    pub portal_restore_token: Option<String>,
     pub audio: AudioConfig,
     pub hotkeys: HotkeyConfig,
 }
@@ -151,6 +154,7 @@ impl Default for AppConfig {
             output_dir: None,
             retention_max_gb: 50,
             launch_at_startup: false,
+            portal_restore_token: None,
             audio: AudioConfig::default(),
             hotkeys: HotkeyConfig::default(),
         }
@@ -175,11 +179,23 @@ pub fn default_config_dir() -> PathBuf {
                 .join("Qlen");
         }
     }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+    resolve_unix_config_dir(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .as_deref(),
+    )
+}
+
+/// Resolves the Linux/Unix config directory honoring `$XDG_CONFIG_HOME/qlen` before `$HOME/.config/qlen`.
+pub fn resolve_unix_config_dir(
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    if let Some(xdg) = xdg_config_home.filter(|s| !s.is_empty()) {
         return PathBuf::from(xdg).join("qlen");
     }
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+    home.filter(|s| !s.is_empty())
         .map(|h| PathBuf::from(h).join(".config").join("qlen"))
         .unwrap_or_else(|| std::env::temp_dir().join("qlen"))
 }
@@ -390,5 +406,20 @@ mod tests {
         // Subsequent load must succeed cleanly.
         let second = load_or_init_config(&path).expect("reload");
         assert!(matches!(second, ConfigLoadOutcome::Loaded(_)));
+    }
+
+    #[test]
+    fn honors_xdg_config_home_before_home_dot_config() {
+        let xdg = resolve_unix_config_dir(
+            Some(std::ffi::OsStr::new("/custom/xdg")),
+            Some(std::ffi::OsStr::new("/home/alex")),
+        );
+        assert_eq!(xdg, PathBuf::from("/custom/xdg").join("qlen"));
+
+        let fallback = resolve_unix_config_dir(None, Some(std::ffi::OsStr::new("/home/alex")));
+        assert_eq!(
+            fallback,
+            PathBuf::from("/home/alex").join(".config").join("qlen")
+        );
     }
 }

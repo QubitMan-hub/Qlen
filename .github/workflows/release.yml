@@ -59,11 +59,13 @@ jobs:
           path: dist/*
 
   build-macos:
-    name: Package macOS (Qlen.dmg)
+    name: Package macOS (Qlen.dmg arm64 + x86_64)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Determine release version
         id: ver
@@ -74,24 +76,37 @@ jobs:
             V="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           fi
           echo "version=$V" >> "$GITHUB_OUTPUT"
-      - name: Build release Qlen binary
-        run: cargo build --release --bin Qlen
-      - name: Smoke test Qlen binary
+      - name: Build release Qlen binaries (arm64 + x86_64)
         run: |
-          ./target/release/Qlen --smoke
-          ./target/release/Qlen selftest
-      - name: Build Qlen.dmg
+          cargo build --release --target aarch64-apple-darwin --bin Qlen
+          cargo build --release --target x86_64-apple-darwin --bin Qlen
+      - name: Smoke test Qlen arm64 binary
+        run: |
+          ./target/aarch64-apple-darwin/release/Qlen --smoke
+          ./target/aarch64-apple-darwin/release/Qlen selftest
+      - name: Build Qlen.dmg (arm64 & x86_64 matching updater.rs)
         run: |
           chmod +x packaging/macos/build_dmg.sh
-          ./packaging/macos/build_dmg.sh target/release/Qlen "${{ steps.ver.outputs.version }}" arm64 dist
+          ./packaging/macos/build_dmg.sh target/aarch64-apple-darwin/release/Qlen "${{ steps.ver.outputs.version }}" arm64 dist
+          ./packaging/macos/build_dmg.sh target/x86_64-apple-darwin/release/Qlen "${{ steps.ver.outputs.version }}" x86_64 dist
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos
           path: dist/*.dmg
 
   build-linux:
-    name: Package Linux (Qlen.AppImage)
-    runs-on: ubuntu-latest
+    name: Package Linux (${{ matrix.arch }} Qlen.AppImage)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            appimagetool_sha256: "46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1"
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            appimagetool_sha256: "04f45ea45b5aa07bb2b071aed9dbf7a5185d3953b11b47358c1311f11ea94a96"
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux WebView & packaging tools
@@ -116,25 +131,26 @@ jobs:
           ./target/release/Qlen --smoke
           ./target/release/Qlen selftest
           ./target/release/qlen-kms-helper --probe
-      - name: Download appimagetool & build Qlen.AppImage
+      - name: Download SHA-256 pinned appimagetool 1.9.0 & build Qlen.AppImage
         run: |
           curl --proto =https --tlsv1.2 -fsSL \
-            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
+            "https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-${{ matrix.arch }}.AppImage" \
             -o /tmp/appimagetool
+          echo "${{ matrix.appimagetool_sha256 }}  /tmp/appimagetool" | sha256sum -c -
           chmod +x /tmp/appimagetool
           chmod +x packaging/linux/build_appimage.sh
           APPIMAGETOOL=/tmp/appimagetool ./packaging/linux/build_appimage.sh \
             target/release/Qlen \
             target/release/qlen-kms-helper \
             "${{ steps.ver.outputs.version }}" \
-            x86_64 \
+            "${{ matrix.arch }}" \
             dist
-          tar -czf "dist/Qlen-${{ steps.ver.outputs.version }}-linux-x86_64.tar.gz" \
+          tar -czf "dist/Qlen-${{ steps.ver.outputs.version }}-linux-${{ matrix.arch }}.tar.gz" \
             -C target/release Qlen qlen-kms-helper
           rm -rf dist/Qlen.AppDir
       - uses: actions/upload-artifact@v4
         with:
-          name: release-linux
+          name: release-linux-${{ matrix.arch }}
           path: |
             dist/*.AppImage
             dist/*.tar.gz

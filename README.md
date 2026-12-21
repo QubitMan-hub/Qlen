@@ -5,50 +5,52 @@
 <p align="center">
   <a href="https://github.com/QubitMan-hub/Qlen/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/QubitMan-hub/Qlen/ci.yml?branch=main&style=flat-square&label=CI&color=22C55E&labelColor=111318" alt="CI status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-F4F4F5?style=flat-square&labelColor=111318" alt="GPL-3.0 License"></a>
-  <img src="https://img.shields.io/badge/v0.1.0-Windows%2010%2F11-22C55E?style=flat-square&labelColor=111318" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/Windows%2010%2F11-Live%20Verified-22C55E?style=flat-square&labelColor=111318" alt="Windows Live Verified">
+  <img src="https://img.shields.io/badge/macOS%2013%2B%20%7C%20Linux-v0.2%20CI%20Tested-F59E0B?style=flat-square&labelColor=111318" alt="macOS and Linux v0.2">
   <img src="https://img.shields.io/badge/built%20with-Rust-FF3B30?style=flat-square&labelColor=111318" alt="Built with Rust">
 </p>
 
 <p align="center">
-  <sub><b>v0.1.0 (Windows 10/11 Focus; macOS &amp; Linux in progress for v0.2)</b> &middot; <a href="https://github.com/QubitMan-hub/Qlen/releases">Releases</a> &middot; <a href="docs/DESIGN.md">Design System</a> &middot; Dropping a &#9733; Star helps a lot!</sub>
+  <sub><b>Cross-Platform Native Rust Recorder</b> &middot; <a href="https://github.com/QubitMan-hub/Qlen/releases">Releases</a> &middot; <a href="docs/DESIGN.md">Design System</a> &middot; Dropping a &#9733; Star helps a lot!</sub>
 </p>
 
-Got tired of screen recorders tanking FPS, chewing through SSD writes, or hiding simple clipping behind Electron bloat, ads, and forced accounts, so I built **Qlen**. It sits quietly in your Windows system tray at **0.00% idle CPU** and **~2.8 MB private RAM** until you hit **Alt+F9** to record or **Alt+F10** to save the last 2 minutes straight from RAM in **~43 ms**.
+Got tired of screen recorders tanking FPS, chewing through SSD writes, or hiding simple clipping behind Electron bloat, ads, and forced accounts, so I built **Qlen**. It sits quietly in your system tray at **0.00% idle CPU** and **~2.7 MB private RAM** until you hit **Alt+F9** to record or **Alt+F10** to save the last 2 minutes straight from RAM.
 
 ## Platform Status
 
-| Platform | Target | Status |
+| Platform | Verification | Native Pipeline |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64)** | **v0.1.0** | Live zero-copy WGC capture, Media Foundation NVENC/QSV/AMF encode, WASAPI multi-track audio, crash-safe fMP4, RAM replay ring, single portable `Qlen.exe` |
-| **macOS 13+** | **v0.2 (In Progress)** | CoreGraphics/VideoToolbox/CoreAudio foundation and `.dmg` packaging scaffold in repo; full live `ScreenCaptureKit` capture, menu bar tray, and global hotkeys planned for v0.2 |
-| **Linux (Wayland / X11)** | **v0.2 (In Progress)** | DRM/VA-API/PipeWire probe, `qlen-kms-helper` scaffold, and AppImage/Flatpak packaging in repo; full live PipeWire DMA-BUF capture and portal shortcuts planned for v0.2 |
+| **Windows 10 / 11 (x64)** | **Live Hardware Verified** | Zero-copy WGC `ID3D11Texture2D` -> Media Foundation NVENC/QSV/AMF, WASAPI multi-track audio, crash-safe fMP4, Win32 tray + capture-excluded HUD, single portable `Qlen.exe` |
+| **macOS 13+ (arm64 / x86_64)** | **v0.2 Compiled & CI-Tested** *(awaiting physical Mac hardware sign-off)* | Native `ScreenCaptureKit` zero-copy `IOSurface` + driver-free system/app audio, `VideoToolbox` H.264/HEVC 10-bit/AV1, CoreAudio mic + `AudioToolbox` AAC-LC, `NSStatusItem` menu bar, `NSWindowSharingNone` HUD, Carbon hotkeys, `NSPasteboard`, `Qlen.dmg` |
+| **Linux (Wayland & X11)** | **v0.2 Compiled & CI-Tested** *(awaiting physical Linux desktop hardware sign-off)* | `xdg-desktop-portal` ScreenCast (persisted `restore_token`) + PipeWire DMA-BUF + X11 fallback, VA-API/NVENC hardware encode, PipeWire audio + AAC-LC, zero-GTK D-Bus `StatusNotifierItem` tray, portal `GlobalShortcuts` + X11 `XGrabKey`, `qlen-kms-helper` DRM/KMS DMA-BUF export, `Qlen.AppImage` & Flatpak |
 
-## Measured Footprint (Windows 11, 1080p60 Live)
+## Measured Footprint (Windows 11, 1080p60 Live Hardware)
 
 | Metric | Measured Result |
 | :--- | :--- |
 | **Idle tray daemon CPU** | **`0.000%`** (event-driven blocking sockets, zero polling wakeups) |
-| **Idle tray daemon RAM** | **`2.8 MB`** private (`9.9 MB` pre-tray / `14.7 MB` tray working set) |
-| **UI window RAM when closed** | **`0 MB`** (on-demand Edge WebView2 child process exits completely on close) |
+| **Idle tray daemon RAM** | **`2.69 MB`** private (`15.07 MB` working set) |
+| **UI window RAM when closed** | **`0 MB`** (on-demand OS WebView child process exits completely on close) |
 | **Replay buffer SSD writes** | **`0 bytes`** while buffering (in-RAM keyframe-aligned ring) |
-| **Instant Replay clip save** | **`~43 ms`** (direct fast-start MP4 mux, zero re-encoding) |
-| **Active 1080p60 GPU + Audio** | **`~2.1 to 2.9%` CPU** (in-process WGC + Media Foundation + WASAPI) |
-| **Single portable executable** | **`~3.3 MB`** `Qlen.exe` (daemon + on-demand UI + CLI, zero FFmpeg required to record or trim) |
+| **Instant Replay clip save** | **`<100 ms`** core mux (`~180 ms` full CLI round-trip for 10s 1080p60 MP4) |
+| **Active 1080p60 GPU + Dual Audio** | **`~2.3%` CPU** (in-process WGC + Intel QSV H.264 + dual WASAPI 48 kHz AAC) |
+| **Single portable executable** | **`3.53 MB`** `Qlen.exe` (daemon + on-demand UI + CLI, zero FFmpeg required to record or trim) |
 
 ## What Makes It Different
 
-- **True zero-copy GPU capture:** Keeps frames in VRAM from Windows Graphics Capture to hardware NVENC / Quick Sync / AMF encoding with zero CPU pixel readback.
-- **In-RAM replay buffer + crash-safe fMP4:** Continuous Instant Replay without burning SSD lifespan, plus fragmented MP4 recording with automatic in-place startup repair if your PC crashes or loses power.
-- **Per-app isolated audio + clean mic:** Captures system/game loopback and optional microphone on separate exact-sync 48 kHz AAC-LC tracks, with Bluetooth A2DP protection, XLR auto-centering, adaptive noise gate, and optional pure-Rust `nnnoiseless` (RNNoise) cleanup.
-- **10-second share loop:** Pure-Rust streaming lossless trim (supports both MP4 and fMP4), 1-click Discord `10 MB` / `50 MB` clipboard copy (`Ctrl+V`), 9:16 vertical crop, GIF loops, and YouTube upload with auto `0:00` chapters from `Alt+M` markers.
-- **10-bit HDR support:** Records native HDR10 masters or tone-maps to Rec.709 SDR on the GPU without washed-out colors.
+- **True zero-copy GPU capture:** Keeps frames in VRAM from compositor capture (`WGC` / `ScreenCaptureKit` / `PipeWire DMA-BUF`) directly to hardware encoding (`NVENC` / `Quick Sync` / `AMF` / `VideoToolbox` / `VA-API`).
+- **In-RAM replay buffer + crash-safe fMP4:** Continuous Instant Replay without burning SSD lifespan, plus fragmented MP4 recording with automatic in-place startup repair if your machine crashes or loses power (never touches finalized Fast-Start MP4s).
+- **Per-app isolated audio + clean mic:** Captures system/app loopback and optional microphone on separate exact-sync 48 kHz AAC-LC tracks, with Bluetooth A2DP protection, XLR auto-centering, adaptive noise gate, and optional pure-Rust `nnnoiseless` (RNNoise) cleanup.
+- **10-second share loop:** Pure-Rust streaming lossless trim (supports both MP4 and fMP4), 1-click Discord `10 MB` / `50 MB` file clipboard copy (`Ctrl+V` / `Cmd+V`), 9:16 vertical crop, GIF loops, and YouTube upload with auto `0:00` chapters from `Alt+M` markers.
+- **10-bit HDR support:** Records native HDR10 masters or tone-maps to Rec.709 SDR without washed-out colors.
 - **Zero bloat policy:** No Electron, no background browser, no accounts, no cloud lock-in, no telemetry, no watermarks.
 
-## Download & Install (Windows v0.1.0)
+## Download & Install
 
-1. Download **`Qlen.exe`** (~3.3 MB) from [Releases](https://github.com/QubitMan-hub/Qlen/releases) and double-click it (zero installer wizard, zero external runtime setup).
-2. Config is stored cleanly in `%APPDATA%\Qlen\config.json` and WebView2 cache in `%LOCALAPPDATA%\Qlen\WebView2` (never leaves stray files next to `Qlen.exe`).
-3. In-app updates verify `SHA256SUMS.txt` over TLS 1.2+ from GitHub Releases and swap atomically with automatic rollback.
+- **Windows:** Download **`Qlen.exe`** (~3.5 MB) from [Releases](https://github.com/QubitMan-hub/Qlen/releases) and double-click it (zero installer wizard). Config lives in `%APPDATA%\Qlen\config.json` and WebView2 cache in `%LOCALAPPDATA%\Qlen\WebView2`.
+- **macOS:** Download **`Qlen-<version>-macos-arm64.dmg`** (Apple Silicon) or **`x86_64.dmg`** (Intel) and drag `Qlen.app` to Applications. Grant Screen & System Audio Recording when prompted.
+- **Linux:** Download **`Qlen-<version>-linux-x86_64.AppImage`** (or `aarch64.AppImage`), mark executable (`chmod +x`), and run. Config respects `$XDG_CONFIG_HOME/qlen/config.json`.
+- **Verified self-updates:** In-app updates verify `SHA256SUMS.txt` over TLS 1.2+ from GitHub Releases and swap `Qlen.exe` / `$APPIMAGE` atomically with rollback (or stage `.dmg` into `~/Downloads` on macOS).
 
 ## Hotkeys
 
@@ -60,7 +62,7 @@ Got tired of screen recorders tanking FPS, chewing through SSD writes, or hiding
 
 ## Build From Source
 
-Requires [Rust stable](https://rustup.rs/) (Windows 10/11 for live v0.1.0 recording; workspace builds and tests cleanly on Windows, macOS, and Linux).
+Requires [Rust stable](https://rustup.rs/) (and `libwebkit2gtk-4.1-dev libgtk-3-dev` on Linux for the on-demand UI shell).
 
 ```bash
 git clone https://github.com/QubitMan-hub/Qlen.git

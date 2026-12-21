@@ -1,12 +1,14 @@
 id: com.qubitman.Qlen
-runtime: org.freedesktop.Platform
-runtime-version: '24.08'
-sdk: org.freedesktop.Sdk
+# org.gnome.Platform ships webkit2gtk-4.1 required by Qlen's on-demand OS WebView shell.
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
 command: Qlen
 finish-args:
   - --share=ipc
+  - --share=network
   - --socket=wayland
   - --socket=fallback-x11
   - --socket=pulseaudio
@@ -15,6 +17,9 @@ finish-args:
   - --filesystem=xdg-run/pipewire-0
   - --talk-name=org.freedesktop.portal.Desktop
   - --talk-name=org.freedesktop.portal.ScreenCast
+  - --talk-name=org.freedesktop.portal.GlobalShortcuts
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.kde.StatusNotifierWatcher
 modules:
   - name: qlen
     buildsystem: simple
@@ -23,6 +28,9 @@ modules:
       env:
         CARGO_HOME: /run/build/qlen/cargo
     build-commands:
+      # For offline Flathub builds, generate `cargo-sources.json` via:
+      #   flatpak-cargo-generator Cargo.lock -o packaging/linux/cargo-sources.json
+      # and append `cargo-sources.json` to `sources:` below, then pass `--offline` here.
       - cargo build --release --bin Qlen --bin qlen-kms-helper
       - install -Dm755 target/release/Qlen /app/bin/Qlen
       - install -Dm755 target/release/qlen-kms-helper /app/bin/qlen-kms-helper
@@ -34,3 +42,4 @@ modules:
     sources:
       - type: dir
         path: ../..
+      # - cargo-sources.json  # Uncomment after running flatpak-cargo-generator for offline Flathub builds

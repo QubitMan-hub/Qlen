@@ -16,9 +16,9 @@ pub use codec::{
 };
 pub use config::{
     atomic_write_bytes, atomic_write_json, default_clips_dir, default_config_dir,
-    default_config_path, default_local_data_dir, load_or_init_config, save_config_atomic,
-    AppConfig, AudioConfig, CaptureTargetConfig, ConfigLoadOutcome, HotkeyConfig, MicInputMode,
-    ReplayStorageMode, CURRENT_CONFIG_VERSION,
+    default_config_path, default_local_data_dir, load_or_init_config, resolve_unix_config_dir,
+    save_config_atomic, AppConfig, AudioConfig, CaptureTargetConfig, ConfigLoadOutcome,
+    HotkeyConfig, MicInputMode, ReplayStorageMode, CURRENT_CONFIG_VERSION,
 };
 pub use error::{CoreError, CoreResult};
 pub use fmp4::{repair_fmp4_in_place, Fmp4RepairReport, Fmp4Writer};
@@ -36,7 +36,8 @@ pub use state::{ActiveSessionGuard, ActiveSessionRegistry, RecorderState, StateM
 pub use updater::{
     atomic_swap_binary_with_rollback, check_github_release, cleanup_stale_old_binary,
     download_verify_and_apply_update, evaluate_release, expected_asset_name, is_newer_version,
-    lookup_sha256_in_manifest, parse_semver, sha256_file_hex, sha256_hex, verify_sha256_file,
+    lookup_sha256_in_manifest, parse_semver, resolve_macos_dmg_staging_dir,
+    resolve_update_swap_target, sha256_file_hex, sha256_hex, verify_sha256_file,
     AppliedUpdateReport, GitHubRelease, ReleaseAsset, Sha256, UpdateCheckReport, UpdateError,
     UpdateResult, DEFAULT_GITHUB_REPO, SHA256SUMS_ASSET_NAME,
 };
