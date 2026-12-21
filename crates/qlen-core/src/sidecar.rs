@@ -72,9 +72,15 @@ pub struct ClipSidecar {
     pub codec: VideoCodec,
     pub capture_mode: CaptureModeKind,
     pub source_title: Option<String>,
+    #[serde(default = "default_audio_tracks")]
+    pub audio_tracks: u8,
     pub markers: Vec<TimelineMarker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_log: Option<Vec<CursorSample>>,
+}
+
+fn default_audio_tracks() -> u8 {
+    1
 }
 
 impl ClipSidecar {
@@ -103,6 +109,7 @@ impl ClipSidecar {
             codec,
             capture_mode,
             source_title,
+            audio_tracks: 1,
             markers: Vec::new(),
             cursor_log: None,
         }

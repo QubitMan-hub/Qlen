@@ -2,7 +2,7 @@ use bytes::Bytes;
 use qlen_capture::win::WinGpuFrame;
 use qlen_capture::{CapturedFrame, FrameSurface};
 use qlen_core::{
-    split_annex_b_nals, BitstreamFormat, ColorSpace, EncodedPacket, MediaKind, VideoCodec,
+    split_annex_b_nals, BitstreamFormat, ColorSpace, EncodedPacket, HdrMode, MediaKind, VideoCodec,
     VideoTrackConfig,
 };
 use tracing::{debug, warn};
@@ -19,7 +19,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFVideoFormat_P010, MFVideoInterlace_Progressive, MFT_MESSAGE_COMMAND_DRAIN,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_EVENT_FLAG_NONE,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
     MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
@@ -44,6 +44,7 @@ struct ActiveMftPipeline {
     output_buf_size: u32,
     pending_need_inputs: u32,
     is_async: bool,
+    using_10bit_p010: bool,
     input_stream_id: u32,
     output_stream_id: u32,
 }
@@ -369,6 +370,7 @@ impl WinMfVideoEncoder {
             output_buf_size,
             pending_need_inputs: 0,
             is_async,
+            using_10bit_p010,
             input_stream_id,
             output_stream_id,
         });
@@ -455,11 +457,18 @@ impl VideoEncoder for WinMfVideoEncoder {
             .as_mut()
             .ok_or_else(|| EncodeError::EncodeFailed("pipeline uninitialized".into()))?;
 
-        // 1. Convert BGRA8 / HDR RGBA16F -> NV12 strictly in GPU VRAM (0% CPU).
+        // 1. Convert BGRA8 / HDR RGBA16F -> NV12/P010 strictly in GPU VRAM (0% CPU).
+        // If PreserveHdr10 fell back to 8-bit NV12, force ToneMapSdr so HDR isn't washed out.
+        let effective_hdr_mode =
+            if self.config.hdr_mode == HdrMode::PreserveHdr10 && !pipe.using_10bit_p010 {
+                HdrMode::ToneMapSdr
+            } else {
+                self.config.hdr_mode
+            };
         let nv12_tex = pipe.converter.convert_to_nv12(
             &gpu_frame.texture,
             frame.color_space,
-            self.config.hdr_mode,
+            effective_hdr_mode,
             gpu_frame.crop_rect,
         )?;
 
@@ -481,32 +490,35 @@ impl VideoEncoder for WinMfVideoEncoder {
                 .as_ref()
                 .ok_or_else(|| EncodeError::EncodeFailed("missing event generator".into()))?;
 
-            // Wait until the MFT requests input, draining any output events that arrive first.
-            let mut safety = 0u32;
+            // Wait up to 150 ms for the MFT to request input (non-blocking poll prevents TDR deadlocks).
+            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
             while pipe.pending_need_inputs == 0 {
-                safety += 1;
-                if safety > 64 {
-                    warn!("Async MFT did not emit METransformNeedInput after 64 events");
-                    break;
-                }
-                let ev = unsafe {
-                    ev_gen
-                        .GetEvent(MF_EVENT_FLAG_NONE)
-                        .map_err(mf_err("GetEvent"))?
-                };
-                let ev_type = unsafe { ev.GetType().map_err(mf_err("Event::GetType"))? };
-                if ev_type == METransformNeedInput.0 as u32 {
-                    pipe.pending_need_inputs += 1;
-                } else if ev_type == METransformHaveOutput.0 as u32 {
-                    if let Some(pkt) = pull_mft_output(
-                        &pipe.transform,
-                        pipe.output_stream_id,
-                        pipe.mft_provides_samples,
-                        pipe.output_buf_size,
-                        codec,
-                        default_dur_us,
-                    )? {
-                        emitted.push(pkt);
+                match unsafe {
+                    ev_gen.GetEvent(windows::Win32::Media::MediaFoundation::MF_EVENT_FLAG_NO_WAIT)
+                } {
+                    Ok(ev) => {
+                        let ev_type = unsafe { ev.GetType().map_err(mf_err("Event::GetType"))? };
+                        if ev_type == METransformNeedInput.0 as u32 {
+                            pipe.pending_need_inputs += 1;
+                        } else if ev_type == METransformHaveOutput.0 as u32 {
+                            if let Some(pkt) = pull_mft_output(
+                                &pipe.transform,
+                                pipe.output_stream_id,
+                                pipe.mft_provides_samples,
+                                pipe.output_buf_size,
+                                codec,
+                                default_dur_us,
+                            )? {
+                                emitted.push(pkt);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        if std::time::Instant::now() >= wait_deadline {
+                            warn!("Async MFT GetEvent timed out after 150 ms; skipping frame to prevent deadlock");
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                 }
             }
@@ -603,9 +615,21 @@ impl VideoEncoder for WinMfVideoEncoder {
 
         if pipe.is_async {
             if let Some(ev_gen) = &pipe.event_gen {
-                for _ in 0..256 {
-                    let Ok(ev) = (unsafe { ev_gen.GetEvent(MF_EVENT_FLAG_NONE) }) else {
-                        break;
+                let flush_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(500);
+                for _ in 0..512 {
+                    let ev = match unsafe {
+                        ev_gen
+                            .GetEvent(windows::Win32::Media::MediaFoundation::MF_EVENT_FLAG_NO_WAIT)
+                    } {
+                        Ok(e) => e,
+                        Err(_) => {
+                            if std::time::Instant::now() >= flush_deadline {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                            continue;
+                        }
                     };
                     let Ok(ev_type) = (unsafe { ev.GetType() }) else {
                         break;

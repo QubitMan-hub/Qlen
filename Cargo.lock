@@ -1700,14 +1700,11 @@ dependencies = [
 name = "qlen-app"
 version = "0.1.0"
 dependencies = [
- "parking_lot",
  "qlen-core",
  "qlen-daemon",
- "serde_json",
- "tao",
+ "qlen-ui-shell",
  "tracing-subscriber",
  "winresource",
- "wry",
 ]
 
 [[package]]
@@ -1827,6 +1824,7 @@ dependencies = [
  "qlen-daemon",
  "serde_json",
  "tao",
+ "windows 0.61.3",
  "winresource",
  "wry",
 ]

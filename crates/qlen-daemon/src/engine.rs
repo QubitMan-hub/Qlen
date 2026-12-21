@@ -1,0 +1,1190 @@
+//! Live zero-copy capture, hardware encode, multi-track audio, in-RAM replay ring, and
+//! crash-safe fMP4 recording engine owned by `DaemonRuntime`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
+use qlen_audio::{
+    default_backend as default_audio_backend, AudioCaptureStream, AudioEncoder, AudioSourceSpec,
+    SoftKneeLimiter, TARGET_SAMPLE_RATE,
+};
+use qlen_capture::{
+    default_backend as default_capture_backend, CaptureError, CaptureSessionConfig, CaptureTarget,
+    CapturedFrame,
+};
+use qlen_core::{
+    shared_monotonic_us, sidecar_path_for_clip, write_fast_start_mp4_to_path, ActiveSessionGuard,
+    ActiveSessionRegistry, AppConfig, AudioTrackConfig, CaptureModeKind, CaptureTargetConfig,
+    ClipSidecar, EncodedPacketRing, Fmp4Writer, MarkerKind, MicInputMode, RecorderState,
+    TimelineMarker, VideoCodec, VideoTrackConfig,
+};
+use qlen_encode::{default_backend as default_encode_backend, VideoEncoderConfig};
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+
+/// Result returned when a real `.mp4` recording or replay clip has been written to disk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedMediaInfo {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub duration_ms: u64,
+    pub size_bytes: u64,
+    pub markers_count: usize,
+    pub is_clip: bool,
+}
+
+/// Live engine telemetry exposed to `/api/status`, IPC `status`, Tray, and HUD.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveEngineStatus {
+    pub state: RecorderState,
+    pub elapsed_secs: u64,
+    pub ring_buffered_secs: f64,
+    pub ring_ram_bytes: usize,
+    pub active_output_path: Option<String>,
+    pub markers_in_session: usize,
+    pub last_error: Option<String>,
+    pub encoder_name: Option<String>,
+    pub capture_dimensions: Option<(u32, u32)>,
+}
+
+impl Default for LiveEngineStatus {
+    fn default() -> Self {
+        Self {
+            state: RecorderState::Idle,
+            elapsed_secs: 0,
+            ring_buffered_secs: 0.0,
+            ring_ram_bytes: 0,
+            active_output_path: None,
+            markers_in_session: 0,
+            last_error: None,
+            encoder_name: None,
+            capture_dimensions: None,
+        }
+    }
+}
+
+enum EngineCommand {
+    StartRecording {
+        out_path: PathBuf,
+        reply: mpsc::SyncSender<Result<PathBuf, String>>,
+    },
+    StopRecording {
+        reply: mpsc::SyncSender<Result<SavedMediaInfo, String>>,
+    },
+    SaveReplay {
+        duration_secs: Option<u32>,
+        out_path: PathBuf,
+        reply: mpsc::SyncSender<Result<SavedMediaInfo, String>>,
+    },
+    AddMarker {
+        label: Option<String>,
+        reply: mpsc::SyncSender<TimelineMarker>,
+    },
+    StopWorker,
+}
+
+struct WorkerHandle {
+    tx: mpsc::Sender<EngineCommand>,
+    stop_flag: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+    config_fingerprint: String,
+}
+
+/// Manages the lifecycle of Qlen's live capture/encode/audio worker thread.
+///
+/// - When `Idle` (neither armed nor recording), zero worker threads exist -> `0.000%` CPU.
+/// - When `Buffering` (Instant Replay armed), frames flow GPU -> HW encoder -> RAM ring (0 bytes disk I/O).
+/// - When `Recording`, encoded video + audio packets stream directly into crash-safe `Fmp4Writer`
+///   (and also into the RAM ring if replay is enabled).
+type StateListener = Arc<dyn Fn(LiveEngineStatus) + Send + Sync>;
+
+pub struct LiveCaptureEngine {
+    status: Arc<Mutex<LiveEngineStatus>>,
+    worker: Mutex<Option<WorkerHandle>>,
+    active_sessions: Arc<ActiveSessionRegistry>,
+    state_listener: Mutex<Option<StateListener>>,
+}
+
+impl LiveCaptureEngine {
+    pub fn new(active_sessions: Arc<ActiveSessionRegistry>) -> Self {
+        Self {
+            status: Arc::new(Mutex::new(LiveEngineStatus::default())),
+            worker: Mutex::new(None),
+            active_sessions,
+            state_listener: Mutex::new(None),
+        }
+    }
+
+    pub fn set_state_listener(&self, listener: Arc<dyn Fn(LiveEngineStatus) + Send + Sync>) {
+        *self.state_listener.lock() = Some(listener);
+    }
+
+    pub fn status(&self) -> LiveEngineStatus {
+        self.status.lock().clone()
+    }
+
+    fn emit_status(&self) {
+        let snap = self.status.lock().clone();
+        if let Some(cb) = self.state_listener.lock().clone() {
+            cb(snap);
+        }
+    }
+
+    /// Ensures the capture/encode/audio worker is running for `config` (arms the RAM replay ring).
+    pub fn arm_replay(&self, config: &AppConfig) -> Result<(), String> {
+        self.ensure_worker_started(config, RecorderState::Buffering)
+    }
+
+    /// Starts a live crash-safe fMP4 recording to `out_path` (auto-starting capture if idle).
+    pub fn start_recording(
+        &self,
+        config: &AppConfig,
+        out_path: PathBuf,
+    ) -> Result<PathBuf, String> {
+        if self.status.lock().state == RecorderState::Recording {
+            return Err("recording is already active".to_string());
+        }
+        self.ensure_worker_started(config, RecorderState::Buffering)?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        {
+            let guard = self.worker.lock();
+            let Some(handle) = guard.as_ref() else {
+                return Err("capture engine worker is not running".to_string());
+            };
+            handle
+                .tx
+                .send(EngineCommand::StartRecording {
+                    out_path,
+                    reply: reply_tx,
+                })
+                .map_err(|_| "capture engine worker exited unexpectedly".to_string())?;
+        }
+        let res = reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "timed out starting recording".to_string())?;
+        self.emit_status();
+        res
+    }
+
+    /// Stops the active recording, finalizes the fMP4 + `.qlen.json` sidecar, and returns to
+    /// `Buffering` (if `instant_replay_enabled`) or `Idle` (0% CPU).
+    pub fn stop_recording(&self, keep_replay_armed: bool) -> Result<SavedMediaInfo, String> {
+        if self.status.lock().state != RecorderState::Recording {
+            return Err("no active recording to stop".to_string());
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        {
+            let guard = self.worker.lock();
+            let Some(handle) = guard.as_ref() else {
+                return Err("capture engine worker is not running".to_string());
+            };
+            handle
+                .tx
+                .send(EngineCommand::StopRecording { reply: reply_tx })
+                .map_err(|_| "capture engine worker exited unexpectedly".to_string())?;
+        }
+        let res = reply_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| "timed out finalizing recording".to_string())?;
+
+        if !keep_replay_armed {
+            self.stop_worker_inner();
+        }
+        self.emit_status();
+        res
+    }
+
+    /// Saves a keyframe-aligned Instant Replay clip straight from the RAM ring to `out_path`.
+    /// Returns `Err` if no keyframes are buffered yet (never fakes a successful save).
+    pub fn save_replay_clip(
+        &self,
+        duration_secs: Option<u32>,
+        out_path: PathBuf,
+    ) -> Result<SavedMediaInfo, String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        {
+            let guard = self.worker.lock();
+            let Some(handle) = guard.as_ref() else {
+                return Err(
+                    "Instant Replay is not armed. Enable Instant Replay or start recording first."
+                        .to_string(),
+                );
+            };
+            handle
+                .tx
+                .send(EngineCommand::SaveReplay {
+                    duration_secs,
+                    out_path,
+                    reply: reply_tx,
+                })
+                .map_err(|_| "capture engine worker exited unexpectedly".to_string())?;
+        }
+        let res = reply_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| "timed out saving replay clip".to_string())?;
+        self.emit_status();
+        res
+    }
+
+    /// Drops an `Alt+M` timeline bookmark into the active recording or replay buffer timeline.
+    pub fn add_marker(&self, label: Option<String>) -> TimelineMarker {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let sent = {
+            let guard = self.worker.lock();
+            if let Some(handle) = guard.as_ref() {
+                handle
+                    .tx
+                    .send(EngineCommand::AddMarker {
+                        label: label.clone(),
+                        reply: reply_tx,
+                    })
+                    .is_ok()
+            } else {
+                false
+            }
+        };
+        if sent {
+            if let Ok(marker) = reply_rx.recv_timeout(Duration::from_secs(2)) {
+                return marker;
+            }
+        }
+        TimelineMarker {
+            t_ms: 0,
+            kind: MarkerKind::Manual,
+            label,
+        }
+    }
+
+    /// Hot-reloads configuration immediately without restarting the daemon.
+    pub fn apply_config(&self, config: &AppConfig) {
+        let cur_state = self.status.lock().state;
+        if cur_state == RecorderState::Recording {
+            // Never interrupt an in-flight recording mid-session; new capture settings take effect after stop.
+            return;
+        }
+        if !config.instant_replay_enabled {
+            self.stop_worker_inner();
+            self.emit_status();
+            return;
+        }
+        let fp = config_capture_fingerprint(config);
+        let needs_restart = {
+            let guard = self.worker.lock();
+            match guard.as_ref() {
+                Some(h) => h.config_fingerprint != fp,
+                None => true,
+            }
+        };
+        if needs_restart {
+            self.stop_worker_inner();
+            if let Err(err) = self.ensure_worker_started(config, RecorderState::Buffering) {
+                warn!(error = %err, "Failed to re-arm capture engine after config change");
+            }
+            self.emit_status();
+        }
+    }
+
+    /// Cleanly finalizes any active recording and stops the worker thread on daemon shutdown.
+    pub fn shutdown(&self) {
+        if self.status.lock().state == RecorderState::Recording {
+            let _ = self.stop_recording(false);
+        }
+        self.stop_worker_inner();
+        self.emit_status();
+    }
+
+    fn stop_worker_inner(&self) {
+        let taken = self.worker.lock().take();
+        if let Some(mut handle) = taken {
+            handle.stop_flag.store(true, Ordering::SeqCst);
+            let _ = handle.tx.send(EngineCommand::StopWorker);
+            if let Some(j) = handle.join.take() {
+                let _ = j.join();
+            }
+        }
+        let mut st = self.status.lock();
+        st.state = RecorderState::Idle;
+        st.elapsed_secs = 0;
+        st.ring_buffered_secs = 0.0;
+        st.ring_ram_bytes = 0;
+        st.active_output_path = None;
+        st.markers_in_session = 0;
+    }
+
+    fn ensure_worker_started(
+        &self,
+        config: &AppConfig,
+        target_state: RecorderState,
+    ) -> Result<(), String> {
+        {
+            let guard = self.worker.lock();
+            if let Some(h) = guard.as_ref() {
+                if !h.stop_flag.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+            }
+        }
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop_flag);
+        let status_c = Arc::clone(&self.status);
+        let sessions_c = Arc::clone(&self.active_sessions);
+        let listener_c = self.state_listener.lock().clone();
+        let cfg_clone = config.clone();
+        let fp = config_capture_fingerprint(config);
+
+        let join = thread::Builder::new()
+            .name("qlen-capture-engine".into())
+            .spawn(move || {
+                capture_engine_worker(
+                    cfg_clone,
+                    target_state,
+                    cmd_rx,
+                    init_tx,
+                    stop_c,
+                    status_c,
+                    sessions_c,
+                    listener_c,
+                );
+            })
+            .map_err(|e| format!("failed to spawn capture engine thread: {e}"))?;
+
+        match init_rx.recv_timeout(Duration::from_secs(6)) {
+            Ok(Ok(())) => {
+                *self.worker.lock() = Some(WorkerHandle {
+                    tx: cmd_tx,
+                    stop_flag,
+                    join: Some(join),
+                    config_fingerprint: fp,
+                });
+                self.emit_status();
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                let _ = join.join();
+                let mut st = self.status.lock();
+                st.state = RecorderState::Error;
+                st.last_error = Some(err.clone());
+                drop(st);
+                self.emit_status();
+                Err(err)
+            }
+            Err(_) => {
+                stop_flag.store(true, Ordering::SeqCst);
+                let _ = join.join();
+                let err = "capture engine initialization timed out".to_string();
+                let mut st = self.status.lock();
+                st.state = RecorderState::Error;
+                st.last_error = Some(err.clone());
+                drop(st);
+                self.emit_status();
+                Err(err)
+            }
+        }
+    }
+}
+
+impl Drop for LiveCaptureEngine {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct ActiveRecordingSession<'a> {
+    path: PathBuf,
+    writer: Fmp4Writer,
+    started_at: Instant,
+    markers: Vec<TimelineMarker>,
+    last_hud_tick_sec: u64,
+    _active_guard: Option<ActiveSessionGuard<'a>>,
+}
+
+#[cfg(target_os = "windows")]
+struct ComMtaGuard {
+    should_uninit: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl ComMtaGuard {
+    fn enter() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self {
+            should_uninit: hr.is_ok(),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+struct AudioTrackPipeline {
+    stream: Box<dyn AudioCaptureStream>,
+    encoder: Box<dyn AudioEncoder>,
+    limiter: SoftKneeLimiter,
+    apply_limiter: bool,
+    pts_cursor_us: i64,
+    silence_frame_buf: Vec<f32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_engine_worker(
+    cfg: AppConfig,
+    initial_state: RecorderState,
+    cmd_rx: mpsc::Receiver<EngineCommand>,
+    init_tx: mpsc::SyncSender<Result<(), String>>,
+    stop_flag: Arc<AtomicBool>,
+    status: Arc<Mutex<LiveEngineStatus>>,
+    active_sessions: Arc<ActiveSessionRegistry>,
+    state_listener: Option<Arc<dyn Fn(LiveEngineStatus) + Send + Sync>>,
+) {
+    #[cfg(target_os = "windows")]
+    let _com_guard = ComMtaGuard::enter();
+
+    let cap_backend = default_capture_backend();
+    let enc_backend = default_encode_backend();
+    let aud_backend = default_audio_backend();
+
+    let (target, capture_mode, target_pid, target_title) =
+        resolve_capture_target(&*cap_backend, &cfg.capture_target);
+    let fps = cfg.fps.clamp(15, 240);
+
+    let mut stream = match cap_backend.start(CaptureSessionConfig {
+        target,
+        fps,
+        capture_cursor: cfg.capture_cursor,
+        draw_border: false,
+    }) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = init_tx.send(Err(format!("capture start failed: {err}")));
+            return;
+        }
+    };
+
+    let (width, height) = stream.dimensions();
+    let bitrate_bps = cfg.video_bitrate_kbps.clamp(1_000, 120_000) * 1_000;
+    let mut encoder = match enc_backend.create_encoder(VideoEncoderConfig {
+        width,
+        height,
+        fps_num: fps,
+        fps_den: 1,
+        codec: cfg.video_codec,
+        bitrate_bps,
+        keyframe_interval_secs: cfg.keyframe_interval_secs.clamp(1, 5),
+        hdr_mode: cfg.hdr_mode,
+    }) {
+        Ok(e) => e,
+        Err(err) => {
+            // Automatic fallback to H.264 if user chose HEVC/AV1 on unsupported GPU.
+            if cfg.video_codec != VideoCodec::H264 {
+                warn!(codec = ?cfg.video_codec, error = %err, "Requested codec unavailable; falling back to H.264");
+                match enc_backend.create_encoder(VideoEncoderConfig {
+                    width,
+                    height,
+                    fps_num: fps,
+                    fps_den: 1,
+                    codec: VideoCodec::H264,
+                    bitrate_bps,
+                    keyframe_interval_secs: cfg.keyframe_interval_secs.clamp(1, 5),
+                    hdr_mode: cfg.hdr_mode,
+                }) {
+                    Ok(e) => e,
+                    Err(e2) => {
+                        stream.stop();
+                        let _ = init_tx.send(Err(format!("hardware encoder init failed: {e2}")));
+                        return;
+                    }
+                }
+            } else {
+                stream.stop();
+                let _ = init_tx.send(Err(format!("hardware encoder init failed: {err}")));
+                return;
+            }
+        }
+    };
+
+    let encoder_name = encoder.capability().display_name.clone();
+    let frame_period_us = (1_000_000i64 / i64::from(fps)).max(1);
+    let silence_frames_per_tick =
+        ((u64::from(TARGET_SAMPLE_RATE) / u64::from(fps)).max(160)) as usize;
+
+    // Start multi-track audio pipelines (System/Game loopback + optional Mic).
+    let mut audio_tracks: Vec<AudioTrackPipeline> = Vec::new();
+    let audio_bitrate_bps = cfg.audio.bitrate_kbps.clamp(96, 320) * 1_000;
+
+    if cfg.audio.capture_system_mix || cfg.audio.capture_game_track {
+        let primary_src = if let Some(pid) = target_pid.filter(|_| cfg.audio.capture_game_track) {
+            AudioSourceSpec::ProcessLoopback {
+                pid,
+                include_tree: true,
+            }
+        } else {
+            AudioSourceSpec::SystemLoopback
+        };
+        let a_stream = aud_backend
+            .start_capture(primary_src, false, false, false)
+            .or_else(|_| {
+                aud_backend.start_capture(AudioSourceSpec::SystemLoopback, false, false, false)
+            });
+        if let Ok(st) = a_stream {
+            let track_label = if target_pid.is_some() {
+                "Game Audio"
+            } else {
+                "System Audio"
+            };
+            if let Ok(enc) = aud_backend.create_aac_encoder(
+                1,
+                track_label,
+                TARGET_SAMPLE_RATE,
+                audio_bitrate_bps,
+            ) {
+                audio_tracks.push(AudioTrackPipeline {
+                    stream: st,
+                    encoder: enc,
+                    limiter: SoftKneeLimiter::default(),
+                    apply_limiter: cfg.audio.mix_limiter_enabled,
+                    pts_cursor_us: shared_monotonic_us(),
+                    silence_frame_buf: vec![0.0f32; silence_frames_per_tick * 2],
+                });
+            }
+        }
+    }
+
+    let bt_conflict = aud_backend.bluetooth_headset_warning().is_some();
+    let mic_spec = match &cfg.audio.mic_mode {
+        MicInputMode::None => None,
+        MicInputMode::AutoSafe => {
+            if bt_conflict {
+                warn!("Skipping default Bluetooth mic under AutoSafe to preserve Hi-Fi A2DP audio");
+                None
+            } else {
+                Some(AudioSourceSpec::DefaultMic)
+            }
+        }
+        MicInputMode::Specific(id) => Some(AudioSourceSpec::MicDevice(id.clone())),
+    };
+    if let Some(spec) = mic_spec {
+        if let Ok(st) = aud_backend.start_capture(
+            spec,
+            cfg.audio.xlr_auto_center,
+            cfg.audio.mic_gate_enabled,
+            cfg.audio.clean_mic_rnnoise,
+        ) {
+            if let Ok(enc) = aud_backend.create_aac_encoder(
+                2,
+                "Microphone",
+                TARGET_SAMPLE_RATE,
+                audio_bitrate_bps,
+            ) {
+                audio_tracks.push(AudioTrackPipeline {
+                    stream: st,
+                    encoder: enc,
+                    limiter: SoftKneeLimiter::default(),
+                    apply_limiter: false,
+                    pts_cursor_us: shared_monotonic_us(),
+                    silence_frame_buf: vec![0.0f32; silence_frames_per_tick * 2],
+                });
+            }
+        }
+    }
+
+    // Grab initial compositor frame (up to 2s) and warm up the hardware encoder with an IDR keyframe.
+    let mut latest_frame: CapturedFrame = match stream.next_frame(2000) {
+        Ok(f) => f,
+        Err(err) => {
+            for t in &mut audio_tracks {
+                t.stream.stop();
+            }
+            stream.stop();
+            let _ = init_tx.send(Err(format!("first capture frame failed: {err}")));
+            return;
+        }
+    };
+
+    let base_pts_us = shared_monotonic_us();
+    latest_frame.pts_us = 0;
+    let warmup_pkts = match encoder.encode(&latest_frame, true) {
+        Ok(p) => p,
+        Err(err) => {
+            for t in &mut audio_tracks {
+                t.stream.stop();
+            }
+            stream.stop();
+            let _ = init_tx.send(Err(format!("encoder warmup failed: {err}")));
+            return;
+        }
+    };
+
+    let mut ring = EncodedPacketRing::new(
+        cfg.replay_duration_secs.clamp(5, 600),
+        cfg.replay_max_ram_mb.clamp(32, 2048),
+    );
+    for p in warmup_pkts {
+        ring.push(p);
+    }
+    for t in &mut audio_tracks {
+        let _ = t.stream.drain_packets();
+        t.pts_cursor_us = 0;
+    }
+
+    {
+        let mut st = status.lock();
+        st.state = initial_state;
+        st.last_error = None;
+        st.encoder_name = Some(encoder_name.clone());
+        st.capture_dimensions = Some((width, height));
+    }
+    let _ = init_tx.send(Ok(()));
+
+    info!(
+        encoder = %encoder_name,
+        width,
+        height,
+        fps,
+        audio_tracks = audio_tracks.len(),
+        "Live capture engine armed"
+    );
+
+    let frame_period = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+    let keyframe_interval_frames =
+        u64::from(fps) * u64::from(cfg.keyframe_interval_secs.clamp(1, 5));
+    let mut frame_idx: u64 = 1;
+    let mut next_tick = Instant::now() + frame_period;
+    let mut force_next_keyframe = false;
+
+    let mut active_rec: Option<ActiveRecordingSession<'_>> = None;
+    let mut replay_markers: Vec<(i64, TimelineMarker)> = Vec::new();
+    let mut last_stats_sync = Instant::now();
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        // 1. Process any pending control commands without blocking the frame cadence.
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                EngineCommand::StopWorker => {
+                    stop_flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+                EngineCommand::StartRecording { out_path, reply } => {
+                    if active_rec.is_some() {
+                        let _ = reply.send(Err("recording already in progress".into()));
+                        continue;
+                    }
+                    let vcfg: VideoTrackConfig = encoder.track_config();
+                    let acfgs: Vec<AudioTrackConfig> = audio_tracks
+                        .iter()
+                        .map(|t| t.encoder.track_config())
+                        .collect();
+                    match Fmp4Writer::create_with_audio(&out_path, vcfg, acfgs) {
+                        Ok(writer) => {
+                            let active_guard = out_path
+                                .parent()
+                                .map(|parent| active_sessions.register(parent.to_path_buf()));
+                            force_next_keyframe = true;
+                            let path_str = out_path.display().to_string();
+                            active_rec = Some(ActiveRecordingSession {
+                                path: out_path.clone(),
+                                writer,
+                                started_at: Instant::now(),
+                                markers: Vec::new(),
+                                last_hud_tick_sec: 0,
+                                _active_guard: active_guard,
+                            });
+                            {
+                                let mut st = status.lock();
+                                st.state = RecorderState::Recording;
+                                st.elapsed_secs = 0;
+                                st.active_output_path = Some(path_str);
+                                st.markers_in_session = 0;
+                                st.last_error = None;
+                            }
+                            let _ = reply.send(Ok(out_path));
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(format!("failed to create fMP4 file: {e}")));
+                        }
+                    }
+                }
+                EngineCommand::StopRecording { reply } => {
+                    let Some(mut rec) = active_rec.take() else {
+                        let _ = reply.send(Err("no active recording".into()));
+                        continue;
+                    };
+                    // Drain any queued encoder tail packets into the recording before finalizing.
+                    if let Ok(tail) = encoder.encode(&latest_frame, false) {
+                        for p in tail {
+                            let _ = rec.writer.push_packet(p.clone());
+                            ring.push(p);
+                        }
+                    }
+                    let duration_ms = match rec.writer.finalize() {
+                        Ok(ms) => ms,
+                        Err(e) => {
+                            let _ = reply.send(Err(format!("failed to finalize fMP4: {e}")));
+                            continue;
+                        }
+                    };
+                    let size_bytes = fs::metadata(&rec.path).map(|m| m.len()).unwrap_or(0);
+                    let file_name = rec
+                        .path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("recording.mp4")
+                        .to_string();
+                    let vcfg = encoder.track_config();
+                    write_sidecar_for_output(
+                        &rec.path,
+                        &file_name,
+                        duration_ms,
+                        &vcfg,
+                        fps,
+                        audio_tracks.len() as u8,
+                        capture_mode,
+                        target_title.clone(),
+                        &rec.markers,
+                    );
+                    let markers_count = rec.markers.len();
+                    {
+                        let mut st = status.lock();
+                        st.state = RecorderState::Buffering;
+                        st.elapsed_secs = 0;
+                        st.active_output_path = None;
+                        st.markers_in_session = 0;
+                    }
+                    info!(
+                        path = %rec.path.display(),
+                        duration_ms,
+                        size_bytes,
+                        markers_count,
+                        "Finalized crash-safe recording"
+                    );
+                    let _ = reply.send(Ok(SavedMediaInfo {
+                        path: rec.path,
+                        file_name,
+                        duration_ms,
+                        size_bytes,
+                        markers_count,
+                        is_clip: false,
+                    }));
+                }
+                EngineCommand::SaveReplay {
+                    duration_secs,
+                    out_path,
+                    reply,
+                } => {
+                    let snap = match ring.snapshot_replay(duration_secs) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = reply.send(Err(format!("replay buffer not ready yet: {e}")));
+                            continue;
+                        }
+                    };
+                    let vcfg = encoder.track_config();
+                    let acfgs: Vec<AudioTrackConfig> = audio_tracks
+                        .iter()
+                        .map(|t| t.encoder.track_config())
+                        .collect();
+                    let mux =
+                        match write_fast_start_mp4_to_path(&out_path, &vcfg, &acfgs, &snap.packets)
+                        {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = reply.send(Err(format!("failed to mux replay clip: {e}")));
+                                continue;
+                            }
+                        };
+                    let size_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+                    if size_bytes == 0 {
+                        let _ = reply.send(Err("muxed replay file was empty".into()));
+                        continue;
+                    }
+                    let file_name = out_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("clip.mp4")
+                        .to_string();
+
+                    // Rebase recent Alt+M markers that fall within this replay clip window.
+                    let clip_start_us = snap.origin_pts_us;
+                    let clip_end_us = clip_start_us + (mux.duration_ms as i64) * 1_000;
+                    let clip_markers: Vec<TimelineMarker> = replay_markers
+                        .iter()
+                        .filter(|(abs_us, _)| *abs_us >= clip_start_us && *abs_us <= clip_end_us)
+                        .map(|(abs_us, m)| TimelineMarker {
+                            t_ms: ((*abs_us - clip_start_us) / 1_000).max(0) as u64,
+                            kind: m.kind,
+                            label: m.label.clone(),
+                        })
+                        .collect();
+                    write_sidecar_for_output(
+                        &out_path,
+                        &file_name,
+                        mux.duration_ms,
+                        &vcfg,
+                        fps,
+                        audio_tracks.len() as u8,
+                        capture_mode,
+                        target_title.clone(),
+                        &clip_markers,
+                    );
+                    info!(
+                        path = %out_path.display(),
+                        duration_ms = mux.duration_ms,
+                        size_bytes,
+                        "Saved Instant Replay clip from RAM ring"
+                    );
+                    let _ = reply.send(Ok(SavedMediaInfo {
+                        path: out_path,
+                        file_name,
+                        duration_ms: mux.duration_ms,
+                        size_bytes,
+                        markers_count: clip_markers.len(),
+                        is_clip: true,
+                    }));
+                }
+                EngineCommand::AddMarker { label, reply } => {
+                    let abs_us = (shared_monotonic_us() - base_pts_us).max(0);
+                    let marker = if let Some(ref mut rec) = active_rec {
+                        let t_ms = rec.started_at.elapsed().as_millis() as u64;
+                        let m = TimelineMarker {
+                            t_ms,
+                            kind: MarkerKind::Manual,
+                            label,
+                        };
+                        rec.markers.push(m.clone());
+                        status.lock().markers_in_session = rec.markers.len();
+                        m
+                    } else {
+                        TimelineMarker {
+                            t_ms: (abs_us / 1_000) as u64,
+                            kind: MarkerKind::Manual,
+                            label,
+                        }
+                    };
+                    replay_markers.push((abs_us, marker.clone()));
+                    if replay_markers.len() > 256 {
+                        replay_markers.drain(..128);
+                    }
+                    let _ = reply.send(marker);
+                }
+            }
+        }
+
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+
+        // 2. Pace cleanly to target FPS while pulling the latest WGC compositor frame.
+        let now = Instant::now();
+        if next_tick > now {
+            let wait_ms = next_tick.saturating_duration_since(now).as_millis() as u32;
+            match stream.next_frame(wait_ms.clamp(1, 20)) {
+                Ok(f) => latest_frame = f,
+                Err(CaptureError::Timeout) => {}
+                Err(err) => {
+                    warn!(error = %err, "Capture stream interrupted; keeping latest frame");
+                }
+            }
+        } else if let Ok(f) = stream.next_frame(0) {
+            latest_frame = f;
+        }
+
+        let now2 = Instant::now();
+        if now2 < next_tick {
+            continue;
+        }
+        next_tick += frame_period;
+        if next_tick + frame_period * 4 < now2 {
+            next_tick = now2 + frame_period;
+        }
+
+        // 3. Encode zero-copy GPU frame on shared monotonic clock.
+        let rel_pts_us =
+            (shared_monotonic_us() - base_pts_us).max(frame_idx as i64 * frame_period_us);
+        latest_frame.pts_us = rel_pts_us;
+        let force_kf = force_next_keyframe || frame_idx.is_multiple_of(keyframe_interval_frames);
+        force_next_keyframe = false;
+        frame_idx = frame_idx.saturating_add(1);
+
+        match encoder.encode(&latest_frame, force_kf) {
+            Ok(pkts) => {
+                for p in pkts {
+                    if let Some(ref mut rec) = active_rec {
+                        if let Err(e) = rec.writer.push_packet(p.clone()) {
+                            warn!(error = %e, "Failed writing video packet to fMP4");
+                        }
+                    }
+                    ring.push(p);
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "Video encode error");
+            }
+        }
+
+        // 4. Drain multi-track WASAPI streams, encode exact-tick AAC-LC, feed fMP4 + RAM ring.
+        let sil_dur_us = ((silence_frames_per_tick as i64) * 1_000_000
+            + i64::from(TARGET_SAMPLE_RATE) / 2)
+            / i64::from(TARGET_SAMPLE_RATE);
+        for track in &mut audio_tracks {
+            let chunks = track.stream.drain_packets();
+            for mut chunk in chunks {
+                if track.apply_limiter {
+                    track.limiter.process_in_place(&mut chunk.stereo_f32);
+                }
+                let frames = chunk.stereo_f32.len() / 2;
+                let chunk_pts = (chunk.pts_us - base_pts_us).max(0);
+                if let Ok(apks) = track
+                    .encoder
+                    .encode_stereo_f32(&chunk.stereo_f32, chunk_pts)
+                {
+                    for p in apks {
+                        if let Some(ref mut rec) = active_rec {
+                            let _ = rec.writer.push_packet(p.clone());
+                        }
+                        ring.push(p);
+                    }
+                }
+                let chunk_dur_us = ((frames as i64) * 1_000_000
+                    + i64::from(TARGET_SAMPLE_RATE) / 2)
+                    / i64::from(TARGET_SAMPLE_RATE);
+                track.pts_cursor_us = chunk_pts + chunk_dur_us;
+            }
+            // Keep silent loopback tracks locked to the shared monotonic video clock (`rel_pts_us`).
+            let mut silence_iters = 0;
+            while track.pts_cursor_us + sil_dur_us <= rel_pts_us && silence_iters < 4 {
+                if let Ok(apks) = track
+                    .encoder
+                    .encode_stereo_f32(&track.silence_frame_buf, track.pts_cursor_us)
+                {
+                    for p in apks {
+                        if let Some(ref mut rec) = active_rec {
+                            let _ = rec.writer.push_packet(p.clone());
+                        }
+                        ring.push(p);
+                    }
+                }
+                track.pts_cursor_us += sil_dur_us;
+                silence_iters += 1;
+            }
+        }
+
+        // 5. Tick HUD elapsed recording timer every second & refresh RAM ring telemetry.
+        if let Some(ref mut rec) = active_rec {
+            let secs = rec.started_at.elapsed().as_secs();
+            if secs != rec.last_hud_tick_sec {
+                rec.last_hud_tick_sec = secs;
+                let rstats = ring.stats();
+                let snap = {
+                    let mut st = status.lock();
+                    st.elapsed_secs = secs;
+                    st.ring_buffered_secs = rstats.duration_us as f64 / 1_000_000.0;
+                    st.ring_ram_bytes = rstats.byte_len;
+                    st.clone()
+                };
+                if let Some(ref cb) = state_listener {
+                    cb(snap);
+                }
+            }
+        } else if last_stats_sync.elapsed() >= Duration::from_secs(1) {
+            last_stats_sync = Instant::now();
+            let rstats = ring.stats();
+            let mut st = status.lock();
+            st.ring_buffered_secs = rstats.duration_us as f64 / 1_000_000.0;
+            st.ring_ram_bytes = rstats.byte_len;
+        }
+    }
+
+    // Graceful teardown: finalize any in-flight recording so zero footage is ever lost on exit!
+    if let Some(mut rec) = active_rec.take() {
+        if let Ok(tail) = encoder.flush() {
+            for p in tail {
+                let _ = rec.writer.push_packet(p);
+            }
+        }
+        for t in &mut audio_tracks {
+            if let Ok(tail) = t.encoder.flush() {
+                for p in tail {
+                    let _ = rec.writer.push_packet(p);
+                }
+            }
+        }
+        if let Ok(duration_ms) = rec.writer.finalize() {
+            let file_name = rec
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("recording.mp4")
+                .to_string();
+            let vcfg = encoder.track_config();
+            write_sidecar_for_output(
+                &rec.path,
+                &file_name,
+                duration_ms,
+                &vcfg,
+                fps,
+                audio_tracks.len() as u8,
+                capture_mode,
+                target_title,
+                &rec.markers,
+            );
+        }
+    } else {
+        let _ = encoder.flush();
+    }
+
+    for t in &mut audio_tracks {
+        t.stream.stop();
+    }
+    stream.stop();
+}
+
+fn resolve_capture_target(
+    cap_backend: &dyn qlen_capture::CaptureBackend,
+    cfg_target: &CaptureTargetConfig,
+) -> (CaptureTarget, CaptureModeKind, Option<u32>, Option<String>) {
+    match cfg_target {
+        CaptureTargetConfig::PrimaryMonitor | CaptureTargetConfig::AutoActiveGame => (
+            CaptureTarget::PrimaryMonitor,
+            CaptureModeKind::Display,
+            None,
+            None,
+        ),
+        CaptureTargetConfig::Monitor { id } => (
+            CaptureTarget::MonitorId(id.clone()),
+            CaptureModeKind::Display,
+            None,
+            None,
+        ),
+        CaptureTargetConfig::Window { title_hint } => {
+            if let Ok(windows) = cap_backend.enumerate_windows() {
+                let hint_lower = title_hint.to_ascii_lowercase();
+                let found = windows.into_iter().find(|w| {
+                    w.id.to_string() == *title_hint
+                        || w.title.to_ascii_lowercase().contains(&hint_lower)
+                        || w.process_name.to_ascii_lowercase().contains(&hint_lower)
+                });
+                if let Some(w) = found {
+                    return (
+                        CaptureTarget::WindowId(w.id),
+                        CaptureModeKind::Window,
+                        Some(w.pid),
+                        Some(w.title),
+                    );
+                }
+            }
+            (
+                CaptureTarget::PrimaryMonitor,
+                CaptureModeKind::Display,
+                None,
+                None,
+            )
+        }
+        CaptureTargetConfig::Region {
+            monitor_id,
+            x,
+            y,
+            width,
+            height,
+        } => (
+            CaptureTarget::Region {
+                monitor_id: monitor_id.clone(),
+                x: *x,
+                y: *y,
+                width: *width,
+                height: *height,
+            },
+            CaptureModeKind::Region,
+            None,
+            None,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_sidecar_for_output(
+    mp4_path: &Path,
+    file_name: &str,
+    duration_ms: u64,
+    vcfg: &VideoTrackConfig,
+    fps: u32,
+    audio_tracks: u8,
+    capture_mode: CaptureModeKind,
+    target_title: Option<String>,
+    markers: &[TimelineMarker],
+) {
+    let now_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut sidecar = ClipSidecar::new(
+        file_name,
+        now_unix_ms,
+        duration_ms,
+        vcfg.width,
+        vcfg.height,
+        fps,
+        1,
+        vcfg.codec,
+        capture_mode,
+        target_title,
+    );
+    sidecar.audio_tracks = audio_tracks;
+    sidecar.markers = markers.to_vec();
+    let sc_path = sidecar_path_for_clip(mp4_path);
+    if let Err(err) = sidecar.save_atomic(&sc_path) {
+        warn!(path = %sc_path.display(), error = %err, "Failed to write clip sidecar");
+    }
+}
+
+fn config_capture_fingerprint(cfg: &AppConfig) -> String {
+    serde_json::json!({
+        "target": cfg.capture_target,
+        "codec": cfg.video_codec,
+        "fps": cfg.fps,
+        "bitrate": cfg.video_bitrate_kbps,
+        "gop": cfg.keyframe_interval_secs,
+        "hdr": cfg.hdr_mode,
+        "cursor": cfg.capture_cursor,
+        "replay_secs": cfg.replay_duration_secs,
+        "replay_ram": cfg.replay_max_ram_mb,
+        "audio": cfg.audio,
+    })
+    .to_string()
+}
+
+/// Generates a unique, non-overwriting timestamped clip/recording filename in `clips_dir`.
+pub fn generate_unique_media_path(clips_dir: &Path, suffix: &str) -> PathBuf {
+    let _ = fs::create_dir_all(clips_dir);
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let base = format!("Qlen_{secs}_{suffix}");
+    let candidate = clips_dir.join(format!("{base}.mp4"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for n in 1..1000u32 {
+        let alt = clips_dir.join(format!("{base}_{n}.mp4"));
+        if !alt.exists() {
+            return alt;
+        }
+    }
+    clips_dir.join(format!("{base}_{}.mp4", std::process::id()))
+}

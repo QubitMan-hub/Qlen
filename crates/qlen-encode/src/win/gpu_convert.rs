@@ -90,8 +90,9 @@ pub struct GpuNv12Converter {
     /// Ring of VRAM NV12 textures so the async MF encoder never overwrites an in-flight input.
     nv12_pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     pool_idx: usize,
-    /// Cached input views keyed by raw COM pointer of source texture (zero per-frame COM allocs).
-    input_view_cache: HashMap<usize, ID3D11VideoProcessorInputView>,
+    /// Cached input views keyed by `(raw_ptr, width, height, format)` and cleared on resize.
+    input_view_cache: HashMap<(usize, u32, u32, i32), ID3D11VideoProcessorInputView>,
+    last_src_dims: (u32, u32),
     hdr_pass: Option<HdrToneMapPass>,
 }
 
@@ -203,6 +204,7 @@ impl GpuNv12Converter {
             nv12_pool,
             pool_idx: 0,
             input_view_cache: HashMap::with_capacity(8),
+            last_src_dims: (src_width, src_height),
             hdr_pass: None,
         })
     }
@@ -221,6 +223,12 @@ impl GpuNv12Converter {
             src_tex.GetDesc(&mut src_desc);
         }
 
+        // Clear cached input views whenever source dimensions change to avoid stale VRAM refs.
+        if (src_desc.Width, src_desc.Height) != self.last_src_dims {
+            self.input_view_cache.clear();
+            self.last_src_dims = (src_desc.Width, src_desc.Height);
+        }
+
         // If the source is HDR and user selected ToneMapSdr (default), run the GPU HLSL tone-map pass first.
         let vp_source_tex: ID3D11Texture2D =
             if color_space.is_hdr() && hdr_mode == HdrMode::ToneMapSdr {
@@ -229,8 +237,17 @@ impl GpuNv12Converter {
                 src_tex.clone()
             };
 
-        let tex_key = vp_source_tex.as_raw() as usize;
-        if self.input_view_cache.len() > 16 && !self.input_view_cache.contains_key(&tex_key) {
+        let mut vp_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            vp_source_tex.GetDesc(&mut vp_desc);
+        }
+        let tex_key = (
+            vp_source_tex.as_raw() as usize,
+            vp_desc.Width,
+            vp_desc.Height,
+            vp_desc.Format.0,
+        );
+        if self.input_view_cache.len() >= 8 && !self.input_view_cache.contains_key(&tex_key) {
             self.input_view_cache.clear();
         }
         let vpiv = if let Some(cached) = self.input_view_cache.get(&tex_key) {

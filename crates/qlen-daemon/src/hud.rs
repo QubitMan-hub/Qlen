@@ -15,7 +15,7 @@ pub enum HudMode {
 #[cfg(target_os = "windows")]
 pub mod win {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{mpsc, Arc, OnceLock};
     use std::thread::{self, JoinHandle};
 
     use parking_lot::Mutex;
@@ -29,21 +29,23 @@ pub mod win {
         BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse,
         EndPaint, FillRect, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor,
         CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT,
-        DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_SEMIBOLD, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-        PS_SOLID, TRANSPARENT,
+        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_SEMIBOLD, OUT_DEFAULT_PRECIS,
+        PAINTSTRUCT, PS_SOLID, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetSystemMetrics, PostMessageW, RegisterClassW, SetLayeredWindowAttributes,
-        SetWindowDisplayAffinity, ShowWindow, TranslateMessage, LWA_ALPHA, MSG, SM_CXSCREEN,
-        SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_DESTROY, WM_PAINT, WM_QUIT,
-        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        GetSystemMetrics, KillTimer, PostMessageW, RegisterClassW, SetLayeredWindowAttributes,
+        SetTimer, SetWindowDisplayAffinity, ShowWindow, TranslateMessage, LWA_ALPHA, MSG,
+        SM_CXSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_DESTROY,
+        WM_PAINT, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
 
     use super::HudMode;
 
     const WM_HUD_UPDATE: u32 = WM_APP + 10;
+    const TIMER_TOAST_DISMISS: usize = 1;
 
     // DESIGN.md colors in Win32 COLORREF (0x00BBGGRR)
     const BG_ELEVATED: COLORREF = COLORREF(0x0021_1A17); // #171A21
@@ -53,9 +55,19 @@ pub mod win {
     const ARMED_AMBER: COLORREF = COLORREF(0x000B_9EF5); // #F59E0B
     const SAVED_GREEN: COLORREF = COLORREF(0x005E_C522); // #22C55E
 
-    static HUD_STATE: OnceLock<Mutex<HudMode>> = OnceLock::new();
-    fn hud_state() -> &'static Mutex<HudMode> {
-        HUD_STATE.get_or_init(|| Mutex::new(HudMode::Hidden))
+    struct HudShared {
+        current: HudMode,
+        restore_after_toast: HudMode,
+    }
+
+    static HUD_STATE: OnceLock<Mutex<HudShared>> = OnceLock::new();
+    fn hud_state() -> &'static Mutex<HudShared> {
+        HUD_STATE.get_or_init(|| {
+            Mutex::new(HudShared {
+                current: HudMode::Hidden,
+                restore_after_toast: HudMode::Hidden,
+            })
+        })
     }
 
     pub struct FloatingHud {
@@ -70,11 +82,15 @@ pub mod win {
             let excluded = Arc::new(AtomicBool::new(false));
             let hwnd_c = Arc::clone(&hwnd);
             let exc_c = Arc::clone(&excluded);
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
 
             let worker = thread::Builder::new()
                 .name("qlen-hud".into())
-                .spawn(move || hud_thread_main(hwnd_c, exc_c))
+                .spawn(move || hud_thread_main(hwnd_c, exc_c, ready_tx))
                 .ok();
+
+            // Wait until HWND exists so an immediate `set_mode()` never drops due to hwnd == 0.
+            let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(2));
 
             Self {
                 hwnd,
@@ -84,7 +100,17 @@ pub mod win {
         }
 
         pub fn set_mode(&self, mode: HudMode) {
-            *hud_state().lock() = mode;
+            {
+                let mut st = hud_state().lock();
+                if matches!(mode, HudMode::SavedToast { .. }) {
+                    if !matches!(st.current, HudMode::SavedToast { .. }) {
+                        st.restore_after_toast = st.current.clone();
+                    }
+                } else {
+                    st.restore_after_toast = mode.clone();
+                }
+                st.current = mode;
+            }
             let raw = *self.hwnd.lock();
             if raw != 0 {
                 unsafe {
@@ -126,7 +152,11 @@ pub mod win {
         }
     }
 
-    fn hud_thread_main(hwnd_slot: Arc<Mutex<isize>>, excluded: Arc<AtomicBool>) {
+    fn hud_thread_main(
+        hwnd_slot: Arc<Mutex<isize>>,
+        excluded: Arc<AtomicBool>,
+        ready_tx: mpsc::SyncSender<()>,
+    ) {
         unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let class_name: Vec<u16> = "QlenFloatingHudPill\0".encode_utf16().collect();
@@ -159,6 +189,7 @@ pub mod win {
                 None,
             ) else {
                 warn!("Failed to create capture-excluded floating HUD window");
+                let _ = ready_tx.send(());
                 return;
             };
 
@@ -180,6 +211,8 @@ pub mod win {
             );
 
             *hwnd_slot.lock() = hwnd.0 as usize as isize;
+            let _ = ready_tx.send(());
+            let _ = PostMessageW(Some(hwnd), WM_HUD_UPDATE, WPARAM(0), LPARAM(0));
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -200,13 +233,38 @@ pub mod win {
     ) -> LRESULT {
         match msg {
             WM_HUD_UPDATE => {
-                let mode = hud_state().lock().clone();
+                let mode = hud_state().lock().current.clone();
                 unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_TOAST_DISMISS);
                     if matches!(mode, HudMode::Hidden) {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     } else {
+                        if matches!(mode, HudMode::SavedToast { .. }) {
+                            // Auto-dismiss SavedToast cleanly after 2 seconds.
+                            let _ = SetTimer(Some(hwnd), TIMER_TOAST_DISMISS, 2000, None);
+                        }
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                if wparam.0 == TIMER_TOAST_DISMISS {
+                    let restore = {
+                        let mut st = hud_state().lock();
+                        if matches!(st.current, HudMode::SavedToast { .. }) {
+                            st.current = st.restore_after_toast.clone();
+                        }
+                        st.current.clone()
+                    };
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_TOAST_DISMISS);
+                        if matches!(restore, HudMode::Hidden) {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        } else {
+                            let _ = InvalidateRect(Some(hwnd), None, true);
+                        }
                     }
                 }
                 LRESULT(0)
@@ -229,7 +287,7 @@ pub mod win {
                     let _ = DeleteObject(pen.into());
                     let _ = DeleteObject(bg.into());
 
-                    let mode = hud_state().lock().clone();
+                    let mode = hud_state().lock().current.clone();
                     let (dot_color, label) = match mode {
                         HudMode::Hidden => (ARMED_AMBER, String::new()),
                         HudMode::Armed => (ARMED_AMBER, "ARMED".to_string()),
@@ -278,12 +336,19 @@ pub mod win {
                         bottom: rc.bottom,
                     };
                     let mut wide: Vec<u16> = label.encode_utf16().collect();
-                    let _ = DrawTextW(
-                        hdc,
-                        &mut wide,
-                        &mut text_rc,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                    );
+                    let text_len = wide.len();
+                    if text_len > 0 {
+                        // Append a trailing NUL sentinel and pass `&mut wide[..text_len]` so
+                        // `lpchText` is never dangling (`0x2`) and safely NUL-terminated for
+                        // `user32!DrawTextExWorker`.
+                        wide.push(0);
+                        let _ = DrawTextW(
+                            hdc,
+                            &mut wide[..text_len],
+                            &mut text_rc,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                    }
                     SelectObject(hdc, old_font);
                     let _ = DeleteObject(font.into());
 

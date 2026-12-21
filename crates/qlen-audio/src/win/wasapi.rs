@@ -5,6 +5,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use qlen_core::shared_monotonic_us;
 use tracing::{debug, warn};
 use windows::core::{implement, Interface, GUID, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -143,7 +144,6 @@ fn capture_thread_main(
     queue: Arc<Mutex<Vec<AudioPacketPcm>>>,
 ) {
     ensure_com_mta();
-    let start_instant = Instant::now();
     let is_mic = matches!(
         source,
         AudioSourceSpec::DefaultMic | AudioSourceSpec::MicDevice(_)
@@ -249,7 +249,7 @@ fn capture_thread_main(
 
                 let out_frames = resampled_scratch.len() / 2;
                 if out_frames > 0 {
-                    let wall_pts_us = start_instant.elapsed().as_micros() as i64;
+                    let wall_pts_us = shared_monotonic_us();
                     let aligned_pts = jitter.align_pts_us(wall_pts_us, out_frames, is_silent);
                     let mut q = queue.lock();
                     // Cap backlog at ~2 seconds if consumer stalls so RAM stays strictly bounded.
@@ -412,9 +412,25 @@ fn init_device_client(
     }
 }
 
+struct OwnedEventHandle(HANDLE);
+
+// SAFETY: Win32 Event HANDLEs are thread-safe kernel objects closed once when the last Arc drops.
+unsafe impl Send for OwnedEventHandle {}
+unsafe impl Sync for OwnedEventHandle {}
+
+impl Drop for OwnedEventHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 #[implement(IActivateAudioInterfaceCompletionHandler)]
 struct ProcessLoopbackHandler {
-    event: HANDLE,
+    event: Arc<OwnedEventHandle>,
 }
 
 impl IActivateAudioInterfaceCompletionHandler_Impl for ProcessLoopbackHandler_Impl {
@@ -423,7 +439,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ProcessLoopbackHandler_Im
         _op: windows_core::Ref<'_, IActivateAudioInterfaceAsyncOperation>,
     ) -> windows::core::Result<()> {
         unsafe {
-            let _ = SetEvent(self.event);
+            let _ = SetEvent(self.event.0);
         }
         Ok(())
     }
@@ -433,8 +449,10 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ProcessLoopbackHandler_Im
 /// (Stage 2 #6 + ZergVOD Lesson #15).
 fn open_process_loopback_client(pid: u32, include_tree: bool) -> AudioResult<ActiveClient> {
     unsafe {
-        let done_ev = CreateEventW(None, false, false, None)
-            .map_err(|e| AudioError::InitFailed(format!("CreateEventW: {e}")))?;
+        let done_ev = Arc::new(OwnedEventHandle(
+            CreateEventW(None, false, false, None)
+                .map_err(|e| AudioError::InitFailed(format!("CreateEventW: {e}")))?,
+        ));
 
         let mode = if include_tree {
             PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
@@ -460,8 +478,10 @@ fn open_process_loopback_client(pid: u32, include_tree: bool) -> AudioResult<Act
         raw_vt.Anonymous.blob.pBlobData =
             (&mut activation_params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast::<u8>();
 
-        let handler: IActivateAudioInterfaceCompletionHandler =
-            ProcessLoopbackHandler { event: done_ev }.into();
+        let handler: IActivateAudioInterfaceCompletionHandler = ProcessLoopbackHandler {
+            event: Arc::clone(&done_ev),
+        }
+        .into();
 
         let op_res = ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
@@ -477,18 +497,11 @@ fn open_process_loopback_client(pid: u32, include_tree: bool) -> AudioResult<Act
             raw_vt_clear.Anonymous.blob.pBlobData = std::ptr::null_mut();
         }
 
-        let op = match op_res {
-            Ok(o) => o,
-            Err(e) => {
-                let _ = CloseHandle(done_ev);
-                return Err(AudioError::InitFailed(format!(
-                    "ActivateAudioInterfaceAsync(pid={pid}): {e}"
-                )));
-            }
-        };
+        let op = op_res.map_err(|e| {
+            AudioError::InitFailed(format!("ActivateAudioInterfaceAsync(pid={pid}): {e}"))
+        })?;
 
-        let wait = WaitForSingleObject(done_ev, 2000);
-        let _ = CloseHandle(done_ev);
+        let wait = WaitForSingleObject(done_ev.0, 2000);
         if wait != WAIT_OBJECT_0 {
             return Err(AudioError::InitFailed(
                 "ActivateAudioInterfaceAsync timed out".into(),

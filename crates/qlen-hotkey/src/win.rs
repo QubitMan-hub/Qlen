@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use parking_lot::Mutex;
@@ -9,17 +9,16 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
-    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_MENU, VK_SHIFT,
+    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_HOTKEY,
-    WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
+    CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG,
+    PM_NOREMOVE, WH_KEYBOARD_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 
 use crate::{HotkeyAction, HotkeyResult, KeyCombo, Modifiers, PlannedRegistration};
-
-type Callback = Arc<dyn Fn(HotkeyAction) + Send + Sync>;
 
 struct FallbackEntry {
     vk: u32,
@@ -27,22 +26,28 @@ struct FallbackEntry {
     action: HotkeyAction,
 }
 
-type LlHookSlot = (Vec<FallbackEntry>, Callback);
+struct LlHookState {
+    entries: Vec<FallbackEntry>,
+    tx: mpsc::SyncSender<HotkeyAction>,
+    held_vks: HashSet<u32>,
+}
 
-static LL_HOOK_STATE: OnceLock<Mutex<Option<LlHookSlot>>> = OnceLock::new();
+static LL_HOOK_STATE: OnceLock<Mutex<Option<LlHookState>>> = OnceLock::new();
 
-fn ll_state() -> &'static Mutex<Option<LlHookSlot>> {
+fn ll_state() -> &'static Mutex<Option<LlHookState>> {
     LL_HOOK_STATE.get_or_init(|| Mutex::new(None))
 }
 
 /// Windows global hotkey service implementing ZergVOD Lesson #18:
 /// - Registers all primary hotkeys first, then non-colliding `+Shift`/`+Ctrl` combat variants.
 /// - If another app (such as NVIDIA ShadowPlay on `Alt+F10`) owns a hotkey (`err 1409`), installs
-///   a read-only pass-through `WH_KEYBOARD_LL` observer that never blocks keys.
+///   a read-only pass-through `WH_KEYBOARD_LL` observer that NEVER blocks keys and dispatches
+///   actions asynchronously over a bounded channel so `ll_keyboard_proc` stays sub-microsecond.
 pub struct WinHotkeyService {
     thread_id: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    dispatcher: Option<JoinHandle<()>>,
 }
 
 impl WinHotkeyService {
@@ -52,7 +57,17 @@ impl WinHotkeyService {
     ) -> HotkeyResult<Self> {
         let thread_id = Arc::new(AtomicU32::new(0));
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let cb: Callback = Arc::new(callback);
+        let (action_tx, action_rx) = mpsc::sync_channel::<HotkeyAction>(32);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+
+        let dispatcher = thread::Builder::new()
+            .name("qlen-hotkey-dispatch".into())
+            .spawn(move || {
+                while let Ok(action) = action_rx.recv() {
+                    callback(action);
+                }
+            })
+            .map_err(|_| crate::HotkeyError::Conflict)?;
 
         let tid_clone = Arc::clone(&thread_id);
         let stop_clone = Arc::clone(&stop_flag);
@@ -60,14 +75,18 @@ impl WinHotkeyService {
         let worker = thread::Builder::new()
             .name("qlen-hotkeys".into())
             .spawn(move || {
-                hotkey_thread_main(plan, cb, tid_clone, stop_clone);
+                hotkey_thread_main(plan, action_tx, tid_clone, stop_clone, ready_tx);
             })
             .map_err(|_| crate::HotkeyError::Conflict)?;
+
+        // Wait until the message queue and thread_id exist so immediate `stop()` never deadlocks.
+        let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(2));
 
         Ok(Self {
             thread_id,
             stop_flag,
             worker: Some(worker),
+            dispatcher: Some(dispatcher),
         })
     }
 
@@ -82,6 +101,9 @@ impl WinHotkeyService {
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
+        if let Some(d) = self.dispatcher.take() {
+            let _ = d.join();
+        }
     }
 }
 
@@ -93,12 +115,19 @@ impl Drop for WinHotkeyService {
 
 fn hotkey_thread_main(
     plan: Vec<PlannedRegistration>,
-    callback: Callback,
+    action_tx: mpsc::SyncSender<HotkeyAction>,
     thread_id: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
+    ready_tx: mpsc::SyncSender<()>,
 ) {
     let tid = unsafe { GetCurrentThreadId() };
     thread_id.store(tid, Ordering::SeqCst);
+
+    // Ensure the thread message queue is created before signalling ready.
+    let mut init_msg = MSG::default();
+    unsafe {
+        let _ = PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE);
+    }
 
     let mut id_to_action: HashMap<i32, HotkeyAction> = HashMap::new();
     let mut fallback_entries: Vec<FallbackEntry> = Vec::new();
@@ -141,7 +170,11 @@ fn hotkey_thread_main(
     }
 
     let hook: Option<HHOOK> = if !fallback_entries.is_empty() {
-        *ll_state().lock() = Some((fallback_entries, Arc::clone(&callback)));
+        *ll_state().lock() = Some(LlHookState {
+            entries: fallback_entries,
+            tx: action_tx.clone(),
+            held_vks: HashSet::new(),
+        });
         match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) } {
             Ok(h) => {
                 info!("Installed read-only pass-through WH_KEYBOARD_LL fallback observer");
@@ -149,12 +182,15 @@ fn hotkey_thread_main(
             }
             Err(err) => {
                 warn!(error = %err, "Failed to install WH_KEYBOARD_LL fallback observer");
+                *ll_state().lock() = None;
                 None
             }
         }
     } else {
         None
     };
+
+    let _ = ready_tx.send(());
 
     let mut msg = MSG::default();
     while !stop_flag.load(Ordering::Relaxed) {
@@ -166,7 +202,7 @@ fn hotkey_thread_main(
             let id = msg.wParam.0 as i32;
             if let Some(&action) = id_to_action.get(&id) {
                 info!(?action, "Global hotkey triggered");
-                callback(action);
+                let _ = action_tx.try_send(action);
             }
         }
         unsafe {
@@ -186,33 +222,48 @@ fn hotkey_thread_main(
             let _ = UnregisterHotKey(None, *id);
         }
     }
+    // Dropping `action_tx` exits the dispatcher thread cleanly.
 }
 
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) {
+    if code >= 0 {
+        let msg_id = wparam.0 as u32;
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let vk = kb.vkCode;
-        let alt_down = unsafe { (GetAsyncKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0 };
-        let ctrl_down = unsafe { (GetAsyncKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
-        let shift_down = unsafe { (GetAsyncKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
 
-        let matched = {
-            let guard = ll_state().lock();
-            guard.as_ref().and_then(|(entries, cb)| {
-                entries
-                    .iter()
-                    .find(|e| {
-                        e.vk == vk
-                            && (!e.modifiers.alt || alt_down)
-                            && (!e.modifiers.ctrl || ctrl_down)
-                            && (!e.modifiers.shift || shift_down)
-                    })
-                    .map(|e| (e.action, Arc::clone(cb)))
-            })
-        };
+        if msg_id == WM_KEYUP || msg_id == WM_SYSKEYUP {
+            if let Some(mut guard) = ll_state().try_lock() {
+                if let Some(st) = guard.as_mut() {
+                    st.held_vks.remove(&vk);
+                }
+            }
+        } else if msg_id == WM_KEYDOWN || msg_id == WM_SYSKEYDOWN {
+            let alt_down = unsafe { (GetAsyncKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0 };
+            let ctrl_down =
+                unsafe { (GetAsyncKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
+            let shift_down =
+                unsafe { (GetAsyncKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
+            let meta_down = unsafe {
+                ((GetAsyncKeyState(i32::from(VK_LWIN.0)) as u16 & 0x8000) != 0)
+                    || ((GetAsyncKeyState(i32::from(VK_RWIN.0)) as u16 & 0x8000) != 0)
+            };
 
-        if let Some((action, cb)) = matched {
-            cb(action);
+            if let Some(mut guard) = ll_state().try_lock() {
+                if let Some(st) = guard.as_mut() {
+                    // Debounce key repeats (matching MOD_NOREPEAT behavior).
+                    if st.held_vks.insert(vk) {
+                        if let Some(entry) = st.entries.iter().find(|e| {
+                            e.vk == vk
+                                && (!e.modifiers.alt || alt_down)
+                                && (!e.modifiers.ctrl || ctrl_down)
+                                && (!e.modifiers.shift || shift_down)
+                                && (!e.modifiers.meta || meta_down)
+                        }) {
+                            let _ = st.tx.try_send(entry.action);
+                        }
+                    }
+                }
+            }
         }
     }
 

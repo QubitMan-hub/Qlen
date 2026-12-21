@@ -10,13 +10,14 @@ pub mod sidecar;
 pub mod state;
 pub mod updater;
 
-pub use clock::{FakeClock, MonotonicClock, SystemMonotonicClock};
+pub use clock::{shared_monotonic_us, FakeClock, MonotonicClock, SystemMonotonicClock};
 pub use codec::{
     AudioCodec, AudioTrackConfig, ColorSpace, HdrMode, PixelFormat, VideoCodec, VideoTrackConfig,
 };
 pub use config::{
-    atomic_write_bytes, atomic_write_json, load_or_init_config, save_config_atomic, AppConfig,
-    AudioConfig, CaptureTargetConfig, ConfigLoadOutcome, HotkeyConfig, MicInputMode,
+    atomic_write_bytes, atomic_write_json, default_clips_dir, default_config_dir,
+    default_config_path, default_local_data_dir, load_or_init_config, save_config_atomic,
+    AppConfig, AudioConfig, CaptureTargetConfig, ConfigLoadOutcome, HotkeyConfig, MicInputMode,
     ReplayStorageMode, CURRENT_CONFIG_VERSION,
 };
 pub use error::{CoreError, CoreResult};

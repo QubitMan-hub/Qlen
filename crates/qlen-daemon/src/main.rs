@@ -19,7 +19,7 @@ fn main() -> ExitCode {
     let cmd = args.first().map(String::as_str).unwrap_or("status");
 
     match cmd {
-        "serve" => run_daemon_serve(UiLaunchStrategy::SiblingShellBinary),
+        "serve" => run_daemon_serve(UiLaunchStrategy::SiblingShellBinary, false),
         "status" => run_daemon_status_summary(),
         "probe" => run_probe(),
         "repair" => cmd_repair(&args[1..]),

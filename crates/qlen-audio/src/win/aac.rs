@@ -44,7 +44,8 @@ pub struct WinMfAacEncoder {
     output_buf_size: u32,
     sample_rate: u32,
     pcm_accum: Vec<i16>,
-    next_pts_us: Option<i64>,
+    base_pts_us: Option<i64>,
+    samples_encoded: u64,
 }
 
 // SAFETY: `WinMfAacEncoder` is driven exclusively via `&mut self` on a single audio/mux thread,
@@ -201,7 +202,8 @@ impl WinMfAacEncoder {
             output_buf_size,
             sample_rate,
             pcm_accum: Vec::with_capacity(4096),
-            next_pts_us: None,
+            base_pts_us: None,
+            samples_encoded: 0,
         })
     }
 
@@ -232,7 +234,8 @@ impl WinMfAacEncoder {
                 .map_err(mf_err("SetCurrentLength"))?;
         }
 
-        let dur_hns = ((frames as i64) * 10_000_000) / i64::from(self.sample_rate);
+        let dur_hns = ((frames as i64) * 10_000_000 + i64::from(self.sample_rate) / 2)
+            / i64::from(self.sample_rate);
         let sample = unsafe { MFCreateSample().map_err(mf_err("MFCreateSample"))? };
         unsafe {
             sample.AddBuffer(&buf).map_err(mf_err("AddBuffer"))?;
@@ -252,7 +255,8 @@ impl WinMfAacEncoder {
 
     fn drain_available_output(&self) -> AudioResult<Vec<EncodedPacket>> {
         let mut out = Vec::new();
-        let default_dur_us = (1024u64 * 1_000_000 / u64::from(self.sample_rate)) as u32;
+        let default_dur_us = ((1024u64 * 1_000_000 + u64::from(self.sample_rate) / 2)
+            / u64::from(self.sample_rate)) as u32;
 
         loop {
             let prealloc = if self.mft_provides_samples {
@@ -352,9 +356,27 @@ impl AudioEncoder for WinMfAacEncoder {
         interleaved_stereo: &[f32],
         pts_us: i64,
     ) -> AudioResult<Vec<EncodedPacket>> {
-        if self.next_pts_us.is_none() {
-            self.next_pts_us = Some(pts_us);
+        let sr = i64::from(self.sample_rate);
+        // Track exact cumulative sample count so 1024/48000 never accumulates rounding drift,
+        // while resynchronizing cleanly if WASAPI silence/reconnect introduces a >80 ms gap.
+        let buffered_frames = (self.pcm_accum.len() / 2) as u64;
+        match self.base_pts_us {
+            None => {
+                self.base_pts_us = Some(pts_us);
+                self.samples_encoded = 0;
+            }
+            Some(base) => {
+                let expected_us = base
+                    + (((self.samples_encoded + buffered_frames) as i64 * 1_000_000 + sr / 2) / sr);
+                if (pts_us - expected_us).abs() > 80_000 {
+                    // Resync anchor accounting for any frames still queued in pcm_accum.
+                    let buffered_us = ((buffered_frames as i64) * 1_000_000 + sr / 2) / sr;
+                    self.base_pts_us = Some(pts_us - buffered_us);
+                    self.samples_encoded = 0;
+                }
+            }
         }
+
         for &s in interleaved_stereo {
             let clamped = s.clamp(-1.0, 1.0);
             self.pcm_accum.push((clamped * 32767.0) as i16);
@@ -362,13 +384,13 @@ impl AudioEncoder for WinMfAacEncoder {
 
         // Feed exact 1024-frame (2048 stereo i16 samples) AAC blocks cleanly.
         const BLOCK_SAMPLES: usize = 1024 * 2;
-        let block_dur_us = (1024i64 * 1_000_000) / i64::from(self.sample_rate);
         let mut packets = Vec::new();
 
         while self.pcm_accum.len() >= BLOCK_SAMPLES {
             let chunk: Vec<i16> = self.pcm_accum.drain(..BLOCK_SAMPLES).collect();
-            let block_pts = self.next_pts_us.unwrap_or(pts_us);
-            self.next_pts_us = Some(block_pts + block_dur_us);
+            let base = self.base_pts_us.unwrap_or(pts_us);
+            let block_pts = base + (((self.samples_encoded as i64) * 1_000_000 + sr / 2) / sr);
+            self.samples_encoded = self.samples_encoded.saturating_add(1024);
             packets.extend(self.feed_pcm_chunk(&chunk, block_pts)?);
         }
 
@@ -383,7 +405,14 @@ impl AudioEncoder for WinMfAacEncoder {
                 self.pcm_accum.resize(self.pcm_accum.len() + pad, 0);
             }
             let chunk = std::mem::take(&mut self.pcm_accum);
-            let pts = self.next_pts_us.unwrap_or(0);
+            let sr = i64::from(self.sample_rate);
+            let pts = self
+                .base_pts_us
+                .map(|b| b + (((self.samples_encoded as i64) * 1_000_000 + sr / 2) / sr))
+                .unwrap_or(0);
+            self.samples_encoded = self
+                .samples_encoded
+                .saturating_add((chunk.len() / 2) as u64);
             packets.extend(self.feed_pcm_chunk(&chunk, pts)?);
         }
         unsafe {

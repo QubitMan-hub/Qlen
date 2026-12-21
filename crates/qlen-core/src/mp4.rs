@@ -291,17 +291,24 @@ pub fn write_fast_start_mp4<W: Write>(
         let mut samples = Vec::with_capacity(pkts.len());
         let mut total_ticks = 0u64;
         for (idx, pkt) in pkts.iter().enumerate() {
-            let dur_ticks = if pkt.duration_us > 0 {
-                us_to_ticks(u64::from(pkt.duration_us), sr).max(1) as u32
-            } else if idx + 1 < pkts.len() {
-                let d = pkts[idx + 1].pts_us.saturating_sub(pkt.pts_us);
-                if d > 0 {
-                    us_to_ticks(d as u64, sr).max(1) as u32
-                } else {
-                    default_a_ticks
+            let dur_ticks = match cfg.codec {
+                // AAC-LC access units are always exact 1024 PCM samples; avoid 21333us -> 1023 tick
+                // truncation that causes 3.52 s/hr drift at 48 kHz.
+                AudioCodec::AacLc => 1024u32,
+                AudioCodec::Opus => {
+                    if pkt.duration_us > 0 {
+                        us_to_ticks(u64::from(pkt.duration_us), sr).max(1) as u32
+                    } else if idx + 1 < pkts.len() {
+                        let d = pkts[idx + 1].pts_us.saturating_sub(pkt.pts_us);
+                        if d > 0 {
+                            us_to_ticks(d as u64, sr).max(1) as u32
+                        } else {
+                            default_a_ticks
+                        }
+                    } else {
+                        default_a_ticks
+                    }
                 }
-            } else {
-                default_a_ticks
             };
             total_ticks = total_ticks.saturating_add(u64::from(dur_ticks));
             samples.push(PreparedSample {
@@ -394,7 +401,7 @@ pub fn write_fast_start_mp4<W: Write>(
 }
 
 fn us_to_ticks(us: u64, timescale: u32) -> u64 {
-    ((u128::from(us) * u128::from(timescale)) / 1_000_000u128) as u64
+    ((u128::from(us) * u128::from(timescale) + 500_000u128) / 1_000_000u128) as u64
 }
 
 fn wrap_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -724,7 +731,7 @@ fn build_audio_trak(
     wrap_box(b"trak", &trak_p)
 }
 
-fn build_audio_sample_entry(cfg: &AudioTrackConfig) -> Vec<u8> {
+pub(crate) fn build_audio_sample_entry(cfg: &AudioTrackConfig) -> Vec<u8> {
     let mut p = Vec::with_capacity(64);
     p.extend_from_slice(&[0u8; 6]); // reserved
     p.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index

@@ -675,17 +675,42 @@ fn configure_silent_command(cmd: &mut Command) {
     }
 }
 
-fn https_get_bytes(url: &str) -> UpdateResult<Vec<u8>> {
-    if !url.starts_with("https://") {
+fn validate_github_https_url(url: &str) -> UpdateResult<()> {
+    let Some(rest) = url.strip_prefix("https://") else {
         return Err(UpdateError::Network(
             "refusing non-HTTPS update URL".to_string(),
         ));
+    };
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let allowed = matches!(
+        host.as_str(),
+        "api.github.com"
+            | "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    );
+    if !allowed {
+        return Err(UpdateError::Network(format!(
+            "refusing update URL from untrusted host '{host}'"
+        )));
     }
+    Ok(())
+}
+
+fn https_get_bytes(url: &str) -> UpdateResult<Vec<u8>> {
+    validate_github_https_url(url)?;
     let mut cmd = Command::new(curl_binary());
     configure_silent_command(&mut cmd);
     let out = cmd
         .args([
             "--proto",
+            "=https",
+            "--proto-redir",
             "=https",
             "--tlsv1.2",
             "-fsSL",
@@ -714,16 +739,14 @@ fn https_get_bytes(url: &str) -> UpdateResult<Vec<u8>> {
 }
 
 fn https_download_to_path(url: &str, dest: &Path) -> UpdateResult<()> {
-    if !url.starts_with("https://") {
-        return Err(UpdateError::Network(
-            "refusing non-HTTPS download URL".to_string(),
-        ));
-    }
+    validate_github_https_url(url)?;
     let mut cmd = Command::new(curl_binary());
     configure_silent_command(&mut cmd);
     let out = cmd
         .args([
             "--proto",
+            "=https",
+            "--proto-redir",
             "=https",
             "--tlsv1.2",
             "-fsSL",

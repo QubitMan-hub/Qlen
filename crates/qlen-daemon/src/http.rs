@@ -1,8 +1,8 @@
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, UNIX_EPOCH};
@@ -22,6 +22,14 @@ use qlen_export::{
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::ipc::{DaemonRuntime, IpcCommand};
+use crate::runner::sync_windows_autostart;
+
+const MAX_HEADER_LINES: usize = 64;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CONCURRENT_WORKERS: usize = 32;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipListItem {
     pub file_name: String,
@@ -32,6 +40,7 @@ pub struct ClipListItem {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub audio_tracks: u8,
     pub capture_mode: CaptureModeKind,
     pub is_clip: bool,
     pub markers: Vec<TimelineMarker>,
@@ -66,12 +75,18 @@ struct RevealBody {
     file_name: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct ReplaySaveBody {
+    #[serde(default)]
+    duration_secs: Option<u32>,
+}
+
 fn default_true() -> bool {
     true
 }
 
 /// Pure-Rust loopback-only (`127.0.0.1:0`) authenticated HTTP/1.1 + Range API server
-/// powering `qlen-ui-shell` with zero external web frameworks and 0.00% CPU when idle.
+/// powering the on-demand native UI with zero external web frameworks and 0.000% CPU when idle.
 pub struct LoopbackHttpServer {
     pub port: u16,
     stop_flag: Arc<AtomicBool>,
@@ -79,11 +94,28 @@ pub struct LoopbackHttpServer {
 }
 
 impl LoopbackHttpServer {
+    /// Starts the loopback server in standalone mode (used when UI opens without a running daemon).
     pub fn start(
         token: String,
         clips_dir: PathBuf,
         config_path: PathBuf,
         config: Arc<Mutex<AppConfig>>,
+    ) -> std::io::Result<Self> {
+        let rt = Arc::new(DaemonRuntime::new_live(
+            Arc::clone(&config),
+            clips_dir.clone(),
+        ));
+        Self::start_with_runtime(token, clips_dir, config_path, config, rt)
+    }
+
+    /// Starts the loopback server wired directly to the live `DaemonRuntime` (shared `AppConfig`,
+    /// live recording/replay controls, and graceful teardown on auto-update).
+    pub fn start_with_runtime(
+        token: String,
+        clips_dir: PathBuf,
+        config_path: PathBuf,
+        config: Arc<Mutex<AppConfig>>,
+        runtime: Arc<DaemonRuntime>,
     ) -> std::io::Result<Self> {
         let _ = fs::create_dir_all(&clips_dir);
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -91,11 +123,13 @@ impl LoopbackHttpServer {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_c = Arc::clone(&stop_flag);
+        let active_workers = Arc::new(AtomicUsize::new(0));
         let state = Arc::new(HttpState {
             token,
-            clips_dir,
+            clips_dir: Mutex::new(clips_dir),
             config_path,
             config,
+            runtime,
         });
 
         // True event-driven blocking accept() -> 0 wakeups/sec and 0.000% CPU while idle.
@@ -107,10 +141,23 @@ impl LoopbackHttpServer {
                         break;
                     }
                     match incoming {
-                        Ok(stream) => {
+                        Ok(mut stream) => {
+                            let cur = active_workers.fetch_add(1, Ordering::AcqRel);
+                            if cur >= MAX_CONCURRENT_WORKERS {
+                                active_workers.fetch_sub(1, Ordering::AcqRel);
+                                let _ = write_json_response(
+                                    &mut stream,
+                                    503,
+                                    None,
+                                    &serde_json::json!({ "error": "server busy" }),
+                                );
+                                continue;
+                            }
                             let st = Arc::clone(&state);
+                            let aw = Arc::clone(&active_workers);
                             thread::spawn(move || {
                                 let _ = handle_http_client(stream, &st);
+                                aw.fetch_sub(1, Ordering::AcqRel);
                             });
                         }
                         Err(e) => {
@@ -133,9 +180,8 @@ impl LoopbackHttpServer {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
-        // Unblock blocking accept() immediately via loopback wake connection.
         let _ = TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], self.port)),
+            &SocketAddr::from(([127, 0, 0, 1], self.port)),
             Duration::from_millis(100),
         );
         if let Some(h) = self.worker.take() {
@@ -152,19 +198,45 @@ impl Drop for LoopbackHttpServer {
 
 struct HttpState {
     token: String,
-    clips_dir: PathBuf,
+    clips_dir: Mutex<PathBuf>,
     config_path: PathBuf,
     config: Arc<Mutex<AppConfig>>,
+    runtime: Arc<DaemonRuntime>,
+}
+
+impl HttpState {
+    fn current_clips_dir(&self) -> PathBuf {
+        self.config
+            .lock()
+            .output_dir
+            .clone()
+            .unwrap_or_else(|| self.clips_dir.lock().clone())
+    }
+}
+
+fn allowed_cors_origin(origin: Option<&str>) -> Option<&str> {
+    let orig = origin?.trim();
+    if orig == "null"
+        || orig.starts_with("http://127.0.0.1")
+        || orig.starts_with("http://localhost")
+        || orig.starts_with("http://wry.localhost")
+        || orig.starts_with("https://wry.localhost")
+        || orig.starts_with("https://tauri.localhost")
+    {
+        Some(orig)
+    } else {
+        None
+    }
 }
 
 fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Result<()> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
 
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
+    if read_capped_line(&mut reader, &mut req_line, 4096)? == 0 {
         return Ok(());
     }
     let parts: Vec<&str> = req_line.split_whitespace().collect();
@@ -172,6 +244,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
         return write_json_response(
             &mut stream,
             400,
+            None,
             &serde_json::json!({ "error": "bad request" }),
         );
     }
@@ -181,10 +254,29 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
     let mut content_length: usize = 0;
     let mut auth_header = String::new();
     let mut range_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+    let mut header_bytes = req_line.len();
 
-    loop {
+    for line_idx in 0..=MAX_HEADER_LINES {
+        if line_idx == MAX_HEADER_LINES {
+            return write_json_response(
+                &mut stream,
+                431,
+                None,
+                &serde_json::json!({ "error": "too many headers" }),
+            );
+        }
         let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
+        let n = read_capped_line(&mut reader, &mut line, 4096)?;
+        header_bytes += n;
+        if header_bytes > MAX_HEADER_BYTES {
+            return write_json_response(
+                &mut stream,
+                431,
+                None,
+                &serde_json::json!({ "error": "headers too large" }),
+            );
+        }
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -192,17 +284,30 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
             match key.as_str() {
-                "content-length" => content_length = val.parse().unwrap_or(0).min(4 * 1024 * 1024),
+                "content-length" => {
+                    let parsed = val.parse::<usize>().unwrap_or(0);
+                    if parsed > MAX_BODY_BYTES {
+                        return write_json_response(
+                            &mut stream,
+                            413,
+                            None,
+                            &serde_json::json!({ "error": "payload too large" }),
+                        );
+                    }
+                    content_length = parsed;
+                }
                 "authorization" => auth_header = val.to_string(),
                 "x-qlen-token" => auth_header = format!("Bearer {val}"),
                 "range" => range_header = Some(val.to_string()),
+                "origin" => origin_header = Some(val.to_string()),
                 _ => {}
             }
         }
     }
 
+    let cors = allowed_cors_origin(origin_header.as_deref());
     if method == "OPTIONS" {
-        return write_cors_preflight(&mut stream);
+        return write_cors_preflight(&mut stream, cors);
     }
 
     let (path, query) = raw_target
@@ -222,6 +327,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
         return write_json_response(
             &mut stream,
             401,
+            cors,
             &serde_json::json!({ "error": "unauthorized" }),
         );
     }
@@ -231,16 +337,79 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
         reader.read_exact(&mut body)?;
     }
 
+    let clips_dir = state.current_clips_dir();
+
     match (method, path) {
+        ("GET", "/api/status") => {
+            let st = state.runtime.live_status();
+            let cfg = state.config.lock().clone();
+            write_json_response(
+                &mut stream,
+                200,
+                cors,
+                &serde_json::json!({
+                    "state": st.state,
+                    "elapsed_secs": st.elapsed_secs,
+                    "ring_buffered_secs": st.ring_buffered_secs,
+                    "ring_ram_bytes": st.ring_ram_bytes,
+                    "active_output_path": st.active_output_path,
+                    "markers_in_session": st.markers_in_session,
+                    "last_error": st.last_error,
+                    "encoder_name": st.encoder_name,
+                    "capture_dimensions": st.capture_dimensions,
+                    "instant_replay_enabled": cfg.instant_replay_enabled,
+                    "replay_duration_secs": cfg.replay_duration_secs,
+                    "capture_target": cfg.capture_target,
+                    "hotkeys": cfg.hotkeys,
+                }),
+            )
+        }
+        ("POST", "/api/record/toggle") => {
+            let resp = state
+                .runtime
+                .handle_command(IpcCommand::RecordToggle { out_path: None });
+            let code = if resp.ok { 200 } else { 400 };
+            write_json_response(&mut stream, code, cors, &resp)
+        }
+        ("POST", "/api/replay/save") => {
+            let req = serde_json::from_slice::<ReplaySaveBody>(&body).ok();
+            let resp = state.runtime.handle_command(IpcCommand::SaveClip {
+                duration_secs: req.and_then(|r| r.duration_secs),
+                out_path: None,
+            });
+            let code = if resp.ok { 200 } else { 400 };
+            write_json_response(&mut stream, code, cors, &resp)
+        }
+        ("GET", "/api/targets") => {
+            let cap = default_capture_backend();
+            let monitors = cap.enumerate_monitors().unwrap_or_default();
+            let windows = cap.enumerate_windows().unwrap_or_default();
+            write_json_response(
+                &mut stream,
+                200,
+                cors,
+                &serde_json::json!({
+                    "monitors": monitors.into_iter().map(|m| serde_json::json!({
+                        "id": m.id, "name": m.name, "width": m.width, "height": m.height,
+                        "refresh_hz": m.refresh_hz, "is_primary": m.is_primary, "is_hdr": m.is_hdr
+                    })).collect::<Vec<_>>(),
+                    "windows": windows.into_iter().map(|w| serde_json::json!({
+                        "id": w.id, "title": w.title, "process_name": w.process_name,
+                        "pid": w.pid, "width": w.width, "height": w.height
+                    })).collect::<Vec<_>>(),
+                }),
+            )
+        }
         ("GET", "/api/clips") => {
-            let clips = scan_clips_dir(&state.clips_dir);
+            let clips = scan_clips_dir(&clips_dir);
             let total_bytes: u64 = clips.iter().map(|c| c.size_bytes).sum();
             let max_gb = state.config.lock().retention_max_gb;
             write_json_response(
                 &mut stream,
                 200,
+                cors,
                 &serde_json::json!({
-                    "clips_dir": state.clips_dir,
+                    "clips_dir": clips_dir,
                     "total_bytes": total_bytes,
                     "retention_max_gb": max_gb,
                     "clips": clips,
@@ -249,7 +418,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
         }
         ("GET", "/api/config") => {
             let cfg = state.config.lock().clone();
-            write_json_response(&mut stream, 200, &cfg)
+            write_json_response(&mut stream, 200, cors, &cfg)
         }
         ("POST", "/api/config") => match serde_json::from_slice::<AppConfig>(&body) {
             Ok(new_cfg) => {
@@ -257,24 +426,31 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                     return write_json_response(
                         &mut stream,
                         500,
+                        cors,
                         &serde_json::json!({ "error": e.to_string() }),
                     );
                 }
-                *state.config.lock() = new_cfg.clone();
-                write_json_response(&mut stream, 200, &new_cfg)
+                if let Some(dir) = &new_cfg.output_dir {
+                    *state.clips_dir.lock() = dir.clone();
+                }
+                sync_windows_autostart(new_cfg.launch_at_startup);
+                state.runtime.apply_updated_config(new_cfg.clone());
+                write_json_response(&mut stream, 200, cors, &new_cfg)
             }
             Err(e) => write_json_response(
                 &mut stream,
                 400,
+                cors,
                 &serde_json::json!({ "error": format!("invalid config JSON: {e}") }),
             ),
         },
         ("GET", "/api/update/check") => {
             match check_github_release(DEFAULT_GITHUB_REPO, env!("CARGO_PKG_VERSION")) {
-                Ok(report) => write_json_response(&mut stream, 200, &report),
+                Ok(report) => write_json_response(&mut stream, 200, cors, &report),
                 Err(e) => write_json_response(
                     &mut stream,
                     200,
+                    cors,
                     &serde_json::json!({
                         "current_version": env!("CARGO_PKG_VERSION"),
                         "latest_version": env!("CARGO_PKG_VERSION"),
@@ -285,32 +461,40 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
             }
         }
         ("POST", "/api/update/apply") => match std::env::current_exe() {
-            Ok(exe) => match download_verify_and_apply_update(
-                DEFAULT_GITHUB_REPO,
-                env!("CARGO_PKG_VERSION"),
-                &exe,
-                &[],
-            ) {
-                Ok(report) => {
-                    let res = write_json_response(&mut stream, 200, &report);
-                    if report.relaunched {
-                        // Exit old process cleanly after the new binary is running.
-                        thread::spawn(|| {
-                            thread::sleep(Duration::from_millis(350));
-                            std::process::exit(0);
-                        });
+            Ok(exe) => {
+                let pid_str = std::process::id().to_string();
+                let relaunch_args = ["--wait-pid", pid_str.as_str()];
+                match download_verify_and_apply_update(
+                    DEFAULT_GITHUB_REPO,
+                    env!("CARGO_PKG_VERSION"),
+                    &exe,
+                    &relaunch_args,
+                ) {
+                    Ok(report) => {
+                        let res = write_json_response(&mut stream, 200, cors, &report);
+                        if report.relaunched {
+                            // Gracefully shut down live capture, tray, hotkeys, and IPC so the
+                            // newly launched binary cleanly removes `.old` and binds hotkeys.
+                            let rt = Arc::clone(&state.runtime);
+                            thread::spawn(move || {
+                                thread::sleep(Duration::from_millis(200));
+                                let _ = rt.handle_command(IpcCommand::Shutdown);
+                            });
+                        }
+                        res
                     }
-                    res
+                    Err(e) => write_json_response(
+                        &mut stream,
+                        500,
+                        cors,
+                        &serde_json::json!({ "error": e.to_string() }),
+                    ),
                 }
-                Err(e) => write_json_response(
-                    &mut stream,
-                    500,
-                    &serde_json::json!({ "error": e.to_string() }),
-                ),
-            },
+            }
             Err(e) => write_json_response(
                 &mut stream,
                 500,
+                cors,
                 &serde_json::json!({ "error": format!("cannot locate current executable: {e}") }),
             ),
         },
@@ -325,6 +509,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
             write_json_response(
                 &mut stream,
                 200,
+                cors,
                 &serde_json::json!({
                     "os": std::env::consts::OS,
                     "capture_backend": cap.name(),
@@ -339,37 +524,45 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
             )
         }
         ("POST", "/api/markers") => match serde_json::from_slice::<AddMarkerBody>(&body) {
-            Ok(req) => match add_marker_to_clip(&state.clips_dir, &req) {
+            Ok(req) => match add_marker_to_clip(&clips_dir, &req) {
                 Ok(markers) => write_json_response(
                     &mut stream,
                     200,
+                    cors,
                     &serde_json::json!({ "ok": true, "markers": markers }),
                 ),
-                Err(e) => write_json_response(&mut stream, 400, &serde_json::json!({ "error": e })),
+                Err(e) => {
+                    write_json_response(&mut stream, 400, cors, &serde_json::json!({ "error": e }))
+                }
             },
             Err(e) => write_json_response(
                 &mut stream,
                 400,
+                cors,
                 &serde_json::json!({ "error": e.to_string() }),
             ),
         },
         ("POST", "/api/trim") => match serde_json::from_slice::<TrimBody>(&body) {
-            Ok(req) => match run_lossless_trim(&state.clips_dir, &req) {
-                Ok(val) => write_json_response(&mut stream, 200, &val),
-                Err(e) => write_json_response(&mut stream, 400, &serde_json::json!({ "error": e })),
+            Ok(req) => match run_lossless_trim(&clips_dir, &req) {
+                Ok(val) => write_json_response(&mut stream, 200, cors, &val),
+                Err(e) => {
+                    write_json_response(&mut stream, 400, cors, &serde_json::json!({ "error": e }))
+                }
             },
             Err(e) => write_json_response(
                 &mut stream,
                 400,
+                cors,
                 &serde_json::json!({ "error": e.to_string() }),
             ),
         },
         ("POST", "/api/share") => match serde_json::from_slice::<ShareBody>(&body) {
             Ok(req) => {
-                let Some(path) = safe_clip_path(&state.clips_dir, &req.file_name) else {
+                let Some(path) = safe_clip_path(&clips_dir, &req.file_name) else {
                     return write_json_response(
                         &mut stream,
                         400,
+                        cors,
                         &serde_json::json!({ "error": "invalid clip filename" }),
                     );
                 };
@@ -381,10 +574,11 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                     sdr_tonemap_for_web: req.sdr_tonemap_for_web,
                     copy_to_clipboard: true,
                 }) {
-                    Ok(outcome) => write_json_response(&mut stream, 200, &outcome),
+                    Ok(outcome) => write_json_response(&mut stream, 200, cors, &outcome),
                     Err(e) => write_json_response(
                         &mut stream,
                         500,
+                        cors,
                         &serde_json::json!({ "error": e.to_string() }),
                     ),
                 }
@@ -392,60 +586,117 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
             Err(e) => write_json_response(
                 &mut stream,
                 400,
+                cors,
                 &serde_json::json!({ "error": e.to_string() }),
             ),
         },
         ("POST", "/api/reveal") => match serde_json::from_slice::<RevealBody>(&body) {
             Ok(req) => {
-                let Some(path) = safe_clip_path(&state.clips_dir, &req.file_name) else {
+                let Some(path) = safe_clip_path(&clips_dir, &req.file_name) else {
                     return write_json_response(
                         &mut stream,
                         400,
+                        cors,
                         &serde_json::json!({ "error": "invalid clip filename" }),
                     );
                 };
                 let _ = reveal_in_file_manager(&path);
-                write_json_response(&mut stream, 200, &serde_json::json!({ "ok": true }))
+                write_json_response(&mut stream, 200, cors, &serde_json::json!({ "ok": true }))
             }
             Err(e) => write_json_response(
                 &mut stream,
                 400,
+                cors,
                 &serde_json::json!({ "error": e.to_string() }),
             ),
         },
         ("DELETE", p) if p.starts_with("/api/clips/") => {
             let name = percent_decode(&p["/api/clips/".len()..]);
-            let Some(path) = safe_clip_path(&state.clips_dir, &name) else {
+            let Some(path) = safe_clip_path(&clips_dir, &name) else {
                 return write_json_response(
                     &mut stream,
                     400,
+                    cors,
                     &serde_json::json!({ "error": "invalid clip filename" }),
                 );
             };
-            // Lesson #26: retry delete cleanly and never leave orphaned sidecar files.
-            delete_with_retry(&path);
+            if let Err(err) = trash_or_delete_file(&path) {
+                return write_json_response(
+                    &mut stream,
+                    500,
+                    cors,
+                    &serde_json::json!({ "error": err }),
+                );
+            }
             let sc = sidecar_path_for_clip(&path);
             if sc.exists() {
-                delete_with_retry(&sc);
+                let _ = trash_or_delete_file(&sc);
             }
-            write_json_response(&mut stream, 200, &serde_json::json!({ "ok": true }))
+            write_json_response(&mut stream, 200, cors, &serde_json::json!({ "ok": true }))
         }
-        ("GET", p) if p.starts_with("/media/") => {
+        (m, p) if (m == "GET" || m == "HEAD") && p.starts_with("/media/") => {
             let name = percent_decode(&p["/media/".len()..]);
-            let Some(path) = safe_clip_path(&state.clips_dir, &name) else {
+            let Some(path) = safe_clip_path(&clips_dir, &name) else {
                 return write_json_response(
                     &mut stream,
                     404,
+                    cors,
                     &serde_json::json!({ "error": "not found" }),
                 );
             };
-            serve_media_range(&mut stream, &path, range_header.as_deref())
+            serve_media_range(
+                &mut stream,
+                &path,
+                range_header.as_deref(),
+                m == "HEAD",
+                cors,
+            )
         }
         _ => write_json_response(
             &mut stream,
             404,
+            cors,
             &serde_json::json!({ "error": "endpoint not found" }),
         ),
+    }
+}
+
+fn read_capped_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    let mut buf = Vec::with_capacity(128);
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = (pos + 1).min(max_bytes.saturating_sub(total));
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(pos + 1);
+            total += take;
+            break;
+        }
+        let take = available.len().min(max_bytes.saturating_sub(total));
+        buf.extend_from_slice(&available[..take]);
+        let avail_len = available.len();
+        reader.consume(avail_len);
+        total += take;
+        if total >= max_bytes {
+            break;
+        }
+    }
+    *out = String::from_utf8_lossy(&buf).into_owned();
+    Ok(total)
+}
+
+fn cors_header_line(cors: Option<&str>) -> String {
+    match cors {
+        Some(origin) => format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"),
+        None => String::new(),
     }
 }
 
@@ -453,11 +704,18 @@ fn serve_media_range(
     stream: &mut TcpStream,
     path: &Path,
     range_header: Option<&str>,
+    head_only: bool,
+    cors: Option<&str>,
 ) -> std::io::Result<()> {
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(_) => {
-            return write_json_response(stream, 404, &serde_json::json!({ "error": "not found" }));
+            return write_json_response(
+                stream,
+                404,
+                cors,
+                &serde_json::json!({ "error": "not found" }),
+            );
         }
     };
     let total_len = file.metadata()?.len();
@@ -466,27 +724,59 @@ fn serve_media_range(
         Some("webp") => "image/webp",
         _ => "video/mp4",
     };
+    let cors_hdr = cors_header_line(cors);
 
     if let Some(rh) = range_header.and_then(|r| r.strip_prefix("bytes=")) {
-        if let Some((start_s, end_s)) = rh.split_once('-') {
-            let start = start_s.trim().parse::<u64>().unwrap_or(0);
-            let end = if end_s.trim().is_empty() {
-                total_len.saturating_sub(1)
+        let first_spec = rh.split(',').next().unwrap_or("").trim();
+        if let Some((start_s, end_s)) = first_spec.split_once('-') {
+            let start_s = start_s.trim();
+            let end_s = end_s.trim();
+            let parsed_range: Option<(u64, u64)> = if total_len == 0 {
+                None
+            } else if start_s.is_empty() {
+                // Suffix byte range: `bytes=-N` -> last N bytes.
+                end_s.parse::<u64>().ok().and_then(|suffix| {
+                    if suffix == 0 {
+                        None
+                    } else {
+                        let start = total_len.saturating_sub(suffix);
+                        Some((start, total_len - 1))
+                    }
+                })
+            } else if end_s.is_empty() {
+                start_s.parse::<u64>().ok().and_then(|start| {
+                    if start < total_len {
+                        Some((start, total_len - 1))
+                    } else {
+                        None
+                    }
+                })
             } else {
-                end_s
-                    .trim()
-                    .parse::<u64>()
-                    .unwrap_or(total_len.saturating_sub(1))
-                    .min(total_len.saturating_sub(1))
+                match (start_s.parse::<u64>(), end_s.parse::<u64>()) {
+                    (Ok(start), Ok(end)) if start <= end && start < total_len => {
+                        Some((start, end.min(total_len - 1)))
+                    }
+                    _ => None,
+                }
             };
-            if start <= end && start < total_len {
+
+            if let Some((start, end)) = parsed_range {
                 let chunk_len = (end - start) + 1;
                 let header = format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total_len}\r\nContent-Length: {chunk_len}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total_len}\r\nContent-Length: {chunk_len}\r\n{cors_hdr}Connection: close\r\n\r\n"
                 );
                 stream.write_all(header.as_bytes())?;
-                file.seek(SeekFrom::Start(start))?;
-                copy_exact_bytes(&mut file, stream, chunk_len)?;
+                if !head_only {
+                    file.seek(SeekFrom::Start(start))?;
+                    copy_exact_bytes(&mut file, stream, chunk_len)?;
+                }
+                stream.flush()?;
+                return Ok(());
+            } else {
+                let header = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total_len}\r\nContent-Length: 0\r\n{cors_hdr}Connection: close\r\n\r\n"
+                );
+                stream.write_all(header.as_bytes())?;
                 stream.flush()?;
                 return Ok(());
             }
@@ -494,10 +784,12 @@ fn serve_media_range(
     }
 
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Length: {total_len}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Length: {total_len}\r\n{cors_hdr}Connection: close\r\n\r\n"
     );
     stream.write_all(header.as_bytes())?;
-    copy_exact_bytes(&mut file, stream, total_len)?;
+    if !head_only {
+        copy_exact_bytes(&mut file, stream, total_len)?;
+    }
     stream.flush()?;
     Ok(())
 }
@@ -549,7 +841,8 @@ fn scan_clips_dir(dir: &Path) -> Vec<ClipListItem> {
             .unwrap_or(0);
 
         let sc = ClipSidecar::load(&sidecar_path_for_clip(&path)).ok();
-        let (title, duration_ms, width, height, fps, capture_mode, markers) = match sc {
+        let (title, duration_ms, width, height, fps, audio_tracks, capture_mode, markers) = match sc
+        {
             Some(s) => (
                 s.source_title
                     .unwrap_or_else(|| file_name.trim_end_matches(".mp4").to_string()),
@@ -557,6 +850,7 @@ fn scan_clips_dir(dir: &Path) -> Vec<ClipListItem> {
                 s.width,
                 s.height,
                 s.fps_num / s.fps_den.max(1),
+                s.audio_tracks,
                 s.capture_mode,
                 s.markers,
             ),
@@ -566,11 +860,12 @@ fn scan_clips_dir(dir: &Path) -> Vec<ClipListItem> {
                 1920,
                 1080,
                 60,
+                1,
                 CaptureModeKind::Display,
                 Vec::new(),
             ),
         };
-        let is_clip = duration_ms > 0 && duration_ms <= 180_000;
+        let is_clip = file_name.contains("_clip") || (duration_ms > 0 && duration_ms <= 180_000);
         out.push(ClipListItem {
             file_name,
             title,
@@ -580,6 +875,7 @@ fn scan_clips_dir(dir: &Path) -> Vec<ClipListItem> {
             width,
             height,
             fps,
+            audio_tracks,
             capture_mode,
             is_clip,
             markers,
@@ -611,16 +907,31 @@ fn add_marker_to_clip(dir: &Path, req: &AddMarkerBody) -> Result<Vec<TimelineMar
     Ok(sc.markers)
 }
 
+fn unique_trim_filename(dir: &Path, stem: &str) -> (String, PathBuf) {
+    let base = format!("{stem}_trim.mp4");
+    let first = dir.join(&base);
+    if !first.exists() {
+        return (base, first);
+    }
+    for n in 2..1000u32 {
+        let name = format!("{stem}_trim_{n}.mp4");
+        let cand = dir.join(&name);
+        if !cand.exists() {
+            return (name, cand);
+        }
+    }
+    let fallback = format!("{stem}_trim_{}.mp4", std::process::id());
+    (fallback.clone(), dir.join(fallback))
+}
+
 fn run_lossless_trim(dir: &Path, req: &TrimBody) -> Result<serde_json::Value, String> {
     let src = safe_clip_path(dir, &req.file_name).ok_or_else(|| "invalid filename".to_string())?;
     let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
-    let out_name = format!("{stem}_trim.mp4");
-    let dst = dir.join(&out_name);
+    let (out_name, dst) = unique_trim_filename(dir, stem);
     let t0 = std::time::Instant::now();
     let rep = lossless_trim_mp4(&src, &dst, req.start_ms, req.end_ms).map_err(|e| e.to_string())?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    // Create sidecar for the new trimmed clip cleanly.
     let sc_dst = sidecar_path_for_clip(&dst);
     let mut sc = ClipSidecar::load(&sidecar_path_for_clip(&src)).unwrap_or_else(|_| {
         ClipSidecar::new(
@@ -663,25 +974,80 @@ fn safe_clip_path(dir: &Path, name: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let candidate = dir.join(name);
-    if candidate.exists() {
-        Some(candidate)
+    let lower = name.to_ascii_lowercase();
+    let allowed_ext = lower.ends_with(".mp4")
+        || lower.ends_with(".qlen.json")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".webp");
+    if !allowed_ext {
+        return None;
+    }
+    let canon_dir = fs::canonicalize(dir).ok()?;
+    let canon_file = fs::canonicalize(dir.join(name)).ok()?;
+    if canon_file.starts_with(&canon_dir) && canon_file.is_file() {
+        Some(canon_file)
     } else {
         None
     }
 }
 
-fn delete_with_retry(path: &Path) {
+fn trash_or_delete_file(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        if send_to_windows_recycle_bin(path) && !path.exists() {
+            return Ok(());
+        }
+    }
+    delete_with_retry(path)
+}
+
+#[cfg(target_os = "windows")]
+fn send_to_windows_recycle_bin(path: &Path) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+        SHFILEOPSTRUCTW,
+    };
+
+    // Strip extended-length `\\?\` prefix returned by `fs::canonicalize`, as SHFileOperationW
+    // expects standard Win32 double-null-terminated paths.
+    let raw = path.to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let mut wide: Vec<u16> = clean.encode_utf16().collect();
+    wide.push(0);
+    wide.push(0);
+
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0) as u16,
+        ..Default::default()
+    };
+    unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() }
+}
+
+fn delete_with_retry(path: &Path) -> Result<(), String> {
+    let mut last_err = String::new();
     for attempt in 0..5u32 {
-        if fs::remove_file(path).is_ok() || !path.exists() {
-            return;
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(_) if !path.exists() => return Ok(()),
+            Err(e) => last_err = e.to_string(),
         }
         thread::sleep(Duration::from_millis(50 * u64::from(attempt + 1)));
     }
+    if path.exists() {
+        Err(format!("failed to delete {}: {last_err}", path.display()))
+    } else {
+        Ok(())
+    }
 }
 
-fn write_cors_preflight(stream: &mut TcpStream) -> std::io::Result<()> {
-    let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Qlen-Token, Range\r\nConnection: close\r\n\r\n";
+fn write_cors_preflight(stream: &mut TcpStream, cors: Option<&str>) -> std::io::Result<()> {
+    let cors_hdr = cors_header_line(cors);
+    let resp = format!(
+        "HTTP/1.1 204 No Content\r\n{cors_hdr}Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Qlen-Token, Range\r\nConnection: close\r\n\r\n"
+    );
     stream.write_all(resp.as_bytes())?;
     stream.flush()
 }
@@ -689,6 +1055,7 @@ fn write_cors_preflight(stream: &mut TcpStream) -> std::io::Result<()> {
 fn write_json_response<T: Serialize>(
     stream: &mut TcpStream,
     status: u16,
+    cors: Option<&str>,
     body: &T,
 ) -> std::io::Result<()> {
     let json = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
@@ -697,10 +1064,15 @@ fn write_json_response<T: Serialize>(
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
+        431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
+    let cors_hdr = cors_header_line(cors);
     let hdr = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{cors_hdr}Connection: close\r\n\r\n",
         json.len()
     );
     stream.write_all(hdr.as_bytes())?;
@@ -757,59 +1129,84 @@ mod tests {
     }
 
     #[test]
-    fn loopback_http_enforces_token_and_serves_206_range_and_clips() {
+    fn loopback_http_enforces_token_cors_and_serves_206_range_and_416() {
         let dir = tempdir().expect("tempdir");
-        let clip_path = dir.path().join("demo.mp4");
-        let idr: Vec<u8> = vec![
-            0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x29, 0xAC, 0xD9, 0x00, 0x00, 0x00, 0x01,
-            0x68, 0xEE, 0x3C, 0xB0, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xA0,
+        let mp4 = dir.path().join("demo.mp4");
+        let idr = vec![
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x29, 0xAC, 0xD9, 0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0xB0, 0,
+            0, 0, 1, 0x65, 0x88, 0x84, 0x21,
         ];
         let vcfg = VideoTrackConfig::new_h264(1920, 1080, 60, 1);
-        let pkt = EncodedPacket {
-            track_id: 0,
-            media: MediaKind::Video,
-            pts_us: 0,
-            dts_us: 0,
-            duration_us: 16_667,
-            is_keyframe: true,
-            format: BitstreamFormat::AnnexB,
-            data: Bytes::from(idr),
-        };
-        write_fast_start_mp4_to_path(&clip_path, &vcfg, &[], &[pkt]).expect("write demo mp4");
+        write_fast_start_mp4_to_path(
+            &mp4,
+            &vcfg,
+            &[],
+            &[EncodedPacket {
+                track_id: 0,
+                media: MediaKind::Video,
+                pts_us: 0,
+                dts_us: 0,
+                duration_us: 16_667,
+                is_keyframe: true,
+                format: BitstreamFormat::AnnexB,
+                data: Bytes::from(idr),
+            }],
+        )
+        .expect("mux");
 
-        let token = "testtoken123456".to_string();
         let cfg = Arc::new(Mutex::new(AppConfig::default()));
-        let mut srv = LoopbackHttpServer::start(
-            token.clone(),
+        let rt = Arc::new(DaemonRuntime::new(AppConfig::default()));
+        let srv = LoopbackHttpServer::start_with_runtime(
+            "secret-tok".into(),
             dir.path().to_path_buf(),
             dir.path().join("config.json"),
             cfg,
+            rt,
         )
         .expect("start http");
 
-        // 1. Missing token -> 401
+        // 1. Unauthorized request rejected, remote Origin NOT echoed!
         let unauth = http_get(
             srv.port,
-            "GET /api/clips HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            "GET /api/clips HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n",
         );
         assert!(unauth.starts_with("HTTP/1.1 401"));
+        assert!(!unauth.contains("Access-Control-Allow-Origin"));
 
-        // 2. Valid token -> 200 with demo.mp4 listed
-        let ok = http_get(
+        // 2. Authorized request with localhost origin succeeds & returns clip.
+        let clips = http_get(
             srv.port,
-            &format!("GET /api/clips HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n"),
+            "GET /api/clips HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nAuthorization: Bearer secret-tok\r\n\r\n",
         );
-        assert!(ok.starts_with("HTTP/1.1 200"));
-        assert!(ok.contains("demo.mp4"));
+        assert!(clips.starts_with("HTTP/1.1 200"));
+        assert!(clips.contains("Access-Control-Allow-Origin: http://127.0.0.1"));
+        assert!(clips.contains("demo.mp4"));
 
-        // 3. HTTP Range request on /media/demo.mp4 -> 206 Partial Content
+        // 3. Range 206 + suffix range + 416 out-of-bounds + HEAD.
         let range = http_get(
             srv.port,
-            &format!("GET /media/demo.mp4?token={token} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-15\r\n\r\n"),
+            "GET /media/demo.mp4?token=secret-tok HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-15\r\n\r\n",
         );
         assert!(range.starts_with("HTTP/1.1 206 Partial Content"));
         assert!(range.contains("Content-Length: 16"));
 
-        srv.stop();
+        let suffix = http_get(
+            srv.port,
+            "GET /media/demo.mp4?token=secret-tok HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=-8\r\n\r\n",
+        );
+        assert!(suffix.starts_with("HTTP/1.1 206 Partial Content"));
+        assert!(suffix.contains("Content-Length: 8"));
+
+        let oob = http_get(
+            srv.port,
+            "GET /media/demo.mp4?token=secret-tok HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=999999-1000000\r\n\r\n",
+        );
+        assert!(oob.starts_with("HTTP/1.1 416 Range Not Satisfiable"));
+
+        let head = http_get(
+            srv.port,
+            "HEAD /media/demo.mp4?token=secret-tok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        assert!(head.starts_with("HTTP/1.1 200 OK"));
     }
 }

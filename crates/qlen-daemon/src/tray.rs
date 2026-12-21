@@ -12,8 +12,8 @@ pub enum TrayAction {
 
 #[cfg(target_os = "windows")]
 pub mod win {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{mpsc, Arc, OnceLock};
     use std::thread::{self, JoinHandle};
 
     use parking_lot::Mutex;
@@ -28,9 +28,10 @@ pub mod win {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
         DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, RegisterClassW,
-        SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, MF_GRAYED, MF_SEPARATOR,
-        MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
-        WM_DESTROY, WM_LBUTTONDBLCLK, WM_QUIT, WM_RBUTTONUP, WNDCLASSW,
+        RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON,
+        MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+        WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_QUIT, WM_RBUTTONUP,
+        WNDCLASSW,
     };
 
     use super::TrayAction;
@@ -39,6 +40,7 @@ pub mod win {
 
     const WM_TRAY_EVENT: u32 = WM_APP + 1;
     const WM_TRAY_UPDATE_STATE: u32 = WM_APP + 2;
+    static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
     const IDM_STATUS: usize = 1000;
     const IDM_SAVE_REPLAY: usize = 1001;
@@ -91,11 +93,14 @@ pub mod win {
             let stop_flag = Arc::new(AtomicBool::new(false));
             let hwnd_c = Arc::clone(&hwnd);
             let stop_c = Arc::clone(&stop_flag);
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
 
             let worker = thread::Builder::new()
                 .name("qlen-tray".into())
-                .spawn(move || tray_thread_main(hwnd_c, stop_c))
+                .spawn(move || tray_thread_main(hwnd_c, stop_c, ready_tx))
                 .ok();
+
+            let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(2));
 
             Self {
                 hwnd,
@@ -148,8 +153,16 @@ pub mod win {
         }
     }
 
-    fn tray_thread_main(hwnd_slot: Arc<Mutex<isize>>, stop: Arc<AtomicBool>) {
+    fn tray_thread_main(
+        hwnd_slot: Arc<Mutex<isize>>,
+        stop: Arc<AtomicBool>,
+        ready_tx: mpsc::SyncSender<()>,
+    ) {
         unsafe {
+            let tb_msg_name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+            let tb_msg = RegisterWindowMessageW(PCWSTR(tb_msg_name.as_ptr()));
+            WM_TASKBAR_CREATED.store(tb_msg, Ordering::Release);
+
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let class_name: Vec<u16> = "QlenTrayMessageWindow\0".encode_utf16().collect();
             let wc = WNDCLASSW {
@@ -175,6 +188,7 @@ pub mod win {
                 None,
             ) else {
                 warn!("Failed to create native tray message window");
+                let _ = ready_tx.send(());
                 return;
             };
 
@@ -184,6 +198,7 @@ pub mod win {
                 (s.visual, s.status_label.clone())
             };
             update_shell_icon(hwnd, visual, &tip, true);
+            let _ = ready_tx.send(());
 
             let mut msg = MSG::default();
             while !stop.load(Ordering::Relaxed) && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -279,7 +294,18 @@ pub mod win {
                 LRESULT(0)
             }
             WM_DESTROY => LRESULT(0),
-            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            other => {
+                let tb = WM_TASKBAR_CREATED.load(Ordering::Acquire);
+                if tb != 0 && other == tb {
+                    let (visual, tip) = {
+                        let s = shared().lock();
+                        (s.visual, s.status_label.clone())
+                    };
+                    update_shell_icon(hwnd, visual, &tip, true);
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
         }
     }
 
@@ -334,6 +360,8 @@ pub mod win {
                 hwnd,
                 None,
             );
+            // Required by Win32 so clicking outside dismisses the context menu reliably.
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
         }
     }

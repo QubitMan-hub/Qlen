@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
-use qlen_core::{ColorSpace, PixelFormat};
+use qlen_core::{shared_monotonic_us, ColorSpace, PixelFormat};
 use tracing::{debug, warn};
 use windows::core::{factory, Interface};
 use windows::Foundation::TypedEventHandler;
@@ -32,28 +32,28 @@ use crate::{
 };
 
 struct FrameSignal {
-    pending: Mutex<bool>,
-    closed: Mutex<bool>,
+    state: Mutex<(bool, bool)>, // (pending, closed)
     condvar: Condvar,
 }
 
 impl FrameSignal {
     fn new() -> Self {
         Self {
-            pending: Mutex::new(false),
-            closed: Mutex::new(false),
+            state: Mutex::new((false, false)),
             condvar: Condvar::new(),
         }
     }
 
     fn notify_frame(&self) {
-        let mut p = self.pending.lock();
-        *p = true;
+        let mut s = self.state.lock();
+        s.0 = true;
         self.condvar.notify_one();
     }
 
     fn notify_closed(&self) {
-        *self.closed.lock() = true;
+        let mut s = self.state.lock();
+        s.1 = true;
+        s.0 = true;
         self.condvar.notify_all();
     }
 }
@@ -74,7 +74,6 @@ pub struct WgcCaptureStream {
     /// Small GPU-only VRAM ring so WGC pool frames can be released immediately without CPU copy.
     vram_ring: Vec<ID3D11Texture2D>,
     vram_ring_idx: usize,
-    start_instant: Instant,
     stopped: bool,
 }
 
@@ -246,7 +245,6 @@ impl WgcCaptureStream {
             output_dims,
             vram_ring,
             vram_ring_idx: 0,
-            start_instant: Instant::now(),
             stopped: false,
         })
     }
@@ -310,7 +308,7 @@ impl CaptureStream for WgcCaptureStream {
 
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         let frame = loop {
-            if *self.signal.closed.lock() {
+            if self.signal.state.lock().1 {
                 return Err(CaptureError::StreamInterrupted(
                     "capture target window/monitor closed".into(),
                 ));
@@ -322,12 +320,17 @@ impl CaptureStream for WgcCaptureStream {
             if now >= deadline {
                 return Err(CaptureError::Timeout);
             }
-            let mut pending = self.signal.pending.lock();
-            if !*pending {
-                let remaining = deadline.saturating_duration_since(now);
-                let _ = self.signal.condvar.wait_for(&mut pending, remaining);
+            let mut state = self.signal.state.lock();
+            if state.1 {
+                return Err(CaptureError::StreamInterrupted(
+                    "capture target window/monitor closed".into(),
+                ));
             }
-            *pending = false;
+            if !state.0 {
+                let remaining = deadline.saturating_duration_since(now);
+                let _ = self.signal.condvar.wait_for(&mut state, remaining);
+            }
+            state.0 = false;
         };
 
         let content_size = frame
@@ -347,6 +350,24 @@ impl CaptureStream for WgcCaptureStream {
                 .map_err(|e| CaptureError::StreamInterrupted(format!("GetInterface failed: {e}")))?
         };
 
+        // Guard CopyResource against WGC frames still carrying the pre-resize texture dimensions.
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        let mut dst_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            src_tex.GetDesc(&mut src_desc);
+            self.vram_ring[self.vram_ring_idx].GetDesc(&mut dst_desc);
+        }
+        if src_desc.Width != dst_desc.Width || src_desc.Height != dst_desc.Height {
+            self.vram_ring = allocate_vram_ring(
+                &self.shared.device,
+                src_desc.Width.max(16),
+                src_desc.Height.max(16),
+                self.pixel_format,
+                3,
+            )?;
+            self.vram_ring_idx = 0;
+        }
+
         // GPU-to-GPU VRAM copy into our private 3-texture ring (<0.05 ms, 0% CPU, zero PCIe readback)
         // so we can immediately release the WGC pool frame back to Windows compositor.
         let dst_tex = self.vram_ring[self.vram_ring_idx].clone();
@@ -356,7 +377,7 @@ impl CaptureStream for WgcCaptureStream {
         }
         let _ = frame.Close();
 
-        let pts_us = self.start_instant.elapsed().as_micros() as i64;
+        let pts_us = shared_monotonic_us();
         let gpu_frame = Arc::new(WinGpuFrame {
             device: self.shared.device.clone(),
             context: self.shared.context.clone(),

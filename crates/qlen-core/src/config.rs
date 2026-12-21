@@ -126,6 +126,8 @@ pub struct AppConfig {
     pub capture_target: CaptureTargetConfig,
     pub output_dir: Option<PathBuf>,
     pub retention_max_gb: u32,
+    #[serde(default)]
+    pub launch_at_startup: bool,
     pub audio: AudioConfig,
     pub hotkeys: HotkeyConfig,
 }
@@ -148,9 +150,84 @@ impl Default for AppConfig {
             capture_target: CaptureTargetConfig::default(),
             output_dir: None,
             retention_max_gb: 50,
+            launch_at_startup: false,
             audio: AudioConfig::default(),
             hotkeys: HotkeyConfig::default(),
         }
+    }
+}
+
+/// Returns the user-private roaming config directory (`%APPDATA%\Qlen` on Windows,
+/// `~/Library/Application Support/Qlen` on macOS, `$XDG_CONFIG_HOME/qlen` on Linux).
+pub fn default_config_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("Qlen");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Qlen");
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg).join("qlen");
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| PathBuf::from(h).join(".config").join("qlen"))
+        .unwrap_or_else(|| std::env::temp_dir().join("qlen"))
+}
+
+/// Returns the user-private local app-data directory for WebView2 data & IPC discovery files
+/// (`%LOCALAPPDATA%\Qlen` on Windows, `~/Library/Application Support/Qlen` on macOS,
+/// `$XDG_RUNTIME_DIR/qlen` or `$XDG_STATE_HOME/qlen` on Linux).
+pub fn default_local_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local).join("Qlen");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Qlen");
+        }
+    }
+    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR") {
+        return PathBuf::from(rt).join("qlen");
+    }
+    if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
+        return PathBuf::from(state).join("qlen");
+    }
+    default_config_dir()
+}
+
+pub fn default_config_path() -> PathBuf {
+    default_config_dir().join("config.json")
+}
+
+pub fn default_clips_dir() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Movies").join("Qlen")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        home.join("Videos").join("Qlen")
     }
 }
 
@@ -182,7 +259,8 @@ pub fn load_or_init_config(path: &Path) -> CoreResult<ConfigLoadOutcome> {
     }
 
     let raw = fs::read_to_string(path)?;
-    match serde_json::from_str::<AppConfig>(&raw) {
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    match serde_json::from_str::<AppConfig>(trimmed) {
         Ok(mut cfg) => {
             if cfg.version == 0 || cfg.version > CURRENT_CONFIG_VERSION {
                 warn!(

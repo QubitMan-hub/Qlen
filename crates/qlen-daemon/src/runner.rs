@@ -2,11 +2,14 @@ use std::env;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
+#[cfg(not(target_os = "windows"))]
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use qlen_core::{
-    check_github_release, cleanup_stale_old_binary, download_verify_and_apply_update,
-    load_or_init_config, repair_fmp4_in_place, AppConfig, DEFAULT_GITHUB_REPO,
+    check_github_release, cleanup_stale_old_binary, default_clips_dir, default_config_path,
+    download_verify_and_apply_update, load_or_init_config, repair_fmp4_in_place, AppConfig,
+    DEFAULT_GITHUB_REPO,
 };
 use qlen_export::{plan_export, ExportPlan, ExportPreset};
 use qlen_hotkey::{plan_combat_tolerant_registrations, HotkeyAction, KeyCombo};
@@ -29,18 +32,177 @@ pub enum UiLaunchStrategy {
 }
 
 pub fn default_data_paths() -> (PathBuf, PathBuf) {
-    let base = env::var_os("USERPROFILE")
-        .or_else(|| env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    let clips_dir = base.join("Videos").join("Qlen");
-    let config_path = base.join(".config").join("qlen").join("config.json");
-    (clips_dir, config_path)
+    (default_clips_dir(), default_config_path())
 }
 
-/// Starts the headless native tray daemon (`0.00%` idle CPU, `<10 MB` private RAM, zero WebView
+/// Waits up to 5 seconds for `old_pid` to terminate after an atomic self-update before deleting
+/// `.old` or acquiring global hotkeys / single-instance mutex.
+pub fn wait_for_pid_exit(old_pid: u32) {
+    if old_pid == 0 || old_pid == std::process::id() {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, old_pid) {
+                let _ = WaitForSingleObject(handle, 5000);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// RAII guard for the OS single-instance daemon mutex (`Local\QlenDaemonSingleton` on Windows).
+pub struct SingleInstanceGuard {
+    #[cfg(target_os = "windows")]
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+impl SingleInstanceGuard {
+    /// Attempts to acquire the single-instance lock. Returns `None` if another Qlen daemon is
+    /// already running in this user session.
+    pub fn try_acquire() -> Option<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            use windows::core::PCWSTR;
+            use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+            use windows::Win32::System::Threading::CreateMutexW;
+
+            let name: Vec<u16> = "Local\\QlenDaemonSingleton\0".encode_utf16().collect();
+            let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()? };
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return None;
+            }
+            Some(Self { handle })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Some(Self {})
+        }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::Foundation::CloseHandle;
+            if !self.handle.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+}
+
+/// Focuses an already-open Qlen UI window if present, returning `true` if focused.
+pub fn focus_existing_ui_window() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+        let title: Vec<u16> = "Qlen\0".encode_utf16().collect();
+        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) } {
+            if !hwnd.is_invalid() {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Syncs Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` for `"Qlen"`.
+pub fn sync_windows_autostart(enabled: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+            KEY_SET_VALUE, REG_SZ,
+        };
+
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+            .encode_utf16()
+            .collect();
+        let val_name: Vec<u16> = "Qlen\0".encode_utf16().collect();
+        let mut hkey = HKEY::default();
+        let opened = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if opened.is_err() {
+            return;
+        }
+
+        if enabled {
+            if let Ok(exe) = env::current_exe() {
+                let cmd_line = format!("\"{}\" --background\0", exe.display());
+                let wide: Vec<u16> = cmd_line.encode_utf16().collect();
+                let bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2)
+                };
+                unsafe {
+                    let _ = RegSetValueExW(
+                        hkey,
+                        PCWSTR(val_name.as_ptr()),
+                        Some(0),
+                        REG_SZ,
+                        Some(bytes),
+                    );
+                }
+            }
+        } else {
+            unsafe {
+                let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
+            }
+        }
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = enabled;
+    }
+}
+
+/// Starts the headless native tray daemon (`0.000%` idle CPU, `<10 MB` private RAM, zero WebView
 /// initialization inside the daemon process).
-pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy) -> ExitCode {
+pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) -> ExitCode {
+    let Some(_singleton) = SingleInstanceGuard::try_acquire() else {
+        // Another Qlen daemon is already running: focus or open the UI window cleanly and exit.
+        if !focus_existing_ui_window() {
+            spawn_ui_on_demand(ui_strategy, false);
+        }
+        return ExitCode::SUCCESS;
+    };
+
     if let Ok(exe) = env::current_exe() {
         cleanup_stale_old_binary(&exe);
     }
@@ -50,9 +212,15 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy) -> ExitCode {
         .map(|o| o.into_config())
         .unwrap_or_default();
     let clips_dir = cfg.output_dir.clone().unwrap_or(default_clips_dir);
-    let runtime = Arc::new(DaemonRuntime::new(cfg.clone()));
+    sync_windows_autostart(cfg.launch_at_startup);
 
-    // Startup crash recovery: repair any unfinalized fMP4 in clips_dir in place (Stage 1 #1).
+    let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
+    let runtime = Arc::new(DaemonRuntime::new_live(
+        Arc::clone(&shared_cfg),
+        clips_dir.clone(),
+    ));
+
+    // Startup crash recovery: repair ONLY unfinalized fragmented fMP4s (never touches normal MP4s).
     let repaired = runtime.repair_unfinalized_in_dir(&clips_dir);
     if repaired > 0 {
         info!(repaired, "Startup crash-recovery completed");
@@ -77,12 +245,12 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy) -> ExitCode {
     );
 
     let shared_token = generate_session_token();
-    let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
-    let _http_server = match LoopbackHttpServer::start(
+    let _http_server = match LoopbackHttpServer::start_with_runtime(
         shared_token.clone(),
         clips_dir.clone(),
         config_path,
-        shared_cfg,
+        Arc::clone(&shared_cfg),
+        Arc::clone(&runtime),
     ) {
         Ok(h) => h,
         Err(err) => {
@@ -107,15 +275,13 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy) -> ExitCode {
 
     #[cfg(target_os = "windows")]
     let (_tray, _hud, _hotkeys) = {
+        use qlen_core::RecorderState;
+
         use crate::hud::{win::FloatingHud, HudMode};
         use crate::icons::TrayVisualState;
         use crate::tray::{win::NativeTray, TrayAction};
 
         let hud = Arc::new(FloatingHud::start());
-        if cfg.show_hud_pill && cfg.instant_replay_enabled {
-            hud.set_mode(HudMode::Armed);
-        }
-
         let initial_visual = if cfg.instant_replay_enabled {
             TrayVisualState::Armed
         } else {
@@ -129,60 +295,118 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy) -> ExitCode {
 
         let rt_tray = Arc::clone(&runtime);
         let hud_tray = Arc::clone(&hud);
-        let tray = NativeTray::start(initial_visual, initial_label, move |action| match action {
-            TrayAction::SaveReplay => {
-                let _ = rt_tray.handle_command(IpcCommand::SaveClip {
-                    duration_secs: None,
-                    out_path: None,
-                });
-                hud_tray.set_mode(HudMode::SavedToast {
-                    message: "Saved clip".into(),
-                });
-            }
-            TrayAction::ToggleRecord => {
-                let resp = rt_tray.handle_command(IpcCommand::RecordStart { out_path: None });
-                if resp.ok {
-                    hud_tray.set_mode(HudMode::Recording { elapsed_secs: 0 });
-                } else {
-                    let _ = rt_tray.handle_command(IpcCommand::RecordStop);
-                    hud_tray.set_mode(HudMode::Armed);
+        let tray = Arc::new(NativeTray::start(
+            initial_visual,
+            initial_label,
+            move |action| match action {
+                TrayAction::SaveReplay => {
+                    let resp = rt_tray.handle_command(IpcCommand::SaveClip {
+                        duration_secs: None,
+                        out_path: None,
+                    });
+                    if resp.ok {
+                        hud_tray.set_mode(HudMode::SavedToast {
+                            message: "Saved clip".into(),
+                        });
+                    }
                 }
-            }
-            TrayAction::DropBookmark => {
-                let _ = rt_tray.handle_command(IpcCommand::Mark { label: None });
-            }
-            TrayAction::OpenLibrary | TrayAction::OpenSettings => {
-                spawn_ui_on_demand(ui_strategy, matches!(action, TrayAction::OpenSettings));
-            }
-            TrayAction::Quit => {
-                let _ = rt_tray.handle_command(IpcCommand::Shutdown);
-            }
-        });
+                TrayAction::ToggleRecord => {
+                    let resp = rt_tray.handle_command(IpcCommand::RecordToggle { out_path: None });
+                    if resp.ok && resp.message.contains("saved") {
+                        hud_tray.set_mode(HudMode::SavedToast {
+                            message: "Saved video".into(),
+                        });
+                    }
+                }
+                TrayAction::DropBookmark => {
+                    let resp = rt_tray.handle_command(IpcCommand::Mark { label: None });
+                    if resp.ok {
+                        hud_tray.set_mode(HudMode::SavedToast {
+                            message: "Bookmark".into(),
+                        });
+                    }
+                }
+                TrayAction::OpenLibrary | TrayAction::OpenSettings => {
+                    spawn_ui_on_demand(ui_strategy, matches!(action, TrayAction::OpenSettings));
+                }
+                TrayAction::Quit => {
+                    let _ = rt_tray.handle_command(IpcCommand::Shutdown);
+                }
+            },
+        ));
+
+        // Wire LiveCaptureEngine state changes directly into Tray icon + HUD pill + live 1s timer!
+        if let Some(eng) = runtime.engine() {
+            let tray_sync = Arc::clone(&tray);
+            let hud_sync = Arc::clone(&hud);
+            let cfg_sync = Arc::clone(&shared_cfg);
+            eng.set_state_listener(Arc::new(move |st| {
+                let c = cfg_sync.lock().clone();
+                match st.state {
+                    RecorderState::Recording => {
+                        let m = st.elapsed_secs / 60;
+                        let s = st.elapsed_secs % 60;
+                        tray_sync.set_state(
+                            TrayVisualState::Recording,
+                            format!("Qlen  ·  Recording {m:02}:{s:02}"),
+                        );
+                        if c.show_hud_pill {
+                            hud_sync.set_mode(HudMode::Recording {
+                                elapsed_secs: st.elapsed_secs,
+                            });
+                        } else {
+                            hud_sync.set_mode(HudMode::Hidden);
+                        }
+                    }
+                    RecorderState::Buffering | RecorderState::SavingReplay => {
+                        tray_sync.set_state(
+                            TrayVisualState::Armed,
+                            format!("Qlen  ·  Replay Armed ({}s)", c.replay_duration_secs),
+                        );
+                        if c.show_hud_pill {
+                            hud_sync.set_mode(HudMode::Armed);
+                        } else {
+                            hud_sync.set_mode(HudMode::Hidden);
+                        }
+                    }
+                    RecorderState::Idle | RecorderState::Stopping | RecorderState::Error => {
+                        tray_sync.set_state(TrayVisualState::Idle, "Qlen  ·  Idle".to_string());
+                        hud_sync.set_mode(HudMode::Hidden);
+                    }
+                }
+            }));
+        }
 
         let rt_hk = Arc::clone(&runtime);
         let hud_hk = Arc::clone(&hud);
         let hotkeys =
             qlen_hotkey::win::WinHotkeyService::start(hotkey_plan, move |action| match action {
                 HotkeyAction::SaveReplay => {
-                    let _ = rt_hk.handle_command(IpcCommand::SaveClip {
+                    let resp = rt_hk.handle_command(IpcCommand::SaveClip {
                         duration_secs: None,
                         out_path: None,
                     });
-                    hud_hk.set_mode(HudMode::SavedToast {
-                        message: "Saved clip".into(),
-                    });
+                    if resp.ok {
+                        hud_hk.set_mode(HudMode::SavedToast {
+                            message: "Saved clip".into(),
+                        });
+                    }
                 }
                 HotkeyAction::ToggleRecord => {
-                    let resp = rt_hk.handle_command(IpcCommand::RecordStart { out_path: None });
-                    if resp.ok {
-                        hud_hk.set_mode(HudMode::Recording { elapsed_secs: 0 });
-                    } else {
-                        let _ = rt_hk.handle_command(IpcCommand::RecordStop);
-                        hud_hk.set_mode(HudMode::Armed);
+                    let resp = rt_hk.handle_command(IpcCommand::RecordToggle { out_path: None });
+                    if resp.ok && resp.message.contains("saved") {
+                        hud_hk.set_mode(HudMode::SavedToast {
+                            message: "Saved video".into(),
+                        });
                     }
                 }
                 HotkeyAction::AddBookmark => {
-                    let _ = rt_hk.handle_command(IpcCommand::Mark { label: None });
+                    let resp = rt_hk.handle_command(IpcCommand::Mark { label: None });
+                    if resp.ok {
+                        hud_hk.set_mode(HudMode::SavedToast {
+                            message: "Bookmark".into(),
+                        });
+                    }
                 }
             })
             .ok();
@@ -190,11 +414,26 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy) -> ExitCode {
         (tray, hud, hotkeys)
     };
 
-    #[cfg(not(target_os = "windows"))]
-    let _ = ui_strategy;
+    // Auto-arm Instant Replay RAM ring asynchronously so IPC + loopback HTTP + UI respond in
+    // <50 ms immediately on launch without blocking on GPU/WGC warmup.
+    {
+        let rt_arm = Arc::clone(&runtime);
+        let _ = std::thread::Builder::new()
+            .name("qlen-arm-startup".into())
+            .spawn(move || {
+                rt_arm.arm_if_enabled();
+            });
+    }
+
+    // First-launch / manual launch clarity: open the clean UI window immediately unless started
+    // with `--background` (e.g. Windows startup autostart).
+    if open_ui_on_launch {
+        spawn_ui_on_demand(ui_strategy, false);
+    }
 
     info!(
         port = server.endpoint.port,
+        http_port = _http_server.port,
         discovery = %disc_path.display(),
         "Qlen headless daemon listening on 127.0.0.1"
     );
@@ -207,8 +446,10 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn spawn_ui_on_demand(strategy: UiLaunchStrategy, open_settings: bool) {
+    if !open_settings && focus_existing_ui_window() {
+        return;
+    }
     let Ok(exe) = env::current_exe() else {
         return;
     };
@@ -258,15 +499,19 @@ pub fn run_cli_command(args: &[String]) -> ExitCode {
         "probe" => run_probe(),
         "status" => run_ipc(IpcCommand::Status),
         "record" => {
-            let sub = args.get(1).map(String::as_str).unwrap_or("start");
+            let sub = args.get(1).map(String::as_str).unwrap_or("toggle");
             match sub {
                 "start" => {
                     let out_path = args.get(2).map(PathBuf::from);
                     run_ipc(IpcCommand::RecordStart { out_path })
                 }
                 "stop" => run_ipc(IpcCommand::RecordStop),
+                "toggle" => {
+                    let out_path = args.get(2).map(PathBuf::from);
+                    run_ipc(IpcCommand::RecordToggle { out_path })
+                }
                 other => {
-                    eprintln!("Unknown record action: {other} (expected start|stop)");
+                    eprintln!("Unknown record action: {other} (expected start|stop|toggle)");
                     ExitCode::FAILURE
                 }
             }
@@ -333,11 +578,13 @@ fn print_cli_help() {
         env!("CARGO_PKG_VERSION")
     );
     println!("Usage:");
-    println!("  Qlen                                     Start headless tray daemon (default)");
+    println!("  Qlen [--background]                      Start tray daemon (opens UI unless --background)");
     println!("  Qlen --ui | --settings                   Open on-demand native UI window (exits to 0 MB on close)");
     println!("  Qlen probe                               List monitors, isolated windows, audio, and GPU encoders");
     println!("  Qlen status                              Query running Qlen daemon state over loopback IPC");
-    println!("  Qlen record <start|stop> [out.mp4]       Start or stop continuous recording");
+    println!(
+        "  Qlen record <start|stop|toggle> [out]    Start, stop, or toggle continuous recording"
+    );
     println!(
         "  Qlen clip [--secs N] [--out clip.mp4]    Save instant replay clip from RAM ring buffer"
     );
@@ -400,11 +647,12 @@ fn cmd_update(args: &[String]) -> ExitCode {
             eprintln!("Cannot determine current executable path");
             return ExitCode::FAILURE;
         };
+        let pid_str = std::process::id().to_string();
         match download_verify_and_apply_update(
             DEFAULT_GITHUB_REPO,
             env!("CARGO_PKG_VERSION"),
             &exe,
-            &[],
+            &["--wait-pid", pid_str.as_str()],
         ) {
             Ok(report) => {
                 if let Ok(pretty) = serde_json::to_string_pretty(&report) {

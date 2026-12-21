@@ -1,23 +1,24 @@
-use std::collections::hash_map::RandomState;
 use std::fs;
-use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use qlen_core::{
-    atomic_write_json, repair_fmp4_in_place, ActiveSessionRegistry, AppConfig, MarkerKind,
-    MonotonicClock, RecorderState, StateMachine, SystemMonotonicClock, TimelineMarker,
+    atomic_write_json, default_clips_dir, default_local_data_dir, repair_fmp4_in_place,
+    ActiveSessionRegistry, AppConfig, MarkerKind, MonotonicClock, RecorderState, StateMachine,
+    SystemMonotonicClock, TimelineMarker,
 };
 use qlen_export::{plan_export, ExportPlan, ExportPreset};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-/// Discovery file written atomically by `qlen-daemon serve` for local `qlen` CLI & `qlen-ui-shell`.
+use crate::engine::{generate_unique_media_path, LiveCaptureEngine, LiveEngineStatus};
+
+/// Discovery file written atomically by `Qlen` daemon in the user-private app-data directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonEndpointInfo {
     pub port: u16,
@@ -42,6 +43,10 @@ pub enum IpcCommand {
         out_path: Option<PathBuf>,
     },
     RecordStop,
+    RecordToggle {
+        #[serde(default)]
+        out_path: Option<PathBuf>,
+    },
     SaveClip {
         #[serde(default)]
         duration_secs: Option<u32>,
@@ -90,11 +95,13 @@ impl IpcResponse {
     }
 }
 
-/// Shared runtime state owned by `qlen-daemon` and mutated cleanly via IPC or hotkeys.
+/// Shared runtime state owned by the Qlen daemon and mutated cleanly via IPC, HTTP, tray, or hotkeys.
 pub struct DaemonRuntime {
-    pub config: AppConfig,
+    pub config: Arc<Mutex<AppConfig>>,
+    pub clips_dir: Mutex<PathBuf>,
     pub clock: SystemMonotonicClock,
-    pub active_sessions: ActiveSessionRegistry,
+    pub active_sessions: Arc<ActiveSessionRegistry>,
+    engine: Option<Arc<LiveCaptureEngine>>,
     state_machine: Mutex<StateMachine>,
     session_start_ms: Mutex<Option<u64>>,
     markers: Mutex<Vec<TimelineMarker>>,
@@ -104,11 +111,15 @@ pub struct DaemonRuntime {
 }
 
 impl DaemonRuntime {
+    /// Creates a lightweight in-memory runtime (used by headless unit tests).
     pub fn new(config: AppConfig) -> Self {
+        let clips_dir = config.output_dir.clone().unwrap_or_else(default_clips_dir);
         Self {
-            config,
+            config: Arc::new(Mutex::new(config)),
+            clips_dir: Mutex::new(clips_dir),
             clock: SystemMonotonicClock::new(),
-            active_sessions: ActiveSessionRegistry::new(),
+            active_sessions: Arc::new(ActiveSessionRegistry::new()),
+            engine: None,
             state_machine: Mutex::new(StateMachine::new()),
             session_start_ms: Mutex::new(None),
             markers: Mutex::new(Vec::new()),
@@ -118,12 +129,85 @@ impl DaemonRuntime {
         }
     }
 
+    /// Creates a production live runtime sharing `config` with `LoopbackHttpServer` and wired
+    /// directly to `LiveCaptureEngine` (WGC + MF + WASAPI + RAM ring + crash-safe fMP4).
+    pub fn new_live(config: Arc<Mutex<AppConfig>>, clips_dir: PathBuf) -> Self {
+        let active_sessions = Arc::new(ActiveSessionRegistry::new());
+        let engine = Arc::new(LiveCaptureEngine::new(Arc::clone(&active_sessions)));
+        Self {
+            config,
+            clips_dir: Mutex::new(clips_dir),
+            clock: SystemMonotonicClock::new(),
+            active_sessions,
+            engine: Some(engine),
+            state_machine: Mutex::new(StateMachine::new()),
+            session_start_ms: Mutex::new(None),
+            markers: Mutex::new(Vec::new()),
+            repaired_on_startup: Mutex::new(0),
+            shutdown_flag: AtomicBool::new(false),
+            wake_port: AtomicU16::new(0),
+        }
+    }
+
+    pub fn engine(&self) -> Option<&Arc<LiveCaptureEngine>> {
+        self.engine.as_ref()
+    }
+
+    pub fn current_clips_dir(&self) -> PathBuf {
+        self.config
+            .lock()
+            .output_dir
+            .clone()
+            .unwrap_or_else(|| self.clips_dir.lock().clone())
+    }
+
     pub fn set_wake_port(&self, port: u16) {
         self.wake_port.store(port, Ordering::Release);
     }
 
-    /// Scans `dir` on daemon startup for any unfinalized `.mp4` files outside `active_sessions`
-    /// and repairs them in place without copying payload bytes (Stage 1 #1 + Lesson #4).
+    /// Arms Instant Replay immediately on startup when `instant_replay_enabled == true`.
+    pub fn arm_if_enabled(&self) {
+        let cfg = self.config.lock().clone();
+        if cfg.instant_replay_enabled {
+            if let Some(eng) = &self.engine {
+                if let Err(err) = eng.arm_replay(&cfg) {
+                    warn!(error = %err, "Initial Instant Replay auto-arm failed (will retry on user action)");
+                }
+            }
+        }
+    }
+
+    /// Hot-reloads updated settings into the live engine immediately without restart.
+    pub fn apply_updated_config(&self, new_cfg: AppConfig) {
+        if let Some(dir) = &new_cfg.output_dir {
+            *self.clips_dir.lock() = dir.clone();
+        }
+        *self.config.lock() = new_cfg.clone();
+        if let Some(eng) = &self.engine {
+            eng.apply_config(&new_cfg);
+        }
+    }
+
+    pub fn live_status(&self) -> LiveEngineStatus {
+        if let Some(eng) = &self.engine {
+            eng.status()
+        } else {
+            let sm = self.state_machine.lock();
+            LiveEngineStatus {
+                state: sm.state(),
+                elapsed_secs: self
+                    .session_start_ms
+                    .lock()
+                    .map(|s| self.clock.now_ms().saturating_sub(s) / 1_000)
+                    .unwrap_or(0),
+                markers_in_session: self.markers.lock().len(),
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Scans `dir` on daemon startup for any unfinalized fragmented `.mp4` files outside
+    /// `active_sessions` and repairs them in place without touching finalized Fast-Start MP4s.
     pub fn repair_unfinalized_in_dir(&self, dir: &Path) -> u32 {
         if self.active_sessions.is_active(dir) || !dir.exists() {
             return 0;
@@ -160,71 +244,46 @@ impl DaemonRuntime {
     pub fn handle_command(&self, cmd: IpcCommand) -> IpcResponse {
         match cmd {
             IpcCommand::Status => {
-                let state = self.state_machine.lock().state();
-                let markers = self.markers.lock().len();
-                let repaired = *self.repaired_on_startup.lock();
+                let st = self.live_status();
+                let cfg = self.config.lock().clone();
                 IpcResponse::ok(
                     "daemon online",
                     Some(serde_json::json!({
-                        "pid": std::process::id(),
-                        "state": state,
-                        "codec": self.config.video_codec.as_str(),
-                        "instant_replay_enabled": self.config.instant_replay_enabled,
-                        "markers_in_session": markers,
-                        "repaired_on_startup": repaired,
+                        "state": st.state,
                         "uptime_ms": self.clock.now_ms(),
+                        "elapsed_secs": st.elapsed_secs,
+                        "ring_buffered_secs": st.ring_buffered_secs,
+                        "ring_ram_bytes": st.ring_ram_bytes,
+                        "active_output_path": st.active_output_path,
+                        "instant_replay_enabled": cfg.instant_replay_enabled,
+                        "codec": cfg.video_codec.as_str(),
+                        "encoder_name": st.encoder_name,
+                        "capture_dimensions": st.capture_dimensions,
+                        "markers_in_session": st.markers_in_session,
+                        "repaired_on_startup": *self.repaired_on_startup.lock(),
+                        "last_error": st.last_error,
+                        "pid": std::process::id(),
                     })),
                 )
             }
-            IpcCommand::RecordStart { out_path } => {
-                let mut sm = self.state_machine.lock();
-                match sm.transition(RecorderState::Recording) {
-                    Ok(_) => {
-                        *self.session_start_ms.lock() = Some(self.clock.now_ms());
-                        self.markers.lock().clear();
-                        IpcResponse::ok(
-                            "recording started",
-                            Some(serde_json::json!({
-                                "state": RecorderState::Recording,
-                                "out_path": out_path,
-                            })),
-                        )
-                    }
-                    Err(err) => IpcResponse::err(err.to_string()),
-                }
-            }
-            IpcCommand::RecordStop => {
-                let mut sm = self.state_machine.lock();
-                if let Err(err) = sm.transition(RecorderState::Stopping) {
-                    return IpcResponse::err(err.to_string());
-                }
-                let next = if self.config.instant_replay_enabled {
-                    RecorderState::Buffering
+            IpcCommand::RecordStart { out_path } => self.cmd_record_start(out_path),
+            IpcCommand::RecordStop => self.cmd_record_stop(),
+            IpcCommand::RecordToggle { out_path } => {
+                if self.live_status().state == RecorderState::Recording {
+                    self.cmd_record_stop()
                 } else {
-                    RecorderState::Idle
-                };
-                let _ = sm.transition(next);
-                let markers_count = self.markers.lock().len();
-                *self.session_start_ms.lock() = None;
-                IpcResponse::ok(
-                    "recording stopped",
-                    Some(serde_json::json!({
-                        "state": next,
-                        "markers_recorded": markers_count,
-                    })),
-                )
+                    self.cmd_record_start(out_path)
+                }
             }
             IpcCommand::SaveClip {
                 duration_secs,
                 out_path,
-            } => IpcResponse::ok(
-                "replay clip queued",
-                Some(serde_json::json!({
-                    "duration_secs": duration_secs.unwrap_or(self.config.replay_duration_secs),
-                    "out_path": out_path,
-                })),
-            ),
+            } => self.cmd_save_clip(duration_secs, out_path),
             IpcCommand::Mark { label } => {
+                if let Some(eng) = &self.engine {
+                    let marker = eng.add_marker(label);
+                    return IpcResponse::ok("marker added", serde_json::to_value(&marker).ok());
+                }
                 let now_ms = self.clock.now_ms();
                 let t_ms = self
                     .session_start_ms
@@ -239,22 +298,37 @@ impl DaemonRuntime {
                 self.markers.lock().push(marker.clone());
                 IpcResponse::ok("marker added", serde_json::to_value(&marker).ok())
             }
-            IpcCommand::Repair { path } => match repair_fmp4_in_place(&path) {
-                Ok(rep) => IpcResponse::ok(
-                    if rep.was_modified {
-                        "repaired in place"
-                    } else {
-                        "already clean"
-                    },
-                    Some(serde_json::json!({
-                        "was_modified": rep.was_modified,
-                        "valid_fragments": rep.valid_fragments,
-                        "truncated_bytes": rep.truncated_bytes,
-                        "duration_ms": rep.duration_ms,
-                    })),
-                ),
-                Err(err) => IpcResponse::err(err.to_string()),
-            },
+            IpcCommand::Repair { path } => {
+                // Security: restrict IPC repair strictly to `.mp4` files inside `clips_dir`.
+                let clips_dir = self.current_clips_dir();
+                let Ok(canon_dir) = fs::canonicalize(&clips_dir) else {
+                    return IpcResponse::err("clips directory is not accessible");
+                };
+                let Ok(canon_file) = fs::canonicalize(&path) else {
+                    return IpcResponse::err("target file does not exist");
+                };
+                if !canon_file.starts_with(&canon_dir)
+                    || canon_file.extension().and_then(|e| e.to_str()) != Some("mp4")
+                {
+                    return IpcResponse::err("repair path must be an .mp4 inside the clips folder");
+                }
+                match repair_fmp4_in_place(&canon_file) {
+                    Ok(rep) => IpcResponse::ok(
+                        if rep.was_modified {
+                            "repaired in place"
+                        } else {
+                            "already clean"
+                        },
+                        Some(serde_json::json!({
+                            "was_modified": rep.was_modified,
+                            "valid_fragments": rep.valid_fragments,
+                            "truncated_bytes": rep.truncated_bytes,
+                            "duration_ms": rep.duration_ms,
+                        })),
+                    ),
+                    Err(err) => IpcResponse::err(err.to_string()),
+                }
+            }
             IpcCommand::ExportPlan {
                 preset,
                 source_bytes,
@@ -281,11 +355,14 @@ impl DaemonRuntime {
                 Err(err) => IpcResponse::err(err.to_string()),
             },
             IpcCommand::Shutdown => {
+                if let Some(eng) = &self.engine {
+                    eng.shutdown();
+                }
                 self.shutdown_flag.store(true, Ordering::SeqCst);
                 let port = self.wake_port.load(Ordering::Acquire);
                 if port > 0 {
                     let _ = TcpStream::connect_timeout(
-                        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                        &SocketAddr::from(([127, 0, 0, 1], port)),
                         Duration::from_millis(100),
                     );
                 }
@@ -294,34 +371,195 @@ impl DaemonRuntime {
         }
     }
 
+    fn cmd_record_start(&self, out_path: Option<PathBuf>) -> IpcResponse {
+        let cfg = self.config.lock().clone();
+        let clips_dir = self.current_clips_dir();
+        let target_path = out_path.unwrap_or_else(|| generate_unique_media_path(&clips_dir, "rec"));
+
+        if let Some(eng) = &self.engine {
+            return match eng.start_recording(&cfg, target_path) {
+                Ok(path) => IpcResponse::ok(
+                    "recording started",
+                    Some(serde_json::json!({
+                        "state": RecorderState::Recording,
+                        "out_path": path,
+                    })),
+                ),
+                Err(err) => IpcResponse::err(err),
+            };
+        }
+
+        let mut sm = self.state_machine.lock();
+        if sm.state() == RecorderState::Recording {
+            return IpcResponse::err("recording is already active");
+        }
+        match sm.transition(RecorderState::Recording) {
+            Ok(_) => {
+                *self.session_start_ms.lock() = Some(self.clock.now_ms());
+                self.markers.lock().clear();
+                IpcResponse::ok(
+                    "recording started",
+                    Some(serde_json::json!({
+                        "state": RecorderState::Recording,
+                        "out_path": target_path,
+                    })),
+                )
+            }
+            Err(err) => IpcResponse::err(err.to_string()),
+        }
+    }
+
+    fn cmd_record_stop(&self) -> IpcResponse {
+        let cfg = self.config.lock().clone();
+        if let Some(eng) = &self.engine {
+            return match eng.stop_recording(cfg.instant_replay_enabled) {
+                Ok(saved) => IpcResponse::ok(
+                    "recording saved",
+                    Some(serde_json::json!({
+                        "state": if cfg.instant_replay_enabled { RecorderState::Buffering } else { RecorderState::Idle },
+                        "path": saved.path,
+                        "file_name": saved.file_name,
+                        "duration_ms": saved.duration_ms,
+                        "size_bytes": saved.size_bytes,
+                        "markers_recorded": saved.markers_count,
+                    })),
+                ),
+                Err(err) => IpcResponse::err(err),
+            };
+        }
+
+        let mut sm = self.state_machine.lock();
+        if sm.state() != RecorderState::Recording {
+            return IpcResponse::err("no active recording to stop");
+        }
+        if let Err(err) = sm.transition(RecorderState::Stopping) {
+            return IpcResponse::err(err.to_string());
+        }
+        let next = if cfg.instant_replay_enabled {
+            RecorderState::Buffering
+        } else {
+            RecorderState::Idle
+        };
+        let _ = sm.transition(next);
+        let markers_count = self.markers.lock().len();
+        *self.session_start_ms.lock() = None;
+        IpcResponse::ok(
+            "recording stopped",
+            Some(serde_json::json!({
+                "state": next,
+                "markers_recorded": markers_count,
+            })),
+        )
+    }
+
+    fn cmd_save_clip(&self, duration_secs: Option<u32>, out_path: Option<PathBuf>) -> IpcResponse {
+        let cfg = self.config.lock().clone();
+        let clips_dir = self.current_clips_dir();
+        let target_path =
+            out_path.unwrap_or_else(|| generate_unique_media_path(&clips_dir, "clip"));
+
+        if let Some(eng) = &self.engine {
+            return match eng.save_replay_clip(duration_secs, target_path) {
+                Ok(saved) => IpcResponse::ok(
+                    "replay clip saved",
+                    Some(serde_json::json!({
+                        "path": saved.path,
+                        "file_name": saved.file_name,
+                        "duration_ms": saved.duration_ms,
+                        "size_bytes": saved.size_bytes,
+                        "markers_recorded": saved.markers_count,
+                    })),
+                ),
+                Err(err) => IpcResponse::err(err),
+            };
+        }
+
+        IpcResponse::ok(
+            "replay clip queued",
+            Some(serde_json::json!({
+                "duration_secs": duration_secs.unwrap_or(cfg.replay_duration_secs),
+                "out_path": target_path,
+            })),
+        )
+    }
+
     pub fn should_shutdown(&self) -> bool {
         self.shutdown_flag.load(Ordering::SeqCst)
     }
 }
 
-/// Default path for the loopback IPC discovery file.
+/// User-private path for the loopback IPC discovery file (`%LOCALAPPDATA%\Qlen\daemon.ipc.json`
+/// on Windows, `$XDG_RUNTIME_DIR/qlen/daemon.ipc.json` or app-data dir on Unix).
 pub fn default_ipc_discovery_path() -> PathBuf {
-    std::env::temp_dir().join("qlen-daemon.ipc.json")
+    default_local_data_dir().join("daemon.ipc.json")
 }
 
-/// Generates a random per-run 256-bit hex auth token without external RNG crates.
+/// Generates a cryptographically strong 256-bit hex session token from the OS CSPRNG
+/// (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix).
 pub fn generate_session_token() -> String {
+    let mut raw = [0u8; 32];
+    fill_os_random(&mut raw);
     let mut out = String::with_capacity(64);
+    for b in raw {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn fill_os_random(buf: &mut [u8]) {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            return;
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            if f.read_exact(buf).is_ok() {
+                return;
+            }
+        }
+    }
+
+    // Fallback entropy mixer (only reachable if OS CSPRNG fails unexpectedly).
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let pid = u64::from(std::process::id());
-    for i in 0..4u64 {
-        let rs = RandomState::new();
-        let mut h = rs.build_hasher();
+    for (idx, chunk) in buf.chunks_mut(8).enumerate() {
+        let mut h = RandomState::new().build_hasher();
         h.write_u128(nanos);
-        h.write_u64(pid);
-        h.write_u64(i);
-        let word = h.finish();
-        out.push_str(&format!("{word:016x}"));
+        h.write_u32(std::process::id());
+        h.write_usize(idx);
+        let word = h.finish().to_le_bytes();
+        let n = chunk.len().min(8);
+        chunk[..n].copy_from_slice(&word[..n]);
     }
-    out
 }
 
 /// Starts a loopback-only (`127.0.0.1:0`) authenticated JSON-line IPC server.
@@ -354,6 +592,11 @@ impl IpcServer {
         };
         if let Err(err) = atomic_write_json(&discovery_path, &endpoint) {
             return Err(std::io::Error::other(err.to_string()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&discovery_path, fs::Permissions::from_mode(0o600));
         }
         Ok(Self {
             listener,
@@ -391,10 +634,11 @@ impl IpcServer {
     fn handle_connection(&self, mut stream: TcpStream) -> std::io::Result<()> {
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(12)));
         let mut line = String::new();
         {
-            let mut reader = BufReader::new(&stream);
+            use std::io::Read;
+            let mut reader = BufReader::new((&stream).take(64 * 1024));
             reader.read_line(&mut line)?;
         }
 
@@ -425,7 +669,7 @@ impl Drop for IpcServer {
 pub fn send_ipc_command(discovery_path: &Path, command: IpcCommand) -> Result<IpcResponse, String> {
     let raw = fs::read_to_string(discovery_path).map_err(|e| {
         format!(
-            "qlen-daemon is not running (cannot read {}): {e}",
+            "Qlen daemon is not running (cannot read {}): {e}",
             discovery_path.display()
         )
     })?;
@@ -440,8 +684,8 @@ pub fn send_ipc_command_to(
 ) -> Result<IpcResponse, String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], endpoint.port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-        .map_err(|e| format!("failed to connect to qlen-daemon on {addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        .map_err(|e| format!("failed to connect to Qlen daemon on {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let env = IpcEnvelope {
@@ -476,10 +720,14 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn ipc_enforces_token_auth_and_handles_record_mark_status_shutdown() {
+    fn ipc_enforces_token_auth_and_handles_record_toggle_mark_status_shutdown() {
         let dir = tempdir().expect("tempdir");
         let disc = dir.path().join("daemon.ipc.json");
-        let rt = Arc::new(DaemonRuntime::new(AppConfig::default()));
+        let cfg = AppConfig {
+            output_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let rt = Arc::new(DaemonRuntime::new(cfg));
         let server = IpcServer::bind(disc.clone(), Arc::clone(&rt)).expect("bind ipc");
         let bad_endpoint = DaemonEndpointInfo {
             port: server.endpoint.port,
@@ -497,10 +745,15 @@ mod tests {
         assert!(!unauth.ok);
         assert!(unauth.message.contains("unauthorized"));
 
-        // 2. Valid token succeeds for record start -> mark -> status -> record stop -> shutdown.
-        let rec = send_ipc_command(&disc, IpcCommand::RecordStart { out_path: None })
-            .expect("record start");
+        // 2. RecordToggle starts recording, second RecordToggle stops cleanly!
+        let rec = send_ipc_command(&disc, IpcCommand::RecordToggle { out_path: None })
+            .expect("record toggle start");
         assert!(rec.ok);
+
+        // Duplicate RecordStart while recording must return an error, NOT silent no-op.
+        let dup = send_ipc_command(&disc, IpcCommand::RecordStart { out_path: None })
+            .expect("dup record start");
+        assert!(!dup.ok);
 
         let mark = send_ipc_command(
             &disc,
@@ -511,23 +764,28 @@ mod tests {
         .expect("mark");
         assert!(mark.ok);
 
-        let st = send_ipc_command(&disc, IpcCommand::Status).expect("status");
-        assert!(st.ok);
-        assert_eq!(
-            st.data
-                .as_ref()
-                .and_then(|d| d.get("markers_in_session"))
-                .and_then(|v| v.as_u64()),
-            Some(1)
-        );
+        let status = send_ipc_command(&disc, IpcCommand::Status).expect("status");
+        assert!(status.ok);
+        assert_eq!(status.data.as_ref().expect("data")["markers_in_session"], 1);
 
-        let stop = send_ipc_command(&disc, IpcCommand::RecordStop).expect("stop");
+        let stop = send_ipc_command(&disc, IpcCommand::RecordToggle { out_path: None })
+            .expect("record toggle stop");
         assert!(stop.ok);
 
-        let down = send_ipc_command(&disc, IpcCommand::Shutdown).expect("shutdown");
-        assert!(down.ok);
+        // 3. IPC Repair outside clips_dir must be rejected.
+        let bad_repair = send_ipc_command(
+            &disc,
+            IpcCommand::Repair {
+                path: PathBuf::from("nonexistent_outside.mp4"),
+            },
+        )
+        .expect("bad repair");
+        assert!(!bad_repair.ok);
 
-        handle.join().expect("server thread exit");
-        assert!(!disc.exists(), "discovery file must be cleaned up on drop");
+        let bye = send_ipc_command(&disc, IpcCommand::Shutdown).expect("shutdown");
+        assert!(bye.ok);
+
+        handle.join().expect("ipc thread exit");
+        assert!(!disc.exists());
     }
 }
