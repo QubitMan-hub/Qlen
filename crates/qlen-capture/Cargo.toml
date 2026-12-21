@@ -12,6 +12,10 @@ workspace = true
 thiserror.workspace = true
 qlen-core.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
 [target.'cfg(target_os = "windows")'.dependencies]
 parking_lot.workspace = true
 tracing.workspace = true

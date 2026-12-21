@@ -1,4 +1,8 @@
 pub mod dsp;
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod mac;
 #[cfg(target_os = "windows")]
 pub mod win;
 
@@ -186,7 +190,15 @@ pub fn default_backend() -> Box<dyn AudioBackend> {
     {
         Box::new(win::WinAudioBackend)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(mac::MacAudioBackend)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(linux::LinuxAudioBackend)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         Box::new(StubAudioBackend)
     }

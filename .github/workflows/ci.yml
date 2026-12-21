@@ -46,8 +46,10 @@ jobs:
       - name: Run workspace unit & integration tests
         run: cargo test --workspace --all-targets
 
-      - name: Run daemon core selftest, CLI smoke & UI bundle smoke
+      - name: Run daemon core selftest, native probe, CLI, KMS helper & UI bundle smoke
         run: |
           cargo run --bin qlen-daemon -- selftest
+          cargo run --bin qlen-daemon -- probe
           cargo run --bin qlen -- help
           cargo run --bin qlen-ui-shell -- --smoke
+          cargo run --bin qlen-kms-helper -- --probe

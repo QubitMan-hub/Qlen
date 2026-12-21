@@ -1717,6 +1717,8 @@ version = "0.1.0"
 dependencies = [
  "parking_lot",
  "qlen-core",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tracing",
  "windows 0.61.3",
@@ -1792,6 +1794,14 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "windows 0.61.3",
+]
+
+[[package]]
+name = "qlen-kms-helper"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

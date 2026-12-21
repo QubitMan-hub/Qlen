@@ -1,5 +1,9 @@
 use qlen_capture::CapturedFrame;
 use qlen_core::{EncodedPacket, HdrMode, VideoCodec, VideoTrackConfig};
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod mac;
 #[cfg(target_os = "windows")]
 pub mod win;
 
@@ -123,7 +127,15 @@ pub fn default_backend() -> Box<dyn EncodeBackend> {
     {
         Box::new(win::WinEncodeBackend)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(mac::MacEncodeBackend)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(linux::LinuxEncodeBackend)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         Box::new(StubEncodeBackend)
     }
