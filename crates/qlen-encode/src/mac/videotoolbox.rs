@@ -466,6 +466,20 @@ impl MacVtVideoEncoder {
         })
     }
 
+    fn has_parameter_sets(&self) -> bool {
+        match self.track_config.codec {
+            VideoCodec::H264 => {
+                !self.track_config.sps.is_empty() && !self.track_config.pps.is_empty()
+            }
+            VideoCodec::Hevc => {
+                !self.track_config.vps.is_empty()
+                    && !self.track_config.sps.is_empty()
+                    && !self.track_config.pps.is_empty()
+            }
+            VideoCodec::Av1 => self.track_config.av1_config.is_some(),
+        }
+    }
+
     fn drain_packets(&mut self) -> Vec<EncodedPacket> {
         let Ok(mut guard) = self.cb_state.lock() else {
             return Vec::new();
@@ -549,6 +563,15 @@ impl VideoEncoder for MacVtVideoEncoder {
             )));
         }
 
+        // VideoToolbox invokes the output callback asynchronously; on the initial warmup keyframe
+        // (before codec parameter sets are populated), complete the frame synchronously so
+        // `track_config()` is guaranteed to carry avcC/hvcC/av1C before Fmp4Writer opens!
+        if force_keyframe && !self.has_parameter_sets() {
+            unsafe {
+                let _ = VTCompressionSessionCompleteFrames(self.session, CMTime::invalid());
+            }
+        }
+
         Ok(self.drain_packets())
     }
 
@@ -574,10 +597,22 @@ impl Drop for MacVtVideoEncoder {
 fn extract_codec_parameter_sets(desc: CMFormatDescriptionRef, state: &mut VtCallbackState) {
     match state.codec {
         VideoCodec::H264 => {
-            if !state.sps.is_empty() {
+            if !state.sps.is_empty() && !state.pps.is_empty() {
                 return;
             }
-            for idx in 0..2usize {
+            let mut param_count: usize = 0;
+            let _ = unsafe {
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    desc,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut param_count,
+                    ptr::null_mut(),
+                )
+            };
+            let count = param_count.clamp(2, 16);
+            for idx in 0..count {
                 let mut ptr_out: *const u8 = ptr::null();
                 let mut sz_out: usize = 0;
                 let st = unsafe {
@@ -592,20 +627,31 @@ fn extract_codec_parameter_sets(desc: CMFormatDescriptionRef, state: &mut VtCall
                 };
                 if st == 0 && !ptr_out.is_null() && sz_out > 0 {
                     let slice = unsafe { std::slice::from_raw_parts(ptr_out, sz_out).to_vec() };
-                    if idx == 0 {
-                        state.sps.push(slice);
-                    } else {
-                        state.pps.push(slice);
+                    match slice[0] & 0x1F {
+                        7 => state.sps.push(slice),
+                        8 => state.pps.push(slice),
+                        _ => {}
                     }
                 }
             }
         }
         VideoCodec::Hevc => {
-            if !state.sps.is_empty() {
+            if !state.vps.is_empty() && !state.sps.is_empty() && !state.pps.is_empty() {
                 return;
             }
-            // HEVC parameter sets: 0 = VPS, 1 = SPS, 2 = PPS.
-            for idx in 0..3usize {
+            let mut param_count: usize = 0;
+            let _ = unsafe {
+                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                    desc,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut param_count,
+                    ptr::null_mut(),
+                )
+            };
+            let count = param_count.clamp(3, 16);
+            for idx in 0..count {
                 let mut ptr_out: *const u8 = ptr::null();
                 let mut sz_out: usize = 0;
                 let st = unsafe {
@@ -620,10 +666,12 @@ fn extract_codec_parameter_sets(desc: CMFormatDescriptionRef, state: &mut VtCall
                 };
                 if st == 0 && !ptr_out.is_null() && sz_out > 0 {
                     let slice = unsafe { std::slice::from_raw_parts(ptr_out, sz_out).to_vec() };
-                    match idx {
-                        0 => state.vps.push(slice),
-                        1 => state.sps.push(slice),
-                        _ => state.pps.push(slice),
+                    // Inspect actual HEVC NAL unit type instead of assuming fixed 0/1/2 indices.
+                    match (slice[0] >> 1) & 0x3F {
+                        32 => state.vps.push(slice),
+                        33 => state.sps.push(slice),
+                        34 => state.pps.push(slice),
+                        _ => {}
                     }
                 }
             }

@@ -114,35 +114,37 @@ void qlen_mac_ui_init(
     size_t icon_len,
     const char *initial_status_utf8,
     bool initially_recording,
+    bool is_template_icon,
     QlenMacTrayCallback cb
 ) {
-    NSData *iconData = (icon_png && icon_len > 0)
-        ? [NSData dataWithBytes:icon_png length:icon_len]
-        : nil;
-    NSString *statusStr = initial_status_utf8
-        ? [NSString stringWithUTF8String:initial_status_utf8]
-        : @"Qlen  ·  Idle";
+    @autoreleasepool {
+        NSData *iconData = (icon_png && icon_len > 0)
+            ? [NSData dataWithBytes:icon_png length:icon_len]
+            : nil;
+        NSString *statusStr = initial_status_utf8
+            ? [NSString stringWithUTF8String:initial_status_utf8]
+            : @"Qlen  ·  Idle";
 
-    void (^initBlock)(void) = ^{
-        @autoreleasepool {
-            NSApplication *app = [NSApplication sharedApplication];
-            [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        void (^initBlock)(void) = ^{
+            @autoreleasepool {
+                NSApplication *app = [NSApplication sharedApplication];
+                [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
 
-            QlenMacUiController *ctrl = [[QlenMacUiController alloc] init];
-            ctrl.callback = cb;
-            ctrl.restoreMode = 0;
-            ctrl.restoreElapsed = 0;
+                QlenMacUiController *ctrl = [[QlenMacUiController alloc] init];
+                ctrl.callback = cb;
+                ctrl.restoreMode = 0;
+                ctrl.restoreElapsed = 0;
 
-            // 1. Native NSStatusItem menu bar icon + flat native NSMenu
-            NSStatusItem *item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-            if (iconData && item.button) {
-                NSImage *img = [[NSImage alloc] initWithData:iconData];
-                [img setSize:NSMakeSize(18, 18)];
-                [img setTemplate:NO];
-                item.button.image = img;
-                item.button.toolTip = statusStr;
-            }
-            ctrl.statusItem = item;
+                // 1. Native NSStatusItem menu bar icon + flat native NSMenu
+                NSStatusItem *item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+                if (iconData && item.button) {
+                    NSImage *img = [[NSImage alloc] initWithData:iconData];
+                    [img setSize:NSMakeSize(18, 18)];
+                    [img setTemplate:is_template_icon ? YES : NO];
+                    item.button.image = img;
+                    item.button.toolTip = statusStr;
+                }
+                ctrl.statusItem = item;
 
             NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Qlen"];
             [menu setAutoenablesItems:NO];
@@ -247,10 +249,11 @@ void qlen_mac_ui_init(
         }
     };
 
-    if ([NSThread isMainThread]) {
-        initBlock();
-    } else {
-        dispatch_sync(dispatch_get_main_queue(), initBlock);
+        if ([NSThread isMainThread]) {
+            initBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), initBlock);
+        }
     }
 }
 
@@ -258,55 +261,64 @@ void qlen_mac_tray_update(
     const uint8_t *icon_png,
     size_t icon_len,
     const char *status_utf8,
-    bool is_recording
+    bool is_recording,
+    bool is_template_icon
 ) {
-    NSData *iconData = (icon_png && icon_len > 0)
-        ? [NSData dataWithBytes:icon_png length:icon_len]
-        : nil;
-    NSString *statusStr = status_utf8
-        ? [NSString stringWithUTF8String:status_utf8]
-        : @"Qlen";
+    @autoreleasepool {
+        NSData *iconData = (icon_png && icon_len > 0)
+            ? [NSData dataWithBytes:icon_png length:icon_len]
+            : nil;
+        NSString *statusStr = status_utf8
+            ? [NSString stringWithUTF8String:status_utf8]
+            : @"Qlen";
 
-    qlen_mac_run_on_main(^{
-        @autoreleasepool {
-            QlenMacUiController *ctrl = g_controller;
-            if (!ctrl) return;
-            if (iconData && ctrl.statusItem.button) {
-                NSImage *img = [[NSImage alloc] initWithData:iconData];
-                [img setSize:NSMakeSize(18, 18)];
-                [img setTemplate:NO];
-                ctrl.statusItem.button.image = img;
+        qlen_mac_run_on_main(^{
+            @autoreleasepool {
+                QlenMacUiController *ctrl = g_controller;
+                if (!ctrl) return;
+                if (iconData && ctrl.statusItem.button) {
+                    NSImage *img = [[NSImage alloc] initWithData:iconData];
+                    [img setSize:NSMakeSize(18, 18)];
+                    [img setTemplate:is_template_icon ? YES : NO];
+                    ctrl.statusItem.button.image = img;
+                }
+                if (ctrl.statusItem.button) {
+                    ctrl.statusItem.button.toolTip = statusStr;
+                }
+                if (ctrl.statusMenuItem) {
+                    [ctrl.statusMenuItem setTitle:statusStr];
+                }
+                if (ctrl.toggleRecItem) {
+                    [ctrl.toggleRecItem setTitle:(is_recording ? @"Stop Recording" : @"Start Recording")];
+                }
+                if (ctrl.bookmarkItem) {
+                    [ctrl.bookmarkItem setHidden:!is_recording];
+                }
             }
-            if (ctrl.statusItem.button) {
-                ctrl.statusItem.button.toolTip = statusStr;
-            }
-            if (ctrl.statusMenuItem) {
-                [ctrl.statusMenuItem setTitle:statusStr];
-            }
-            if (ctrl.toggleRecItem) {
-                [ctrl.toggleRecItem setTitle:(is_recording ? @"Stop Recording" : @"Start Recording")];
-            }
-            if (ctrl.bookmarkItem) {
-                [ctrl.bookmarkItem setHidden:!is_recording];
-            }
-        }
-    });
+        });
+    }
 }
 
 // mode: 0=Hidden, 1=Armed, 2=Recording, 3=SavedToast
 void qlen_mac_hud_update(uint32_t mode, uint64_t elapsed_secs, const char *message_utf8) {
-    NSString *msg = message_utf8 ? [NSString stringWithUTF8String:message_utf8] : nil;
-    qlen_mac_run_on_main(^{
-        @autoreleasepool {
-            QlenMacUiController *ctrl = g_controller;
-            if (!ctrl) return;
-            if (mode != 3) {
-                ctrl.restoreMode = mode;
-                ctrl.restoreElapsed = elapsed_secs;
+    @autoreleasepool {
+        NSString *msg = message_utf8 ? [NSString stringWithUTF8String:message_utf8] : nil;
+        qlen_mac_run_on_main(^{
+            @autoreleasepool {
+                QlenMacUiController *ctrl = g_controller;
+                if (!ctrl) return;
+                if (mode != 3) {
+                    ctrl.restoreMode = mode;
+                    ctrl.restoreElapsed = elapsed_secs;
+                    // Do not let the 1s recording timer cancel an active 2s SavedToast.
+                    if (ctrl.toastTimer != nil && mode == 2) {
+                        return;
+                    }
+                }
+                [ctrl applyHudMode:mode elapsed:elapsed_secs message:msg];
             }
-            [ctrl applyHudMode:mode elapsed:elapsed_secs message:msg];
-        }
-    });
+        });
+    }
 }
 
 bool qlen_mac_hud_is_excluded(void) {

@@ -100,9 +100,14 @@ extern "C" {
     ) -> OSStatus;
 }
 
+/// Custom non-zero status returned by `feed_pcm_frame` when temporarily out of buffered PCM
+/// (Apple's documented pattern: returning `noErr` + 0 packets permanently marks EOF!).
+const K_QLEN_NO_MORE_DATA: OSStatus = 0x716C_656E; // 'qlen'
+
 struct InputFeedState<'a> {
     pcm: &'a [f32],
     consumed: bool,
+    is_eof: bool,
 }
 
 extern "C" fn feed_pcm_frame(
@@ -122,7 +127,7 @@ extern "C" fn feed_pcm_frame(
             (*io_data).buffer.data_byte_size = 0;
             (*io_data).buffer.data = ptr::null_mut();
         }
-        return 0;
+        return if state.is_eof { 0 } else { K_QLEN_NO_MORE_DATA };
     }
     state.consumed = true;
     let frames = (state.pcm.len() / AAC_CHANNELS) as u32;
@@ -232,7 +237,11 @@ impl MacAudioToolboxAacEncoder {
         })
     }
 
-    fn encode_one_frame(&mut self, frame_pcm: &[f32]) -> AudioResult<Option<EncodedPacket>> {
+    fn encode_one_frame(
+        &mut self,
+        frame_pcm: &[f32],
+        is_eof: bool,
+    ) -> AudioResult<Option<EncodedPacket>> {
         let mut out_buf = vec![0u8; self.max_packet_size];
         let mut out_list = AudioBufferList1 {
             number_buffers: 1,
@@ -247,6 +256,7 @@ impl MacAudioToolboxAacEncoder {
         let mut feed = InputFeedState {
             pcm: frame_pcm,
             consumed: false,
+            is_eof,
         };
 
         let st = unsafe {
@@ -259,20 +269,11 @@ impl MacAudioToolboxAacEncoder {
                 &mut pkt_desc,
             )
         };
-        if st != 0 && out_packets == 0 {
+        if st != 0 && st != K_QLEN_NO_MORE_DATA && out_packets == 0 {
             return Err(AudioError::InitFailed(format!(
                 "AudioConverterFillComplexBuffer(AAC-LC) failed ({st})"
             )));
         }
-
-        let sample_rate = u64::from(self.track_config.sample_rate.max(1));
-        let base = self.base_pts_us.unwrap_or(0);
-        let pts_us = base + ((self.samples_encoded * 1_000_000) / sample_rate) as i64;
-        let next_pts_us = base
-            + (((self.samples_encoded + AAC_FRAME_SAMPLES as u64) * 1_000_000) / sample_rate)
-                as i64;
-        let dur_us = (next_pts_us - pts_us).max(1) as u32;
-        self.samples_encoded += AAC_FRAME_SAMPLES as u64;
 
         if out_packets == 0 || out_list.buffer.data_byte_size == 0 {
             return Ok(None);
@@ -288,6 +289,15 @@ impl MacAudioToolboxAacEncoder {
         if end <= start {
             return Ok(None);
         }
+
+        let sample_rate = u64::from(self.track_config.sample_rate.max(1));
+        let base = self.base_pts_us.unwrap_or(0);
+        let pts_us = base + ((self.samples_encoded * 1_000_000) / sample_rate) as i64;
+        let next_pts_us = base
+            + (((self.samples_encoded + AAC_FRAME_SAMPLES as u64) * 1_000_000) / sample_rate)
+                as i64;
+        let dur_us = (next_pts_us - pts_us).max(1) as u32;
+        self.samples_encoded += AAC_FRAME_SAMPLES as u64;
 
         Ok(Some(EncodedPacket {
             track_id: self.track_id,
@@ -338,7 +348,7 @@ impl AudioEncoder for MacAudioToolboxAacEncoder {
         let mut out = Vec::new();
         while self.pcm_pending.len() >= chunk_samples {
             let frame: Vec<f32> = self.pcm_pending.drain(..chunk_samples).collect();
-            if let Some(pkt) = self.encode_one_frame(&frame)? {
+            if let Some(pkt) = self.encode_one_frame(&frame, false)? {
                 out.push(pkt);
             }
         }
@@ -351,8 +361,14 @@ impl AudioEncoder for MacAudioToolboxAacEncoder {
         if !self.pcm_pending.is_empty() {
             let mut pad = std::mem::take(&mut self.pcm_pending);
             pad.resize(chunk_samples, 0.0);
-            if let Some(pkt) = self.encode_one_frame(&pad)? {
+            if let Some(pkt) = self.encode_one_frame(&pad, false)? {
                 out.push(pkt);
+            }
+        }
+        for _ in 0..4 {
+            match self.encode_one_frame(&[], true)? {
+                Some(pkt) => out.push(pkt),
+                None => break,
             }
         }
         Ok(out)

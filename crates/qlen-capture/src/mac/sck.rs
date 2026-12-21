@@ -306,6 +306,10 @@ impl MacCaptureStream {
         let mut out_h: u32 = 0;
         let mut err_buf = [0 as c_char; 512];
 
+        // Respect user's HdrMode: only request 10-bit P010 HDR from ScreenCaptureKit when
+        // both the target display is HDR and the user selected PreserveHdr10.
+        let want_hdr = is_hdr && config.hdr_mode == qlen_core::HdrMode::PreserveHdr10;
+
         let handle = unsafe {
             qlen_sck_start(
                 target_kind,
@@ -318,7 +322,7 @@ impl MacCaptureStream {
                 crop_h,
                 config.fps.clamp(15, 240),
                 config.capture_cursor,
-                is_hdr,
+                want_hdr,
                 true,
                 false,
                 std::process::id() as i32,

@@ -397,6 +397,7 @@ pub mod mac {
             icon_len: usize,
             initial_status_utf8: *const c_char,
             initially_recording: bool,
+            is_template_icon: bool,
             cb: MacTrayCallback,
         );
         fn qlen_mac_tray_update(
@@ -404,6 +405,7 @@ pub mod mac {
             icon_len: usize,
             status_utf8: *const c_char,
             is_recording: bool,
+            is_template_icon: bool,
         );
         pub(crate) fn qlen_mac_run_event_loop();
         pub(crate) fn qlen_mac_stop_event_loop();
@@ -452,6 +454,7 @@ pub mod mac {
                     png.len(),
                     status_c.as_ptr(),
                     initial_state == TrayVisualState::Recording,
+                    initial_state == TrayVisualState::Idle,
                     on_mac_tray_action,
                 );
             }
@@ -468,6 +471,7 @@ pub mod mac {
                     png.len(),
                     status_c.as_ptr(),
                     visual == TrayVisualState::Recording,
+                    visual == TrayVisualState::Idle,
                 );
             }
         }
@@ -494,9 +498,8 @@ pub mod linux {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::thread::{self, JoinHandle};
-    use std::time::Duration;
 
-    use parking_lot::Mutex;
+    use parking_lot::{Condvar, Mutex};
     use tracing::{info, warn};
     use zbus::blocking::connection::Builder;
     use zbus::blocking::{Connection, Proxy};
@@ -557,7 +560,7 @@ pub mod linux {
         }
 
         #[zbus(property)]
-        fn window_id(&self) -> u32 {
+        fn window_id(&self) -> i32 {
             0
         }
 
@@ -755,6 +758,7 @@ pub mod linux {
     /// + `com.canonical.dbusmenu`) with Concept D Split Aperture Q Idle/Armed/Recording icons.
     pub struct NativeTray {
         state: Arc<Mutex<LinuxTrayState>>,
+        notify: Arc<Condvar>,
         stop: Arc<AtomicBool>,
         worker: Option<JoinHandle<()>>,
     }
@@ -772,17 +776,20 @@ pub mod linux {
                 dirty: false,
                 callback: Arc::new(callback),
             }));
+            let notify = Arc::new(Condvar::new());
             let stop = Arc::new(AtomicBool::new(false));
             let st_c = Arc::clone(&state);
+            let notify_c = Arc::clone(&notify);
             let stop_c = Arc::clone(&stop);
 
             let worker = thread::Builder::new()
                 .name("qlen-linux-sni-tray".into())
-                .spawn(move || run_sni_tray(st_c, stop_c))
+                .spawn(move || run_sni_tray(st_c, notify_c, stop_c))
                 .ok();
 
             Self {
                 state,
+                notify,
                 stop,
                 worker,
             }
@@ -794,19 +801,26 @@ pub mod linux {
             st.status_label = status_label;
             st.revision = st.revision.wrapping_add(1);
             st.dirty = true;
+            drop(st);
+            self.notify.notify_all();
         }
     }
 
     impl Drop for NativeTray {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
+            self.notify.notify_all();
             if let Some(h) = self.worker.take() {
                 let _ = h.join();
             }
         }
     }
 
-    fn run_sni_tray(state: Arc<Mutex<LinuxTrayState>>, stop: Arc<AtomicBool>) {
+    fn run_sni_tray(
+        state: Arc<Mutex<LinuxTrayState>>,
+        notify: Arc<Condvar>,
+        stop: Arc<AtomicBool>,
+    ) {
         let service_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
         let conn: Connection = match Builder::session()
             .and_then(|b| b.name(service_name.as_str()))
@@ -853,17 +867,20 @@ pub mod linux {
             }
         }
 
-        while !stop.load(Ordering::Relaxed) {
-            let changed = {
+        // Pure event-driven Condvar wait -> 0 wakeups/sec and 0.000% CPU while idle.
+        loop {
+            let rev_opt = {
                 let mut st = state.lock();
-                if st.dirty {
-                    st.dirty = false;
-                    Some(st.revision)
-                } else {
-                    None
+                while !st.dirty && !stop.load(Ordering::Acquire) {
+                    notify.wait(&mut st);
                 }
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                st.dirty = false;
+                Some(st.revision)
             };
-            if let Some(rev) = changed {
+            if let Some(rev) = rev_opt {
                 if let Ok(iface) = conn
                     .object_server()
                     .interface::<_, QlenStatusNotifierItem>("/StatusNotifierItem")
@@ -880,7 +897,6 @@ pub mod linux {
                     let _ = zbus::block_on(QlenDbusMenu::layout_updated(emitter, rev, 0));
                 }
             }
-            thread::sleep(Duration::from_millis(120));
         }
     }
 

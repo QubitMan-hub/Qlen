@@ -5,6 +5,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <string.h>
 
 typedef void (*QlenSckVideoCallback)(
@@ -44,7 +45,10 @@ static void qlen_write_err(char *buf, size_t len, NSString *msg) {
     buf[len - 1] = '\0';
 }
 
-@interface QlenSckSession : NSObject <SCStreamOutput, SCStreamDelegate>
+@interface QlenSckSession : NSObject <SCStreamOutput, SCStreamDelegate> {
+@public
+    _Atomic bool _active;
+}
 @property (nonatomic, strong) SCStream *stream;
 @property (nonatomic, strong) dispatch_queue_t queue;
 @property (nonatomic, assign) QlenSckVideoCallback videoCb;
@@ -52,7 +56,6 @@ static void qlen_write_err(char *buf, size_t len, NSString *msg) {
 @property (nonatomic, assign) QlenSckErrorCallback errorCb;
 @property (nonatomic, assign) void *userCtx;
 @property (nonatomic, assign) bool isHdr;
-@property (nonatomic, assign) bool active;
 @end
 
 @implementation QlenSckSession
@@ -61,7 +64,9 @@ static void qlen_write_err(char *buf, size_t len, NSString *msg) {
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                    ofType:(SCStreamOutputType)type {
     (void)stream;
-    if (!self.active || !sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) {
+    if (!atomic_load_explicit(&self->_active, memory_order_acquire)
+        || !sampleBuffer
+        || !CMSampleBufferIsValid(sampleBuffer)) {
         return;
     }
 
@@ -79,7 +84,7 @@ static void qlen_write_err(char *buf, size_t len, NSString *msg) {
         if (attachments && CFArrayGetCount(attachments) > 0) {
             CFDictionaryRef dict = (CFDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
             if (dict) {
-                NSNumber *statusVal = (NSNumber *)CFDictionaryGetValue(
+                NSNumber *statusVal = (__bridge NSNumber *)CFDictionaryGetValue(
                     dict, (__bridge const void *)SCStreamFrameInfoStatus
                 );
                 if (statusVal && [statusVal integerValue] != SCFrameStatusComplete) {
@@ -183,13 +188,33 @@ static void qlen_write_err(char *buf, size_t len, NSString *msg) {
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     (void)stream;
-    if (self.active && self.errorCb && error) {
+    if (atomic_load_explicit(&self->_active, memory_order_acquire) && self.errorCb && error) {
         const char *utf8 = [[error localizedDescription] UTF8String];
         self.errorCb(self.userCtx, utf8 ? utf8 : "ScreenCaptureKit stream stopped");
     }
 }
 
 @end
+
+static void qlen_display_pixel_dims(SCDisplay *display, uint32_t *outW, uint32_t *outH, double *outScale) {
+    uint32_t lw = (uint32_t)MAX(16, (int)display.width);
+    uint32_t lh = (uint32_t)MAX(16, (int)display.height);
+    uint32_t pw = lw;
+    uint32_t ph = lh;
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display.displayID);
+    if (mode) {
+        size_t mpw = CGDisplayModeGetPixelWidth(mode);
+        size_t mph = CGDisplayModeGetPixelHeight(mode);
+        if (mpw >= 16 && mph >= 16) {
+            pw = (uint32_t)mpw;
+            ph = (uint32_t)mph;
+        }
+        CGDisplayModeRelease(mode);
+    }
+    if (outW) *outW = pw;
+    if (outH) *outH = ph;
+    if (outScale) *outScale = (lw > 0) ? ((double)pw / (double)lw) : 1.0;
+}
 
 void *qlen_sck_start(
     uint32_t target_kind,   // 0=display, 1=window, 2=app_pid, 3=region
@@ -270,6 +295,10 @@ void *qlen_sck_start(
         SCContentFilter *filter = nil;
         uint32_t cfgW = 1920;
         uint32_t cfgH = 1080;
+        double displayScale = 1.0;
+        if (chosenDisplay) {
+            qlen_display_pixel_dims(chosenDisplay, &cfgW, &cfgH, &displayScale);
+        }
 
         if (target_kind == 1) {
             SCWindow *chosenWin = nil;
@@ -283,9 +312,19 @@ void *qlen_sck_start(
                 qlen_write_err(err_buf, err_buf_len, @"Selected macOS window is no longer on screen.");
                 return NULL;
             }
+            // Match the backing scale factor of the display containing this window.
+            double winScale = displayScale;
+            CGPoint center = CGPointMake(CGRectGetMidX(chosenWin.frame), CGRectGetMidY(chosenWin.frame));
+            for (SCDisplay *d in shareable.displays) {
+                if (CGRectContainsPoint(d.frame, center)) {
+                    qlen_display_pixel_dims(d, NULL, NULL, &winScale);
+                    break;
+                }
+            }
+            if (winScale < 1.0) winScale = 1.0;
             filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:chosenWin];
-            cfgW = (uint32_t)MAX(16.0, chosenWin.frame.size.width * 2.0);
-            cfgH = (uint32_t)MAX(16.0, chosenWin.frame.size.height * 2.0);
+            cfgW = (uint32_t)MAX(16.0, chosenWin.frame.size.width * winScale);
+            cfgH = (uint32_t)MAX(16.0, chosenWin.frame.size.height * winScale);
         } else if (target_kind == 2) {
             if (!chosenDisplay) {
                 qlen_write_err(err_buf, err_buf_len, @"No active macOS display found for app capture.");
@@ -305,8 +344,7 @@ void *qlen_sck_start(
             filter = [[SCContentFilter alloc] initWithDisplay:chosenDisplay
                                         includingApplications:@[chosenApp]
                                              exceptingWindows:excludedSelfWindows];
-            cfgW = (uint32_t)MAX(16, (int)chosenDisplay.width);
-            cfgH = (uint32_t)MAX(16, (int)chosenDisplay.height);
+            qlen_display_pixel_dims(chosenDisplay, &cfgW, &cfgH, &displayScale);
         } else {
             if (!chosenDisplay) {
                 qlen_write_err(err_buf, err_buf_len, @"No active macOS display found.");
@@ -314,13 +352,19 @@ void *qlen_sck_start(
             }
             filter = [[SCContentFilter alloc] initWithDisplay:chosenDisplay
                                              excludingWindows:excludedSelfWindows];
-            cfgW = (uint32_t)MAX(16, (int)chosenDisplay.width);
-            cfgH = (uint32_t)MAX(16, (int)chosenDisplay.height);
+            qlen_display_pixel_dims(chosenDisplay, &cfgW, &cfgH, &displayScale);
         }
 
         SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
         if (target_kind == 3 && crop_w >= 16 && crop_h >= 16) {
-            cfg.sourceRect = CGRectMake((CGFloat)crop_x, (CGFloat)crop_y, (CGFloat)crop_w, (CGFloat)crop_h);
+            // sourceRect is in display logical points; output width/height in physical pixels.
+            double safeScale = displayScale >= 1.0 ? displayScale : 1.0;
+            cfg.sourceRect = CGRectMake(
+                (CGFloat)crop_x / safeScale,
+                (CGFloat)crop_y / safeScale,
+                (CGFloat)crop_w / safeScale,
+                (CGFloat)crop_h / safeScale
+            );
             cfgW = crop_w;
             cfgH = crop_h;
         }
@@ -364,7 +408,7 @@ void *qlen_sck_start(
         session.errorCb = error_cb;
         session.userCtx = user_ctx;
         session.isHdr = is_hdr;
-        session.active = true;
+        atomic_store_explicit(&session->_active, true, memory_order_release);
         session.queue = dispatch_queue_create("com.qubitman.Qlen.sck", DISPATCH_QUEUE_SERIAL);
 
         SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:session];
@@ -398,10 +442,28 @@ void *qlen_sck_start(
         }];
 
         if (dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
+            // Stop and drain the serial callback queue so a late start can NEVER UAF user_ctx!
+            atomic_store_explicit(&session->_active, false, memory_order_release);
+            [stream stopCaptureWithCompletionHandler:^(NSError *error) { (void)error; }];
+            if (session.queue) {
+                dispatch_sync(session.queue, ^{});
+            }
+            session.videoCb = NULL;
+            session.audioCb = NULL;
+            session.errorCb = NULL;
+            session.userCtx = NULL;
             qlen_write_err(err_buf, err_buf_len, @"Timed out starting ScreenCaptureKit stream.");
             return NULL;
         }
         if (startErr) {
+            atomic_store_explicit(&session->_active, false, memory_order_release);
+            if (session.queue) {
+                dispatch_sync(session.queue, ^{});
+            }
+            session.videoCb = NULL;
+            session.audioCb = NULL;
+            session.errorCb = NULL;
+            session.userCtx = NULL;
             qlen_write_err(err_buf, err_buf_len, [startErr localizedDescription]);
             return NULL;
         }
@@ -416,10 +478,7 @@ void qlen_sck_stop(void *raw_handle) {
     if (!raw_handle) return;
     @autoreleasepool {
         QlenSckSession *session = CFBridgingRelease(raw_handle);
-        session.active = false;
-        session.videoCb = NULL;
-        session.audioCb = NULL;
-        session.errorCb = NULL;
+        atomic_store_explicit(&session->_active, false, memory_order_release);
         if (session.stream) {
             dispatch_semaphore_t stopSem = dispatch_semaphore_create(0);
             [session.stream stopCaptureWithCompletionHandler:^(NSError *error) {
@@ -429,5 +488,13 @@ void qlen_sck_stop(void *raw_handle) {
             dispatch_semaphore_wait(stopSem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
             session.stream = nil;
         }
+        // Drain any in-flight callback on the serial queue before Rust drops userCtx/mailbox.
+        if (session.queue) {
+            dispatch_sync(session.queue, ^{});
+        }
+        session.videoCb = NULL;
+        session.audioCb = NULL;
+        session.errorCb = NULL;
+        session.userCtx = NULL;
     }
 }
