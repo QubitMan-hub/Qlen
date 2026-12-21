@@ -180,5 +180,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${GITHUB_REF_NAME}" release-files/* \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "Qlen ${GITHUB_REF_NAME}" \
             --generate-notes
