@@ -1,12 +1,14 @@
+pub mod aac;
+pub mod pipewire_audio;
+
 use std::process::Command;
 
 use crate::dsp::classify_speaker_layout;
 use crate::{
-    AudioBackend, AudioCaptureStream, AudioDeviceInfo, AudioEncoder, AudioError, AudioResult,
-    AudioSourceSpec,
+    AudioBackend, AudioCaptureStream, AudioDeviceInfo, AudioEncoder, AudioResult, AudioSourceSpec,
 };
 
-/// Native Linux PipeWire / PulseAudio backend (per-app audio isolation, Bluetooth A2DP/HFP guard).
+/// Native Linux PipeWire audio capture + in-process 48 kHz AAC-LC encoder backend.
 #[derive(Debug, Default)]
 pub struct LinuxAudioBackend;
 
@@ -68,26 +70,29 @@ impl AudioBackend for LinuxAudioBackend {
 
     fn start_capture(
         &self,
-        _source: AudioSourceSpec,
-        _xlr_auto_center: bool,
-        _mic_gate_enabled: bool,
-        _clean_mic_rnnoise: bool,
+        source: AudioSourceSpec,
+        xlr_auto_center: bool,
+        mic_gate_enabled: bool,
+        clean_mic_rnnoise: bool,
     ) -> AudioResult<Box<dyn AudioCaptureStream>> {
-        Err(AudioError::InitFailed(
-            "PipeWire audio capture requires an active PipeWire daemon socket".into(),
-        ))
+        let stream = pipewire_audio::PipeWireAudioStream::start(
+            source,
+            xlr_auto_center,
+            mic_gate_enabled,
+            clean_mic_rnnoise,
+        )?;
+        Ok(Box::new(stream))
     }
 
     fn create_aac_encoder(
         &self,
-        _track_id: u8,
-        _track_name: &str,
-        _sample_rate: u32,
-        _bitrate_bps: u32,
+        track_id: u8,
+        track_name: &str,
+        sample_rate: u32,
+        bitrate_bps: u32,
     ) -> AudioResult<Box<dyn AudioEncoder>> {
-        Err(AudioError::InitFailed(
-            "Linux in-process audio encoder activates with PipeWire capture session".into(),
-        ))
+        let enc = aac::LinuxAacEncoder::new(track_id, track_name, sample_rate, bitrate_bps)?;
+        Ok(Box::new(enc))
     }
 }
 

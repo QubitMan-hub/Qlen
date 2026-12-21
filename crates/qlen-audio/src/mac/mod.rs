@@ -1,11 +1,46 @@
+pub mod aac;
 pub mod coreaudio;
+pub mod mic;
 
+use qlen_capture::mac::MacSckAudioTap;
+
+use crate::dsp::{BurstJitterTracker, TARGET_SAMPLE_RATE};
 use crate::{
-    AudioBackend, AudioCaptureStream, AudioDeviceInfo, AudioEncoder, AudioError, AudioResult,
-    AudioSourceSpec,
+    AudioBackend, AudioCaptureStream, AudioDeviceInfo, AudioEncoder, AudioError, AudioPacketPcm,
+    AudioResult, AudioSourceSpec,
 };
 
-/// Native macOS CoreAudio + ScreenCaptureKit audio backend.
+struct SckAudioCaptureStream {
+    tap: MacSckAudioTap,
+    jitter: BurstJitterTracker,
+}
+
+impl AudioCaptureStream for SckAudioCaptureStream {
+    fn drain_packets(&mut self) -> Vec<AudioPacketPcm> {
+        let chunks = self.tap.drain_chunks();
+        let mut out = Vec::with_capacity(chunks.len());
+        for c in chunks {
+            let frames = c.stereo_f32.len() / 2;
+            if frames == 0 {
+                continue;
+            }
+            let pts_us = self.jitter.next_pts_us(c.pts_us, frames);
+            out.push(AudioPacketPcm {
+                pts_us,
+                sample_rate: TARGET_SAMPLE_RATE,
+                channels: 2,
+                stereo_f32: c.stereo_f32,
+            });
+        }
+        out
+    }
+
+    fn stop(&mut self) {
+        self.tap.stop();
+    }
+}
+
+/// Native macOS CoreAudio + driver-free ScreenCaptureKit audio + AudioToolbox AAC-LC backend.
 #[derive(Debug, Default)]
 pub struct MacAudioBackend;
 
@@ -37,25 +72,58 @@ impl AudioBackend for MacAudioBackend {
 
     fn start_capture(
         &self,
-        _source: AudioSourceSpec,
-        _xlr_auto_center: bool,
-        _mic_gate_enabled: bool,
-        _clean_mic_rnnoise: bool,
+        source: AudioSourceSpec,
+        xlr_auto_center: bool,
+        mic_gate_enabled: bool,
+        clean_mic_rnnoise: bool,
     ) -> AudioResult<Box<dyn AudioCaptureStream>> {
-        Err(AudioError::InitFailed(
-            "ScreenCaptureKit live audio stream requires macOS interactive Screen Recording permission".into(),
-        ))
+        match source {
+            AudioSourceSpec::SystemLoopback => {
+                let tap = MacSckAudioTap::start(None)
+                    .map_err(|e| AudioError::InitFailed(e.to_string()))?;
+                Ok(Box::new(SckAudioCaptureStream {
+                    tap,
+                    jitter: BurstJitterTracker::new(TARGET_SAMPLE_RATE),
+                }))
+            }
+            AudioSourceSpec::ProcessLoopback { pid, .. } => {
+                let tap = MacSckAudioTap::start(Some(pid))
+                    .map_err(|e| AudioError::InitFailed(e.to_string()))?;
+                Ok(Box::new(SckAudioCaptureStream {
+                    tap,
+                    jitter: BurstJitterTracker::new(TARGET_SAMPLE_RATE),
+                }))
+            }
+            AudioSourceSpec::DefaultMic => {
+                let stream = mic::CoreAudioMicStream::start(
+                    None,
+                    xlr_auto_center,
+                    mic_gate_enabled,
+                    clean_mic_rnnoise,
+                )?;
+                Ok(Box::new(stream))
+            }
+            AudioSourceSpec::MicDevice(id) => {
+                let stream = mic::CoreAudioMicStream::start(
+                    Some(&id),
+                    xlr_auto_center,
+                    mic_gate_enabled,
+                    clean_mic_rnnoise,
+                )?;
+                Ok(Box::new(stream))
+            }
+        }
     }
 
     fn create_aac_encoder(
         &self,
-        _track_id: u8,
-        _track_name: &str,
-        _sample_rate: u32,
-        _bitrate_bps: u32,
+        track_id: u8,
+        track_name: &str,
+        sample_rate: u32,
+        bitrate_bps: u32,
     ) -> AudioResult<Box<dyn AudioEncoder>> {
-        Err(AudioError::InitFailed(
-            "AudioToolbox AAC encoder activates alongside live SCK audio session".into(),
-        ))
+        let enc =
+            aac::MacAudioToolboxAacEncoder::new(track_id, track_name, sample_rate, bitrate_bps)?;
+        Ok(Box::new(enc))
     }
 }
