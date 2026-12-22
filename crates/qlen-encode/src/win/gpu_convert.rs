@@ -14,9 +14,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
     D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ,
     D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-    D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SAMPLER_DESC,
-    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
+    D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RESOURCE_MISC_SHARED, D3D11_RTV_DIMENSION_TEXTURE2D,
+    D3D11_SAMPLER_DESC, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
@@ -457,7 +457,7 @@ impl GpuNv12Converter {
         };
 
         let mut nv12_pool = Vec::with_capacity(pool_size);
-        let nv12_desc = D3D11_TEXTURE2D_DESC {
+        let mut nv12_desc = D3D11_TEXTURE2D_DESC {
             Width: out_width,
             Height: out_height,
             MipLevels: 1,
@@ -470,7 +470,8 @@ impl GpuNv12Converter {
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
             CPUAccessFlags: 0,
-            MiscFlags: 0,
+            // Saves 20 to 40 MB of memory in Intel's encoder.
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
         };
         let mut vpov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -483,6 +484,11 @@ impl GpuNv12Converter {
             unsafe {
                 device
                     .CreateTexture2D(&nv12_desc, None, Some(&mut tex))
+                    .or_else(|_| {
+                        // Not every driver can share this format.
+                        nv12_desc.MiscFlags = 0;
+                        device.CreateTexture2D(&nv12_desc, None, Some(&mut tex))
+                    })
                     .map_err(|e| {
                         EncodeError::InitFailed(format!("CreateTexture2D(NV12) failed: {e}"))
                     })?;

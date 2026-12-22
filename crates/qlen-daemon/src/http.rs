@@ -531,10 +531,14 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
             )
         }
         ("GET", "/api/shortcut") => {
-            let dismissed = state.config.lock().desktop_shortcut_prompt_dismissed;
+            let path = desktop_shortcut_path();
+            // Nothing to offer when Qlen itself lies on the Desktop.
+            let on_desktop = std::env::current_exe()
+                .is_ok_and(|exe| path.as_ref().is_some_and(|p| p.parent() == exe.parent()));
+            let dismissed = on_desktop || state.config.lock().desktop_shortcut_prompt_dismissed;
             let supported = desktop_shortcut_supported();
             let exists = supported && desktop_shortcut_exists();
-            let path = desktop_shortcut_path().map(|p| p.display().to_string());
+            let path = path.map(|p| p.display().to_string());
             write_json_response(
                 &mut stream,
                 200,
