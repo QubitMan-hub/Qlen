@@ -23,6 +23,9 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 
@@ -71,8 +74,10 @@ impl WasapiCaptureStream {
 
         // Validate process loopback OS build upfront (Microsoft introduced process loopback in
         // Windows build 20348 / Windows 11 21H2, NOT Windows 10 19041).
-        if matches!(source, AudioSourceSpec::ProcessLoopback { .. })
-            && !supports_process_loopback_os_build()
+        if matches!(
+            source,
+            AudioSourceSpec::ProcessLoopback { .. } | AudioSourceSpec::AppLoopback { .. }
+        ) && !supports_process_loopback_os_build()
         {
             return Err(AudioError::InitFailed(
                 "Windows per-app process loopback requires Windows build 20348+ (Windows 11)"
@@ -176,11 +181,17 @@ fn capture_thread_main(
     let mut stereo_scratch = Vec::with_capacity(4096);
     let mut resampled_scratch = Vec::with_capacity(4096);
 
-    let mut effective_source = source;
+    let mut source = source;
     let mut consecutive_open_failures: u32 = 0;
     let mut logged_permission_denied = false;
 
     while !stop.load(Ordering::Relaxed) {
+        let route = current_route(&source);
+        let Some(effective_source) = route.source.clone() else {
+            // The app is not running yet.
+            sleep_interruptible(&stop, ROUTE_CHECK_INTERVAL);
+            continue;
+        };
         let active = match open_wasapi_4tier(&effective_source) {
             Ok(c) => {
                 consecutive_open_failures = 0;
@@ -198,14 +209,22 @@ fn capture_thread_main(
                 // Seamless fallback: if per-app ProcessLoopback is unsupported on this OS/PID
                 // (e.g. Win10, elevated game, or UWP sandbox), fall back to SystemLoopback
                 // immediately instead of producing a silent recording.
-                if matches!(effective_source, AudioSourceSpec::ProcessLoopback { .. })
+                // Only for a source that is meant to end up with all system audio. A voice chat track
+                // must never fill up with game sound.
+                let may_use_system = match &source {
+                    AudioSourceSpec::ProcessLoopback { .. } => true,
+                    AudioSourceSpec::AppLoopback { include, .. } => !include,
+                    _ => false,
+                };
+                if may_use_system
+                    && matches!(effective_source, AudioSourceSpec::ProcessLoopback { .. })
                     && (is_not_impl || is_perm_denied || consecutive_open_failures >= 2)
                 {
                     warn!(
                         error = %err,
                         "Per-app process loopback unavailable; falling back to SystemLoopback"
                     );
-                    effective_source = AudioSourceSpec::SystemLoopback;
+                    source = AudioSourceSpec::SystemLoopback;
                     consecutive_open_failures = 0;
                     continue;
                 }
@@ -252,7 +271,16 @@ fn capture_thread_main(
         );
 
         let mut invalidated = false;
+        let mut last_route_check = Instant::now();
         while !stop.load(Ordering::Relaxed) {
+            // Follow the user: another default device, or the chosen app started or closed.
+            if last_route_check.elapsed() >= ROUTE_CHECK_INTERVAL {
+                last_route_check = Instant::now();
+                if current_route(&source) != route {
+                    debug!("Audio route changed; reopening the stream");
+                    break;
+                }
+            }
             if let Some(ev) = active.event {
                 let _ = unsafe { WaitForSingleObject(ev, 25) };
             } else {
@@ -267,7 +295,11 @@ fn capture_thread_main(
                         invalidated = true;
                         break;
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        warn!(error = %e, "WASAPI stream failed; reconnecting");
+                        invalidated = true;
+                        break;
+                    }
                 };
                 if next_len == 0 {
                     break;
@@ -281,10 +313,8 @@ fn capture_thread_main(
                         .capture
                         .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
                 };
-                if let Err(e) = get_res {
-                    if is_invalidated_hr(e.code()) {
-                        invalidated = true;
-                    }
+                if get_res.is_err() {
+                    invalidated = true;
                     break;
                 }
 
@@ -346,6 +376,94 @@ fn capture_thread_main(
     }
 }
 
+const ROUTE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Where the audio of a source comes from right now.
+#[derive(PartialEq)]
+struct Route {
+    /// `None` while the chosen app is not running.
+    source: Option<AudioSourceSpec>,
+    /// Endpoint id behind "default device" sources.
+    default_device: Option<String>,
+}
+
+fn current_route(source: &AudioSourceSpec) -> Route {
+    let source = match source {
+        AudioSourceSpec::AppLoopback {
+            process_name,
+            include,
+        } => match (find_process(process_name), include) {
+            (Some(pid), _) => Some(AudioSourceSpec::ProcessLoopback {
+                pid,
+                include_tree: *include,
+            }),
+            (None, true) => None,
+            // Nothing to leave out.
+            (None, false) => Some(AudioSourceSpec::SystemLoopback),
+        },
+        other => Some(other.clone()),
+    };
+    let flow = match source {
+        Some(AudioSourceSpec::SystemLoopback) => Some(eRender),
+        Some(AudioSourceSpec::DefaultMic) => Some(eCapture),
+        _ => None,
+    };
+    let default_device = flow.and_then(|flow| unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let id = enumerator
+            .GetDefaultAudioEndpoint(flow, eConsole)
+            .and_then(|d| d.GetId())
+            .ok()?;
+        let text = id.to_string().ok();
+        CoTaskMemFree(Some(id.0.cast()));
+        text
+    });
+    Route {
+        source,
+        default_device,
+    }
+}
+
+/// Process id of a running app. Browsers and chat apps run many processes under one name. Their
+/// audio belongs to the whole tree, so this returns the top one.
+fn find_process(name: &str) -> Option<u32> {
+    let mut found: Vec<(u32, u32)> = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut next = Process32FirstW(snapshot, &mut entry);
+        while next.is_ok() {
+            let exe = &entry.szExeFile;
+            let len = exe.iter().position(|&c| c == 0).unwrap_or(exe.len());
+            if same_app(&String::from_utf16_lossy(&exe[..len]), name) {
+                found.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            }
+            next = Process32NextW(snapshot, &mut entry);
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    top_process(&found)
+}
+
+/// Compares process names. Users may type "Discord" for "Discord.exe".
+fn same_app(a: &str, b: &str) -> bool {
+    let stem = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
+    stem(a) == stem(b)
+}
+
+/// From `(pid, parent pid)` pairs of one app, the first whose parent is not the same app.
+fn top_process(found: &[(u32, u32)]) -> Option<u32> {
+    found
+        .iter()
+        .find(|(_, parent)| !found.iter().any(|(pid, _)| pid == parent))
+        .or(found.first())
+        .map(|&(pid, _)| pid)
+}
+
 /// 4-tier WASAPI initializer that ALWAYS activates a fresh `IAudioClient` before every retry
 /// (ZergVOD Lesson #14).
 fn open_wasapi_4tier(source: &AudioSourceSpec) -> AudioResult<ActiveClient> {
@@ -361,7 +479,10 @@ fn open_wasapi_4tier(source: &AudioSourceSpec) -> AudioResult<ActiveClient> {
     let (flow, is_loopback) = match source {
         AudioSourceSpec::SystemLoopback | AudioSourceSpec::LoopbackDevice(_) => (eRender, true),
         AudioSourceSpec::DefaultMic | AudioSourceSpec::MicDevice(_) => (eCapture, false),
-        AudioSourceSpec::ProcessLoopback { .. } => unreachable!(),
+        // `current_route` turns an app into one of the other sources.
+        AudioSourceSpec::ProcessLoopback { .. } | AudioSourceSpec::AppLoopback { .. } => {
+            return Err(AudioError::InitFailed("not a device source".into()));
+        }
     };
 
     let candidate_devices: Vec<IMMDevice> = match source {
@@ -767,6 +888,29 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_audio_is_found_by_process_name() {
+        // Electron style: 10 is the app, 11 and 12 are its helpers, 5 is Explorer.
+        assert_eq!(top_process(&[(11, 10), (10, 5), (12, 10)]), Some(10));
+        assert_eq!(top_process(&[]), None);
+        assert!(same_app("Discord.exe", "discord"));
+        assert!(!same_app("DiscordHelper.exe", "Discord"));
+
+        let me = std::env::current_exe().expect("exe");
+        let name = me.file_name().expect("name").to_string_lossy();
+        assert!(find_process(&name).is_some());
+        assert_eq!(find_process("no-such-app-for-qlen-test"), None);
+        let missing = |include| {
+            current_route(&AudioSourceSpec::AppLoopback {
+                process_name: "no-such-app-for-qlen-test".into(),
+                include,
+            })
+            .source
+        };
+        assert_eq!(missing(true), None);
+        assert_eq!(missing(false), Some(AudioSourceSpec::SystemLoopback));
+    }
 
     #[test]
     fn process_loopback_requires_build_20348_or_newer() {

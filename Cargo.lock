@@ -2116,6 +2116,7 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 2.0.21",
+ "tracing",
  "windows 0.61.3",
  "windows-core 0.61.2",
 ]

@@ -17,8 +17,8 @@ pub use codec::{
 pub use config::{
     atomic_write_bytes, atomic_write_json, default_clips_dir, default_config_dir,
     default_config_path, default_local_data_dir, load_or_init_config, resolve_unix_config_dir,
-    save_config_atomic, AppConfig, AudioConfig, CaptureTargetConfig, ConfigLoadOutcome,
-    HotkeyConfig, MicInputMode, ReplayStorageMode, CURRENT_CONFIG_VERSION,
+    sanitize_config, save_config_atomic, AppConfig, AudioConfig, CaptureTargetConfig,
+    ConfigLoadOutcome, HotkeyConfig, MicInputMode, CURRENT_CONFIG_VERSION,
 };
 pub use error::{CoreError, CoreResult};
 pub use fmp4::{repair_fmp4_in_place, Fmp4RepairReport, Fmp4Writer};
@@ -27,9 +27,9 @@ pub use mp4::{
     Mp4Inspection, MuxReport,
 };
 pub use packet::{BitstreamFormat, EncodedPacket, MediaKind};
-pub use ring::{DiskReplayRing, EncodedPacketRing, ReplayBuffer, ReplaySnapshot, RingStats};
+pub use ring::{EncodedPacketRing, ReplaySnapshot, RingStats};
 pub use sidecar::{
-    sidecar_path_for_clip, CaptureModeKind, ClipSidecar, CursorSample, MarkerKind, TimelineMarker,
+    sidecar_path_for_clip, CaptureModeKind, ClipSidecar, MarkerKind, TimelineMarker,
     CURRENT_SIDECAR_VERSION,
 };
 pub use state::{ActiveSessionGuard, ActiveSessionRegistry, RecorderState, StateMachine};

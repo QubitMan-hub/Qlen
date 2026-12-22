@@ -738,7 +738,11 @@ impl VaapiVideoEncoder {
         set_opt_str(&av, codec_ctx, "framerate", &format!("{fps}/1"));
         set_opt_str(&av, codec_ctx, "time_base", "1/1000000");
         set_opt_str(&av, codec_ctx, "pixel_format", "vaapi");
-        set_opt_str(&av, codec_ctx, "rc_mode", "CBR");
+        // A peak above the mean makes FFmpeg pick variable bitrate, or the closest mode the driver
+        // has. Constant bitrate would pad a still picture and fill the replay memory for nothing.
+        let peak_bps = i64::from(config.bitrate_bps / 2 * 3);
+        set_opt_int(&av, codec_ctx, "maxrate", peak_bps);
+        set_opt_int(&av, codec_ctx, "bufsize", peak_bps);
 
         let want_hdr10 = config.hdr_mode == HdrMode::PreserveHdr10
             && matches!(config.codec, VideoCodec::Hevc | VideoCodec::Av1)
@@ -747,7 +751,12 @@ impl VaapiVideoEncoder {
             set_opt_str(&av, codec_ctx, "color_primaries", "bt2020");
             set_opt_str(&av, codec_ctx, "color_trc", "smpte2084");
             set_opt_str(&av, codec_ctx, "colorspace", "bt2020nc");
+        } else {
+            set_opt_str(&av, codec_ctx, "color_primaries", "bt709");
+            set_opt_str(&av, codec_ctx, "color_trc", "bt709");
+            set_opt_str(&av, codec_ctx, "colorspace", "bt709");
         }
+        set_opt_str(&av, codec_ctx, "color_range", "tv");
 
         // Attach hw_device_ctx and hw_frames_ctx to AVCodecContext BEFORE avcodec_open2!
         if let Err(err) =

@@ -384,6 +384,11 @@ void *qlen_sck_start(
             cfg.pixelFormat = is_hdr
                 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
                 : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+            if (!is_hdr) {
+                // Mac displays are wider than BT.709. Convert, or the clip looks pale elsewhere.
+                cfg.colorSpaceName = kCGColorSpaceSRGB;
+                cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+            }
         } else {
             // Audio-only SCStream: minimal video footprint to avoid wasting GPU bandwidth.
             cfg.width = 16;

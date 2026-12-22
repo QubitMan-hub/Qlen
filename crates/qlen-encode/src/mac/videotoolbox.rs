@@ -74,6 +74,7 @@ extern "C" {
     static kVTCompressionPropertyKey_ColorPrimaries: CFStringRef;
     static kVTCompressionPropertyKey_TransferFunction: CFStringRef;
     static kVTCompressionPropertyKey_YCbCrMatrix: CFStringRef;
+    static kVTProfileLevel_H264_High_AutoLevel: CFStringRef;
     static kVTProfileLevel_HEVC_Main10_AutoLevel: CFStringRef;
     static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
 
@@ -121,6 +122,9 @@ extern "C" {
 
 #[link(name = "CoreVideo", kind = "framework")]
 extern "C" {
+    static kCVImageBufferColorPrimaries_ITU_R_709_2: CFStringRef;
+    static kCVImageBufferTransferFunction_ITU_R_709_2: CFStringRef;
+    static kCVImageBufferYCbCrMatrix_ITU_R_709_2: CFStringRef;
     static kCVImageBufferColorPrimaries_ITU_R_2020: CFStringRef;
     static kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ: CFStringRef;
     static kCVImageBufferYCbCrMatrix_ITU_R_2020: CFStringRef;
@@ -410,29 +414,35 @@ impl MacVtVideoEncoder {
                 CFRelease(fps_num);
             }
 
-            if want_hdr10 {
-                if config.codec == VideoCodec::Hevc {
-                    let _ = VTSessionSetProperty(
-                        session,
-                        kVTCompressionPropertyKey_ProfileLevel,
-                        kVTProfileLevel_HEVC_Main10_AutoLevel,
-                    );
-                }
-                let _ = VTSessionSetProperty(
-                    session,
-                    kVTCompressionPropertyKey_ColorPrimaries,
+            // High profile is sharper than the default Main at the same bitrate.
+            let profile = match config.codec {
+                VideoCodec::H264 => Some(kVTProfileLevel_H264_High_AutoLevel),
+                VideoCodec::Hevc if want_hdr10 => Some(kVTProfileLevel_HEVC_Main10_AutoLevel),
+                _ => None,
+            };
+            if let Some(profile) = profile {
+                let _ =
+                    VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, profile);
+            }
+            let (primaries, transfer, matrix) = if want_hdr10 {
+                (
                     kCVImageBufferColorPrimaries_ITU_R_2020,
-                );
-                let _ = VTSessionSetProperty(
-                    session,
-                    kVTCompressionPropertyKey_TransferFunction,
                     kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
-                );
-                let _ = VTSessionSetProperty(
-                    session,
-                    kVTCompressionPropertyKey_YCbCrMatrix,
                     kCVImageBufferYCbCrMatrix_ITU_R_2020,
-                );
+                )
+            } else {
+                (
+                    kCVImageBufferColorPrimaries_ITU_R_709_2,
+                    kCVImageBufferTransferFunction_ITU_R_709_2,
+                    kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                )
+            };
+            for (key, value) in [
+                (kVTCompressionPropertyKey_ColorPrimaries, primaries),
+                (kVTCompressionPropertyKey_TransferFunction, transfer),
+                (kVTCompressionPropertyKey_YCbCrMatrix, matrix),
+            ] {
+                let _ = VTSessionSetProperty(session, key, value);
             }
 
             let _ = VTCompressionSessionPrepareToEncodeFrames(session);

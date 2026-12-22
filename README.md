@@ -4,19 +4,20 @@
 
 <p align="center">
   <a href="https://github.com/QubitMan-hub/Qlen/releases/latest/download/Qlen.exe"><img src="assets/brand/download.svg" alt="Download Qlen for Windows 10/11" height="72"></a><br>
-  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/Qlen/releases/latest">v0.2.0</a></b> &middot; Windows 10/11 (x64) &middot; ~3.7 MB single .exe &middot; <a href="https://github.com/QubitMan-hub/Qlen/releases">macOS (.dmg) &amp; Linux (.AppImage) previews</a></sub><br>
+  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/Qlen/releases/latest">v0.2.0</a></b> &middot; Windows 10/11 (x64) &middot; ~3.9 MB single .exe &middot; <a href="https://github.com/QubitMan-hub/Qlen/releases">macOS (.dmg) &amp; Linux (.AppImage) previews</a></sub><br>
   <sub><a href="https://github.com/QubitMan-hub/Qlen/actions/workflows/ci.yml">3-OS CI Passing</a> &middot; <a href="LICENSE">GPL-3.0</a> &middot; Dropping a &#9733; Star on the repo helps a ton!</sub>
 </p>
 
-Got tired of screen recorders turning my PC into a space heater, chewing through my SSD, or forcing an account login just to save a 30-second clip, so I built **Qlen**. It sits quietly in your tray at **0% idle CPU** and **~3 MB private RAM** until you hit **Alt+F9** to record or **Alt+F10** to pull the last 2 minutes straight out of RAM in **~43 ms**.
+Got tired of screen recorders turning my PC into a space heater, chewing through my SSD, or forcing an account login just to save a 30-second clip, so I built **Qlen**. With Instant Replay off it sits in your tray at **0% CPU** and **~3 MB private RAM**. With replay armed it uses **2 to 3% CPU**, writes nothing to your SSD, and **Alt+F10** pulls the last 2 minutes straight out of RAM.
 
 ## Highlights
 
-- **3.5 MB single executable, zero bloat:** Pure Rust. No Electron, no background browser, no forced accounts, no ads, no watermarks, no telemetry. Close the viewer window and UI RAM drops straight back to **0 MB**.
-- **True zero-copy GPU capture:** Keeps frames on your GPU from capture straight into hardware encoding (NVENC, Intel Quick Sync, AMD AMF on Windows) at **~2% CPU** for 1080p60/1440p60.
+- **3.9 MB single executable, zero bloat:** Pure Rust. No Electron, no background browser, no forced accounts, no ads, no watermarks, no telemetry. Close the viewer window and UI RAM drops straight back to **0 MB**.
+- **True zero-copy GPU capture:** Keeps frames on your GPU from capture straight into hardware encoding (NVENC, Intel Quick Sync, AMD AMF on Windows) at **2 to 3% CPU** for 1080p60 with audio.
+- **Sharp and true to your screen:** Bitrate follows your resolution, frame rate and codec, spends data on motion instead of still screens, and colors match exact BT.709 or BT.2020 values and are tagged in every file.
 - **In-RAM replay buffer + crash-safe recording:** Keeps your rolling replay buffer in RAM (**0 bytes** of SSD wear while gaming) and writes long recordings as fragmented MP4 with automatic in-place repair if your PC crashes or loses power.
 - **Clean, separated audio:** Captures system/game audio and mic on synced 48 kHz AAC tracks with Bluetooth A2DP protection, XLR auto-centering, adaptive noise gate, and optional pure-Rust `nnnoiseless` (RNNoise) mic cleanup.
-- **10-second share loop:** Instant lossless trim (no re-encode, zero quality loss), 1-click Discord `10 MB` / `50 MB` auto-fit copied straight to your clipboard (`Ctrl+V`), 9:16 vertical crop, GIF loops, and YouTube upload with auto `0:00` chapters from **`Alt+M`** bookmarks.
+- **Share in seconds:** Instant lossless trim (no re-encode, zero quality loss), 1-click Discord `10 MB` / `50 MB` auto-fit copied straight to your clipboard (`Ctrl+V`; a 15-second 1080p60 clip takes about 5 seconds), 9:16 vertical crop, GIF loops, and YouTube upload with auto `0:00` chapters from **`Alt+M`** bookmarks.
 - **10-bit HDR ready:** Captures clean HDR10 or GPU tone-maps to Rec.709 SDR so clips never look washed out.
 
 ## Quick setup
@@ -25,21 +26,23 @@ Got tired of screen recorders turning my PC into a space heater, chewing through
 2. Pick your monitor or window, check your mic in **Settings**, and leave it armed in your tray.
 3. Press **`Alt+F9`** to record, **`Alt+F10`** to clip the last 2 minutes from RAM, and **`Alt+M`** to drop a bookmark.
 
-## Measured footprint (Windows 11, 1080p60 live)
+## Measured footprint (Windows 11, 1080p60, 4-core i5-1135G7 laptop)
 
 | Metric | Qlen |
 | :--- | :--- |
-| **Idle in system tray** | `0.00%` CPU, `~2.8 MB` private RAM |
+| **In the tray, replay off** | `0.00%` CPU, `~3 MB` private RAM |
+| **Replay armed, screen in motion** | `2 to 3%` CPU with 3 audio tracks, `~1.3%` without audio (HEVC `~3.3%`, 120 fps `~4%`) |
+| **RAM while replay is armed** | `~200 MB` for graphics driver and encoder, plus the clip itself: up to `~300 MB` for 2 minutes of fast motion, far less on a calm screen |
 | **UI window when closed** | `0 MB` RAM (on-demand OS WebView exits cleanly) |
 | **SSD writes while replay-armed** | `0 bytes` (RAM ring buffer) |
 | **Instant Replay save time** | `~43 ms` (direct fast-start MP4 mux) |
-| **Active 1080p60 GPU + Audio** | `~2.1 to 2.9%` CPU |
-| **Binary size** | `~3.5 MB` single `Qlen.exe` |
+| **Discord 10 MB export** | `~5 s` for a 15-second clip |
+| **Binary size** | `~3.9 MB` single `Qlen.exe` |
 
 ## Platforms
 
-- **Windows 10/11 (x64):** Live hardware-verified (`v0.1.0` primary release).
-- **macOS 13+ & Linux (Wayland / X11):** Native `ScreenCaptureKit`/`VideoToolbox`/`AudioToolbox` and `PipeWire`/`VA-API`/`NVENC` backends are implemented and CI-tested, currently in preview awaiting physical hardware sign-off.
+- **Windows 10/11 (x64):** Tested on real hardware. This is the main release.
+- **macOS 13+ & Linux (Wayland / X11), experimental:** Native `ScreenCaptureKit`/`VideoToolbox`/`AudioToolbox` and `PipeWire`/`VA-API`/`NVENC` backends build and pass CI, but have not been tested on real hardware yet.
 
 <details>
 <summary><b>Build from source</b> (Rust stable)</summary>

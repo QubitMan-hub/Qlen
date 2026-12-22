@@ -68,7 +68,7 @@ const NV_ENC_PIC_FLAG_OUTPUT_SPSPPS: u32 = 0x04;
 const NV_ENC_PIC_FLAG_EOS: u32 = 0x08;
 const NV_ENC_PIC_TYPE_IDR: u32 = 0x03;
 const NV_ENC_TUNING_INFO_LOW_LATENCY: u32 = 2;
-const NV_ENC_PARAMS_RC_CBR: u32 = 0x02;
+const NV_ENC_PARAMS_RC_VBR: u32 = 0x01;
 const NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME: u32 = 0x01;
 
 #[repr(C)]
@@ -569,9 +569,10 @@ impl NvencVideoEncoder {
         preset_cfg.preset_cfg.frame_interval_p = 1; // IPP (zero B-frame reorder latency)
         preset_cfg.preset_cfg.frame_field_mode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
         preset_cfg.preset_cfg.rc_params.version = nvenc_struct_ver(1);
-        preset_cfg.preset_cfg.rc_params.rate_control_mode = NV_ENC_PARAMS_RC_CBR;
+        // Constant bitrate would pad a still picture and fill the replay memory for nothing.
+        preset_cfg.preset_cfg.rc_params.rate_control_mode = NV_ENC_PARAMS_RC_VBR;
         preset_cfg.preset_cfg.rc_params.average_bit_rate = config.bitrate_bps;
-        preset_cfg.preset_cfg.rc_params.max_bit_rate = config.bitrate_bps;
+        preset_cfg.preset_cfg.rc_params.max_bit_rate = config.bitrate_bps / 2 * 3;
         preset_cfg.preset_cfg.rc_params.vbv_buffer_size = config.bitrate_bps;
         preset_cfg.preset_cfg.rc_params.vbv_initial_delay = config.bitrate_bps;
 

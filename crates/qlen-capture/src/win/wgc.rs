@@ -114,7 +114,10 @@ impl WgcCaptureStream {
                 let hwnd = HWND(*hwnd_val as usize as *mut core::ffi::c_void);
                 let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
                 let opt_hmon = if hmon.is_invalid() { None } else { Some(hmon) };
-                (opt_hmon, create_item_for_window(hwnd)?, false, None)
+                let is_hdr = enumerate_monitors_with_handles()?
+                    .iter()
+                    .any(|m| m.handle == hmon && m.info.is_hdr);
+                (opt_hmon, create_item_for_window(hwnd)?, is_hdr, None)
             }
             CaptureTarget::Region {
                 monitor_id,
@@ -189,8 +192,10 @@ impl WgcCaptureStream {
             .map_err(|e| CaptureError::InitFailed(format!("CreateCaptureSession failed: {e}")))?;
 
         let _ = session.SetIsCursorCaptureEnabled(config.capture_cursor);
-        // SetIsBorderRequired requires Win11 / Win10 2004+; ignore gracefully if unavailable.
-        let _ = session.SetIsBorderRequired(config.draw_border);
+        if let Err(e) = session.SetIsBorderRequired(config.draw_border) {
+            // Windows 10 cannot hide it. It is drawn on the screen and is not in the recording.
+            warn!(error = %e, "Windows shows its yellow capture border on this version");
+        }
 
         let signal = Arc::new(FrameSignal::new());
         {

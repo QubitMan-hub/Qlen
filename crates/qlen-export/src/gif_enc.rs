@@ -1,5 +1,5 @@
-//! Zero-dependency pure-Rust GIF89a animated encoder with 256-color palette, Bayer 4x4 ordered
-//! dithering, and variable-width LZW compression (zero external FFmpeg required for GIF loops).
+//! Zero-dependency pure-Rust GIF89a animated encoder with a 256-color palette per frame, Bayer 4x4
+//! ordered dithering, and variable-width LZW compression (zero external FFmpeg required for GIF loops).
 
 use std::io::Write;
 
@@ -10,47 +10,110 @@ const BAYER_4X4: [[i16; 4]; 4] = [
     [7, -1, 5, -3],
 ];
 
-/// Builds a 256-entry RGB palette: 6x6x6 uniform color cube (216 colors) + 40 smooth grays.
-fn build_global_palette() -> [u8; 256 * 3] {
-    let mut pal = [0u8; 256 * 3];
-    let mut idx = 0usize;
-    for r in 0..6u8 {
-        for g in 0..6u8 {
-            for b in 0..6u8 {
-                pal[idx * 3] = r * 51;
-                pal[idx * 3 + 1] = g * 51;
-                pal[idx * 3 + 2] = b * 51;
-                idx += 1;
-            }
-        }
-    }
-    for i in 0..40u8 {
-        let v = ((u16::from(i) * 255) / 39) as u8;
-        pal[idx * 3] = v;
-        pal[idx * 3 + 1] = v;
-        pal[idx * 3 + 2] = v;
-        idx += 1;
-    }
-    pal
+/// 256 colors picked from one frame, plus a lookup from 15-bit color to palette index.
+struct FramePalette {
+    colors: Vec<[u8; 3]>,
+    /// `NOT_MAPPED` until a color is first needed.
+    lookup: Vec<u16>,
 }
 
-/// Quantizes an RGB pixel with subtle 4x4 Bayer dithering into the 256-color global palette.
-#[inline]
-fn quantize_rgb(r: u8, g: u8, b: u8, x: usize, y: usize) -> u8 {
-    // Check if near-neutral gray for higher precision in the 40-step gray ramp (indices 216..256).
-    let max_c = r.max(g).max(b);
-    let min_c = r.min(g).min(b);
-    let d = BAYER_4X4[y & 3][x & 3];
-    if max_c - min_c <= 10 {
-        let lum = ((u16::from(r) * 77 + u16::from(g) * 150 + u16::from(b) * 29) >> 8) as i16;
-        let dithered = (lum + (d / 2)).clamp(0, 255) as u16;
-        let gray_idx = ((dithered * 39 + 127) / 255).min(39) as u8;
-        return 216 + gray_idx;
+const NOT_MAPPED: u16 = u16::MAX;
+
+fn key_of(px: [i32; 3]) -> usize {
+    let c = |v: i32| (v.clamp(0, 255) >> 3) as usize;
+    (c(px[0]) << 10) | (c(px[1]) << 5) | c(px[2])
+}
+
+impl FramePalette {
+    /// Median cut: keeps splitting the group of colors with the largest spread.
+    fn from_frame(rgb: &[u8]) -> Self {
+        // Per 15-bit color: pixel count, then the sum of each channel.
+        let mut bins = vec![[0u32; 4]; 1 << 15];
+        for px in rgb.as_chunks::<3>().0 {
+            let bin = &mut bins[key_of(px.map(i32::from))];
+            bin[0] += 1;
+            for c in 0..3 {
+                bin[c + 1] += u32::from(px[c]);
+            }
+        }
+        let mut colors: Vec<([u8; 3], u32, usize)> = bins
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b[0] > 0)
+            .map(|(key, b)| ([1, 2, 3].map(|c| (b[c] / b[0]) as u8), b[0], key))
+            .collect();
+
+        // Score, widest channel, and range in `colors`. A group with one color scores 0.
+        let measure = |colors: &[([u8; 3], u32, usize)], from: usize, to: usize| {
+            let group = &colors[from..to];
+            let spread = [0, 1, 2].map(|c| {
+                let v = || group.iter().map(|(px, ..)| px[c]);
+                u64::from(v().max().unwrap_or(0) - v().min().unwrap_or(0))
+            });
+            let widest = (0..3).max_by_key(|&c| spread[c]).unwrap_or(0);
+            let count: u64 = group.iter().map(|&(_, n, _)| u64::from(n)).sum();
+            (count * spread[widest] * spread[widest], widest, from, to)
+        };
+        let mut groups = vec![measure(&colors, 0, colors.len())];
+        while groups.len() < 256 {
+            let Some(at) = (0..groups.len()).max_by_key(|&i| groups[i].0) else {
+                break;
+            };
+            let (score, channel, from, to) = groups[at];
+            if score == 0 {
+                break;
+            }
+            let group = &mut colors[from..to];
+            group.sort_unstable_by_key(|(px, ..)| px[channel]);
+            let half = group.iter().map(|&(_, n, _)| u64::from(n)).sum::<u64>() / 2;
+            let mut seen = 0u64;
+            let below = group
+                .iter()
+                .take_while(|&&(_, n, _)| {
+                    seen += u64::from(n);
+                    seen <= half
+                })
+                .count()
+                .clamp(1, to - from - 1);
+            groups[at] = measure(&colors, from, from + below);
+            groups.push(measure(&colors, from + below, to));
+        }
+
+        let mut lookup = vec![NOT_MAPPED; 1 << 15];
+        let colors = groups
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, _, from, to))| {
+                let group = &colors[from..to];
+                let total: u64 = group.iter().map(|&(_, n, _)| u64::from(n)).sum();
+                for &(_, _, key) in group {
+                    lookup[key] = i as u16;
+                }
+                [0, 1, 2].map(|c| {
+                    let sum: u64 = group
+                        .iter()
+                        .map(|(px, n, _)| u64::from(px[c]) * u64::from(*n))
+                        .sum();
+                    ((sum + total / 2) / total.max(1)) as u8
+                })
+            })
+            .collect();
+        Self { colors, lookup }
     }
-    let rq = (((i16::from(r) + d * 2).clamp(0, 255) as u16 * 5 + 127) / 255).min(5) as u8;
-    let gq = (((i16::from(g) + d * 2).clamp(0, 255) as u16 * 5 + 127) / 255).min(5) as u8;
-    let bq = (((i16::from(b) + d * 2).clamp(0, 255) as u16 * 5 + 127) / 255).min(5) as u8;
-    rq * 36 + gq * 6 + bq
+
+    /// Palette index of a pixel, with light ordered dithering to hide color steps.
+    fn index_of(&mut self, px: [u8; 3], x: usize, y: usize) -> u8 {
+        let d = i32::from(BAYER_4X4[y & 3][x & 3]) / 2;
+        let key = key_of(px.map(|v| i32::from(v) + d));
+        if self.lookup[key] == NOT_MAPPED {
+            let want = [10, 5, 0].map(|shift| ((key >> shift) & 31) as i32 * 8 + 4);
+            let distance =
+                |c: &[u8; 3]| -> i32 { (0..3).map(|i| (i32::from(c[i]) - want[i]).pow(2)).sum() };
+            let nearest = (0..self.colors.len()).min_by_key(|&i| distance(&self.colors[i]));
+            self.lookup[key] = nearest.unwrap_or(0) as u16;
+        }
+        self.lookup[key] as u8
+    }
 }
 
 pub struct GifEncoder<W: Write> {
@@ -62,15 +125,12 @@ pub struct GifEncoder<W: Write> {
 
 impl<W: Write> GifEncoder<W> {
     pub fn new(mut writer: W, width: u16, height: u16) -> std::io::Result<Self> {
-        let palette = build_global_palette();
         // GIF89a header
         writer.write_all(b"GIF89a")?;
-        // Logical Screen Descriptor: width, height, GCT flag (0x80) | 7-bit color res | 8-bit GCT size (7 -> 256)
+        // Logical Screen Descriptor: width, height, 8-bit color. Every frame has its own palette.
         writer.write_all(&width.to_le_bytes())?;
         writer.write_all(&height.to_le_bytes())?;
-        writer.write_all(&[0xF7, 0x00, 0x00])?;
-        // Global Color Table (768 bytes)
-        writer.write_all(&palette)?;
+        writer.write_all(&[0x70, 0x00, 0x00])?;
         // NETSCAPE2.0 Application Extension for infinite looping
         writer.write_all(&[
             0x21, 0xFF, 0x0B, b'N', b'E', b'T', b'S', b'C', b'A', b'P', b'E', b'2', b'.', b'0',
@@ -95,13 +155,21 @@ impl<W: Write> GifEncoder<W> {
             ));
         }
 
-        let mut indices = Vec::with_capacity(w * h);
-        for y in 0..h {
-            let row = &rgb[y * w * 3..(y + 1) * w * 3];
-            for x in 0..w {
-                let px = x * 3;
-                indices.push(quantize_rgb(row[px], row[px + 1], row[px + 2], x, y));
-            }
+        let pixels = rgb[..w * h * 3].as_chunks::<3>().0;
+        let mut palette = FramePalette::from_frame(pixels.as_flattened());
+        let indices: Vec<u8> = pixels
+            .iter()
+            .enumerate()
+            .map(|(i, &px)| palette.index_of(px, i % w, i / w))
+            .collect();
+        let mut color_table = [0u8; 256 * 3];
+        for (dst, src) in color_table
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(&palette.colors)
+        {
+            *dst = *src;
         }
 
         // Graphic Control Extension
@@ -122,7 +190,9 @@ impl<W: Write> GifEncoder<W> {
         self.writer.write_all(&0u16.to_le_bytes())?;
         self.writer.write_all(&self.width.to_le_bytes())?;
         self.writer.write_all(&self.height.to_le_bytes())?;
-        self.writer.write_all(&[0x00])?;
+        // Local color table with 256 entries
+        self.writer.write_all(&[0x87])?;
+        self.writer.write_all(&color_table)?;
 
         // LZW Minimum Code Size = 8 (256 colors)
         self.writer.write_all(&[8u8])?;
@@ -226,22 +296,98 @@ fn lzw_encode_8bit(indices: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn encodes_valid_gif89a_loop_with_multiple_frames() {
-        let mut buf = Vec::new();
-        let mut enc = GifEncoder::new(&mut buf, 16, 12).expect("gif init");
-        let mut frame1 = vec![0u8; 16 * 12 * 3];
-        for (i, b) in frame1.iter_mut().enumerate() {
-            *b = ((i * 13) % 256) as u8;
-        }
-        let frame2 = vec![200u8; 16 * 12 * 3];
-        enc.write_rgb_frame(&frame1, 8).expect("f1");
-        enc.write_rgb_frame(&frame2, 8).expect("f2");
-        let n = enc.finish().expect("finish");
+    /// Decodes a file written by `GifEncoder` into RGB frames.
+    fn decode(gif: &[u8], w: usize, h: usize) -> Vec<Vec<u8>> {
+        assert!(gif.starts_with(b"GIF89a"));
+        let mut at = 13 + 19;
+        let mut frames = Vec::new();
+        while gif[at] == 0x21 {
+            let table = &gif[at + 18..at + 18 + 768];
+            at += 18 + 768 + 1;
+            let mut data = Vec::new();
+            while gif[at] != 0 {
+                let len = usize::from(gif[at]);
+                data.extend_from_slice(&gif[at + 1..at + 1 + len]);
+                at += 1 + len;
+            }
+            at += 1;
 
-        assert_eq!(n, 2);
-        assert!(buf.starts_with(b"GIF89a"));
-        assert!(buf.windows(11).any(|w| w == b"NETSCAPE2.0"));
-        assert_eq!(buf.last().copied(), Some(0x3B));
+            let (mut bit, mut size) = (0usize, 9usize);
+            let mut dict: Vec<Vec<u8>> = Vec::new();
+            let mut prev: Option<Vec<u8>> = None;
+            let mut indices = Vec::new();
+            loop {
+                let code = (0..size).fold(0usize, |c, i| {
+                    c | usize::from(data[(bit + i) / 8] >> ((bit + i) % 8) & 1) << i
+                });
+                bit += size;
+                if code == 256 {
+                    dict = (0..258).map(|i| vec![i as u8]).collect();
+                    (size, prev) = (9, None);
+                    continue;
+                }
+                if code == 257 {
+                    break;
+                }
+                let entry = match (&prev, dict.get(code)) {
+                    (_, Some(e)) => e.clone(),
+                    (Some(p), None) => [&p[..], &p[..1]].concat(),
+                    (None, None) => panic!("bad LZW code"),
+                };
+                if let Some(p) = prev {
+                    if dict.len() < 4096 {
+                        dict.push([&p[..], &entry[..1]].concat());
+                    }
+                }
+                if dict.len() == 1 << size && size < 12 {
+                    size += 1;
+                }
+                indices.extend_from_slice(&entry);
+                prev = Some(entry);
+            }
+            assert_eq!(indices.len(), w * h);
+            frames.push(
+                indices
+                    .iter()
+                    .flat_map(|&i| table[usize::from(i) * 3..][..3].to_vec())
+                    .collect(),
+            );
+        }
+        assert_eq!(gif[at], 0x3B);
+        frames
+    }
+
+    #[test]
+    fn frames_decode_back_to_the_same_colors() {
+        let (w, h) = (160usize, 90usize);
+        // A color gradient with far more than 256 colors, then one flat color.
+        let gradient: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                [
+                    (x * 255 / w) as u8,
+                    (y * 255 / h) as u8,
+                    ((x + y) % 200) as u8,
+                ]
+            })
+            .collect();
+        let flat = [203u8, 87, 41].repeat(w * h);
+
+        let mut buf = Vec::new();
+        let mut enc = GifEncoder::new(&mut buf, w as u16, h as u16).expect("gif init");
+        enc.write_rgb_frame(&gradient, 8).expect("f1");
+        enc.write_rgb_frame(&flat, 8).expect("f2");
+        assert_eq!(enc.finish().expect("finish"), 2);
+
+        let frames = decode(&buf, w, h);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1], flat, "a flat color must stay exact");
+        let error: f64 = gradient
+            .iter()
+            .zip(&frames[0])
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
+            .sum::<f64>()
+            / gradient.len() as f64;
+        assert!(error < 14.0, "average color error {error}");
     }
 }

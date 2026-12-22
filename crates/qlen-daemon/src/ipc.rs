@@ -13,6 +13,7 @@ use qlen_core::{
     SystemMonotonicClock, TimelineMarker,
 };
 use qlen_export::{plan_export, ExportPlan, ExportPreset};
+use qlen_hotkey::HotkeyAction;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
@@ -95,7 +96,8 @@ impl IpcResponse {
     }
 }
 
-type HotkeyReloadHook = Arc<dyn Fn(&AppConfig) + Send + Sync>;
+/// Registers the hotkeys from the current config again, or none while `paused`.
+type HotkeyReloadHook = Arc<dyn Fn(bool) + Send + Sync>;
 
 /// Shared runtime state owned by the Qlen daemon and mutated cleanly via IPC, HTTP, tray, or hotkeys.
 pub struct DaemonRuntime {
@@ -111,6 +113,8 @@ pub struct DaemonRuntime {
     shutdown_flag: AtomicBool,
     wake_port: AtomicU16,
     hotkey_reload_hook: Mutex<Option<HotkeyReloadHook>>,
+    /// Actions whose hotkey another app uses too.
+    pub hotkey_conflicts: Mutex<Vec<HotkeyAction>>,
 }
 
 impl DaemonRuntime {
@@ -130,6 +134,7 @@ impl DaemonRuntime {
             shutdown_flag: AtomicBool::new(false),
             wake_port: AtomicU16::new(0),
             hotkey_reload_hook: Mutex::new(None),
+            hotkey_conflicts: Mutex::new(Vec::new()),
         }
     }
 
@@ -151,6 +156,7 @@ impl DaemonRuntime {
             shutdown_flag: AtomicBool::new(false),
             wake_port: AtomicU16::new(0),
             hotkey_reload_hook: Mutex::new(None),
+            hotkey_conflicts: Mutex::new(Vec::new()),
         }
     }
 
@@ -176,7 +182,7 @@ impl DaemonRuntime {
         if cfg.instant_replay_enabled {
             if let Some(eng) = &self.engine {
                 if let Err(err) = eng.arm_replay(&cfg) {
-                    warn!(error = %err, "Initial Instant Replay auto-arm failed (will retry on user action)");
+                    warn!(error = %err, "Initial Instant Replay auto-arm failed (retrying in the background)");
                 }
             }
         }
@@ -188,6 +194,15 @@ impl DaemonRuntime {
         *self.hotkey_reload_hook.lock() = Some(hook);
     }
 
+    /// Turns the global hotkeys off (`paused`) or on. While the user picks a new hotkey, the old one
+    /// must reach the settings window and not start a recording.
+    pub fn reload_hotkeys(&self, paused: bool) {
+        let hook = self.hotkey_reload_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook(paused);
+        }
+    }
+
     /// Hot-reloads updated settings into the live engine and global hotkeys immediately without restart.
     pub fn apply_updated_config(&self, new_cfg: AppConfig) {
         let hotkeys_changed = {
@@ -197,9 +212,7 @@ impl DaemonRuntime {
             changed
         };
         if hotkeys_changed {
-            if let Some(hook) = self.hotkey_reload_hook.lock().clone() {
-                hook(&new_cfg);
-            }
+            self.reload_hotkeys(false);
         }
         if let Some(eng) = &self.engine {
             eng.apply_config(&new_cfg);
@@ -299,8 +312,10 @@ impl DaemonRuntime {
             } => self.cmd_save_clip(duration_secs, out_path),
             IpcCommand::Mark { label } => {
                 if let Some(eng) = &self.engine {
-                    let marker = eng.add_marker(label);
-                    return IpcResponse::ok("marker added", serde_json::to_value(&marker).ok());
+                    return match eng.add_marker(label) {
+                        Ok(m) => IpcResponse::ok("marker added", serde_json::to_value(&m).ok()),
+                        Err(err) => IpcResponse::err(err),
+                    };
                 }
                 let now_ms = self.clock.now_ms();
                 let t_ms = self
@@ -392,7 +407,13 @@ impl DaemonRuntime {
     fn cmd_record_start(&self, out_path: Option<PathBuf>) -> IpcResponse {
         let cfg = self.config.lock().clone();
         let clips_dir = self.current_clips_dir();
-        let target_path = out_path.unwrap_or_else(|| generate_unique_media_path(&clips_dir, "rec"));
+        let target_path = match out_path {
+            Some(p) => p,
+            None => match generate_unique_media_path(&clips_dir, "rec") {
+                Ok(p) => p,
+                Err(err) => return IpcResponse::err(err),
+            },
+        };
 
         if let Some(eng) = &self.engine {
             return match eng.start_recording(&cfg, target_path) {
@@ -430,7 +451,10 @@ impl DaemonRuntime {
     fn cmd_record_stop(&self) -> IpcResponse {
         let cfg = self.config.lock().clone();
         if let Some(eng) = &self.engine {
-            return match eng.stop_recording(cfg.instant_replay_enabled) {
+            let stopped = eng.stop_recording(cfg.instant_replay_enabled);
+            // Settings changed during the recording take effect now.
+            eng.apply_config(&cfg);
+            return match stopped {
                 Ok(saved) => IpcResponse::ok(
                     "recording saved",
                     Some(serde_json::json!({
@@ -473,8 +497,13 @@ impl DaemonRuntime {
     fn cmd_save_clip(&self, duration_secs: Option<u32>, out_path: Option<PathBuf>) -> IpcResponse {
         let cfg = self.config.lock().clone();
         let clips_dir = self.current_clips_dir();
-        let target_path =
-            out_path.unwrap_or_else(|| generate_unique_media_path(&clips_dir, "clip"));
+        let target_path = match out_path {
+            Some(p) => p,
+            None => match generate_unique_media_path(&clips_dir, "clip") {
+                Ok(p) => p,
+                Err(err) => return IpcResponse::err(err),
+            },
+        };
 
         if let Some(eng) = &self.engine {
             return match eng.save_replay_clip(duration_secs, target_path) {

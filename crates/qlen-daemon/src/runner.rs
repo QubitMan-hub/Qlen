@@ -3,21 +3,38 @@ use std::env;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 #[cfg(not(target_os = "windows"))]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use qlen_core::{
     check_github_release, cleanup_stale_old_binary, default_clips_dir, default_config_path,
     download_verify_and_apply_update, load_or_init_config, repair_fmp4_in_place, AppConfig,
-    DEFAULT_GITHUB_REPO,
+    RecorderState, DEFAULT_GITHUB_REPO,
 };
 use qlen_export::{plan_export, ExportPlan, ExportPreset};
-use qlen_hotkey::{plan_combat_tolerant_registrations, HotkeyAction, KeyCombo};
+#[cfg(target_os = "linux")]
+use qlen_hotkey::linux::LinuxHotkeyService as HotkeyService;
+#[cfg(target_os = "macos")]
+use qlen_hotkey::mac::MacHotkeyService as HotkeyService;
+#[cfg(target_os = "windows")]
+use qlen_hotkey::win::WinHotkeyService as HotkeyService;
+use qlen_hotkey::{
+    plan_combat_tolerant_registrations, HotkeyAction, KeyCombo, PlannedRegistration,
+};
 use tracing::{info, warn};
 
 use crate::http::LoopbackHttpServer;
+#[cfg(target_os = "linux")]
+use crate::hud::linux::FloatingHud;
+#[cfg(target_os = "macos")]
+use crate::hud::mac::FloatingHud;
+#[cfg(target_os = "windows")]
+use crate::hud::win::FloatingHud;
+use crate::hud::HudMode;
 use crate::ipc::{
     default_ipc_discovery_path, generate_session_token, send_ipc_command, DaemonRuntime,
     IpcCommand, IpcServer,
@@ -33,18 +50,184 @@ pub enum UiLaunchStrategy {
     SiblingShellBinary,
 }
 
-fn build_hotkey_plan(hk: &qlen_core::HotkeyConfig) -> Vec<qlen_hotkey::PlannedRegistration> {
+/// How much of the bookmark hotkey to claim. Alt+M is a common shortcut in other programs, so it is
+/// only taken while it can do something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BookmarkKeys {
+    None,
+    /// Replay is armed: just the hotkey itself.
+    HotkeyOnly,
+    /// Recording: also with Shift or Ctrl held, as in a fight.
+    WithVariants,
+}
+
+impl BookmarkKeys {
+    fn for_state(state: RecorderState) -> Self {
+        match state {
+            // Setting shortcuts up again can open a permission dialog there.
+            _ if cfg!(target_os = "linux") => Self::WithVariants,
+            RecorderState::Recording => Self::WithVariants,
+            RecorderState::Buffering | RecorderState::SavingReplay => Self::HotkeyOnly,
+            RecorderState::Idle | RecorderState::Stopping | RecorderState::Error => Self::None,
+        }
+    }
+}
+
+fn build_hotkey_plan(
+    hk: &qlen_core::HotkeyConfig,
+    bookmark: BookmarkKeys,
+) -> Vec<PlannedRegistration> {
     let mut bindings = Vec::new();
-    if let Ok(c) = KeyCombo::parse(&hk.save_replay) {
-        bindings.push((HotkeyAction::SaveReplay, c));
+    for (action, spec) in [
+        (HotkeyAction::SaveReplay, &hk.save_replay),
+        (HotkeyAction::ToggleRecord, &hk.toggle_record),
+        (HotkeyAction::AddBookmark, &hk.add_bookmark),
+    ] {
+        match KeyCombo::parse(spec) {
+            Ok(combo) => bindings.push((action, combo)),
+            Err(err) => warn!(?action, error = %err, "Hotkey ignored"),
+        }
     }
-    if let Ok(c) = KeyCombo::parse(&hk.toggle_record) {
-        bindings.push((HotkeyAction::ToggleRecord, c));
+    let mut plan = plan_combat_tolerant_registrations(&bindings, hk.combat_modifier_tolerance);
+    plan.retain(|r| {
+        r.action != HotkeyAction::AddBookmark
+            || match bookmark {
+                BookmarkKeys::None => false,
+                BookmarkKeys::HotkeyOnly => r.is_primary,
+                BookmarkKeys::WithVariants => true,
+            }
+    });
+    plan
+}
+
+/// Owns the registered global hotkeys and registers them again when settings or the recorder
+/// state change.
+struct HotkeyManager {
+    service: Mutex<Option<HotkeyService>>,
+    runtime: Arc<DaemonRuntime>,
+    on_action: Arc<dyn Fn(HotkeyAction) + Send + Sync>,
+    bookmark: Mutex<BookmarkKeys>,
+    paused: AtomicBool,
+    pause_count: AtomicU32,
+}
+
+impl HotkeyManager {
+    fn new(
+        runtime: Arc<DaemonRuntime>,
+        on_action: impl Fn(HotkeyAction) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            service: Mutex::new(None),
+            runtime,
+            on_action: Arc::new(on_action),
+            bookmark: Mutex::new(BookmarkKeys::for_state(RecorderState::Idle)),
+            paused: AtomicBool::new(false),
+            pause_count: AtomicU32::new(0),
+        }
     }
-    if let Ok(c) = KeyCombo::parse(&hk.add_bookmark) {
-        bindings.push((HotkeyAction::AddBookmark, c));
+
+    fn register(&self) {
+        let mut service = self.service.lock();
+        // The old hotkeys have to go first, or the new ones clash with them.
+        *service = None;
+        if self.paused.load(Ordering::SeqCst) {
+            return;
+        }
+        let hotkeys = self.runtime.config.lock().hotkeys.clone();
+        let plan = build_hotkey_plan(&hotkeys, *self.bookmark.lock());
+        let on_action = Arc::clone(&self.on_action);
+        *service = HotkeyService::start(plan, move |action| on_action(action)).ok();
+        #[cfg(target_os = "windows")]
+        {
+            crate::tray::win::set_menu_hotkeys(hotkeys);
+            *self.runtime.hotkey_conflicts.lock() = service
+                .as_ref()
+                .map(|s| s.conflicts().to_vec())
+                .unwrap_or_default();
+        }
     }
-    plan_combat_tolerant_registrations(&bindings, hk.combat_modifier_tolerance)
+
+    fn set_paused(self: &Arc<Self>, paused: bool) {
+        let count = self.pause_count.fetch_add(1, Ordering::SeqCst) + 1;
+        self.paused.store(paused, Ordering::SeqCst);
+        self.register();
+        if paused {
+            // In case the window that asked for it is closed before it asks for them back.
+            let me = Arc::clone(self);
+            std::thread::spawn(move || {
+                std::thread::sleep(HOTKEY_PAUSE_LIMIT);
+                if me.pause_count.load(Ordering::SeqCst) == count {
+                    me.set_paused(false);
+                }
+            });
+        }
+    }
+
+    /// Called from the capture thread, so the work happens on another one.
+    fn follow_state(self: &Arc<Self>, state: RecorderState) {
+        let wanted = BookmarkKeys::for_state(state);
+        if std::mem::replace(&mut *self.bookmark.lock(), wanted) != wanted {
+            let me = Arc::clone(self);
+            std::thread::spawn(move || me.register());
+        }
+    }
+}
+
+/// A little longer than the settings window waits for a key.
+const HOTKEY_PAUSE_LIMIT: Duration = Duration::from_secs(12);
+
+/// Does what a hotkey or a tray menu item asks for, and says on screen how it went.
+fn run_user_action(runtime: &DaemonRuntime, hud: &FloatingHud, action: HotkeyAction) {
+    let (command, done, failed) = match action {
+        HotkeyAction::SaveReplay => (
+            IpcCommand::SaveClip {
+                duration_secs: None,
+                out_path: None,
+            },
+            "Saved clip",
+            "Clip failed",
+        ),
+        HotkeyAction::ToggleRecord => (
+            IpcCommand::RecordToggle { out_path: None },
+            "Saved video",
+            "Recording failed",
+        ),
+        HotkeyAction::AddBookmark => (
+            IpcCommand::Mark { label: None },
+            "Bookmark",
+            "Bookmark failed",
+        ),
+    };
+    let resp = runtime.handle_command(command);
+    if !resp.ok {
+        warn!(?action, error = %resp.message, "Action failed");
+        show_error_toast(hud, &format!("{failed}: {}", resp.message));
+    } else if hud.is_excluded_from_capture()
+        && (action != HotkeyAction::ToggleRecord || resp.message.contains("saved"))
+    {
+        // Never put "Saved" into a recording. Starting one shows the timer instead.
+        hud.set_mode(HudMode::SavedToast {
+            message: done.into(),
+        });
+    }
+}
+
+/// Errors are shown even where Windows cannot keep them out of a recording. A recording that
+/// silently does not exist is worse.
+fn show_error_toast(hud: &FloatingHud, text: &str) {
+    hud.set_mode(HudMode::SavedToast {
+        message: short_text(text, 64),
+    });
+}
+
+/// The first `max` characters, cut at the end of a word.
+fn short_text(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max).collect();
+    let end = head.rfind(' ').unwrap_or(head.len());
+    format!("{}...", &head[..end])
 }
 
 pub fn default_data_paths() -> (PathBuf, PathBuf) {
@@ -287,36 +470,89 @@ pub fn clear_ui_window_hwnd() {
     let _ = std::fs::remove_file(ui_hwnd_file_path());
 }
 
+/// The open Qlen window, if there is one.
+#[cfg(target_os = "windows")]
+fn existing_ui_window() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
+
+    let raw = std::fs::read_to_string(ui_hwnd_file_path()).ok()?;
+    let (pid, hwnd) = raw.trim().split_once(':')?;
+    let (pid, hwnd) = (pid.parse::<u32>().ok()?, hwnd.parse::<usize>().ok()?);
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+    let mut actual_pid = 0u32;
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        GetWindowThreadProcessId(hwnd, Some(&mut actual_pid));
+    }
+    (actual_pid == pid).then_some(hwnd)
+}
+
 /// Focuses an already-open Qlen UI window if present, returning `true` if focused.
 pub fn focus_existing_ui_window() -> bool {
     #[cfg(target_os = "windows")]
     {
-        use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowThreadProcessId, IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE,
+            SetForegroundWindow, ShowWindow, SW_RESTORE,
         };
-        if let Ok(raw) = std::fs::read_to_string(ui_hwnd_file_path()) {
-            if let Some((pid_s, hwnd_s)) = raw.trim().split_once(':') {
-                if let (Ok(expected_pid), Ok(hwnd_val)) =
-                    (pid_s.parse::<u32>(), hwnd_s.parse::<usize>())
-                {
-                    let hwnd = HWND(hwnd_val as *mut core::ffi::c_void);
-                    unsafe {
-                        if IsWindow(Some(hwnd)).as_bool() {
-                            let mut actual_pid = 0u32;
-                            GetWindowThreadProcessId(hwnd, Some(&mut actual_pid));
-                            if actual_pid == expected_pid {
-                                let _ = ShowWindow(hwnd, SW_RESTORE);
-                                let _ = SetForegroundWindow(hwnd);
-                                return true;
-                            }
-                        }
-                    }
-                }
+        if let Some(hwnd) = existing_ui_window() {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
             }
+            return true;
         }
     }
     false
+}
+
+/// Lets the user choose a folder in the normal Windows dialog. `None` if cancelled.
+pub fn pick_folder(start_in: &std::path::Path) -> Result<Option<PathBuf>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::ERROR_CANCELLED;
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+            FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        };
+
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let picked = (|| unsafe {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+            if let Ok(item) =
+                SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start_in), None)
+            {
+                let _ = dialog.SetFolder(&item);
+            }
+            match dialog.Show(existing_ui_window()) {
+                Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+                other => other?,
+            }
+            let raw = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = raw.to_string();
+            CoTaskMemFree(Some(raw.0.cast()));
+            Ok(path.ok().map(PathBuf::from))
+        })()
+        .map_err(|e: windows::core::Error| format!("Cannot open the folder dialog: {e}"));
+        if initialized {
+            unsafe { CoUninitialize() };
+        }
+        picked
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = start_in;
+        Err("Type the folder path instead.".to_string())
+    }
 }
 
 /// Syncs Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` for `"Qlen"`.
@@ -589,13 +825,6 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
         info!(repaired, "Startup crash-recovery completed");
     }
 
-    // Build cross-platform combat-modifier-tolerant hotkey registration plan (Lesson #18).
-    let hotkey_plan = build_hotkey_plan(&cfg.hotkeys);
-    info!(
-        registrations = hotkey_plan.len(),
-        "Prepared global hotkey plan"
-    );
-
     let shared_token = generate_session_token();
     let _http_server = match LoopbackHttpServer::start_with_runtime(
         shared_token.clone(),
@@ -633,15 +862,6 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     let (_tray, _hud, _hotkeys) = {
-        use qlen_core::RecorderState;
-
-        #[cfg(target_os = "linux")]
-        use crate::hud::linux::FloatingHud;
-        #[cfg(target_os = "macos")]
-        use crate::hud::mac::FloatingHud;
-        #[cfg(target_os = "windows")]
-        use crate::hud::win::FloatingHud;
-        use crate::hud::HudMode;
         use crate::icons::TrayVisualState;
         #[cfg(target_os = "linux")]
         use crate::tray::linux::NativeTray;
@@ -670,45 +890,13 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
             initial_label,
             move |action| match action {
                 TrayAction::SaveReplay => {
-                    let resp = rt_tray.handle_command(IpcCommand::SaveClip {
-                        duration_secs: None,
-                        out_path: None,
-                    });
-                    if hud_tray.is_excluded_from_capture() {
-                        if resp.ok {
-                            hud_tray.set_mode(HudMode::SavedToast {
-                                message: "Saved clip".into(),
-                            });
-                        } else {
-                            warn!(error = %resp.message, "Tray SaveReplay failed");
-                            hud_tray.set_mode(HudMode::SavedToast {
-                                message: "Clip failed".into(),
-                            });
-                        }
-                    }
+                    run_user_action(&rt_tray, &hud_tray, HotkeyAction::SaveReplay);
                 }
                 TrayAction::ToggleRecord => {
-                    let resp = rt_tray.handle_command(IpcCommand::RecordToggle { out_path: None });
-                    if hud_tray.is_excluded_from_capture() {
-                        if resp.ok && resp.message.contains("saved") {
-                            hud_tray.set_mode(HudMode::SavedToast {
-                                message: "Saved video".into(),
-                            });
-                        } else if !resp.ok {
-                            warn!(error = %resp.message, "Tray ToggleRecord failed");
-                            hud_tray.set_mode(HudMode::SavedToast {
-                                message: "Record failed".into(),
-                            });
-                        }
-                    }
+                    run_user_action(&rt_tray, &hud_tray, HotkeyAction::ToggleRecord);
                 }
                 TrayAction::DropBookmark => {
-                    let resp = rt_tray.handle_command(IpcCommand::Mark { label: None });
-                    if resp.ok && hud_tray.is_excluded_from_capture() {
-                        hud_tray.set_mode(HudMode::SavedToast {
-                            message: "Bookmark".into(),
-                        });
-                    }
+                    run_user_action(&rt_tray, &hud_tray, HotkeyAction::AddBookmark);
                 }
                 TrayAction::OpenLibrary | TrayAction::OpenSettings => {
                     spawn_ui_on_demand(ui_strategy, matches!(action, TrayAction::OpenSettings));
@@ -719,13 +907,36 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
             },
         ));
 
+        let hotkeys = {
+            let (rt, hud) = (Arc::clone(&runtime), Arc::clone(&hud));
+            Arc::new(HotkeyManager::new(Arc::clone(&runtime), move |action| {
+                run_user_action(&rt, &hud, action);
+            }))
+        };
+        hotkeys.register();
+        {
+            let hotkeys = Arc::clone(&hotkeys);
+            runtime.set_hotkey_reload_hook(Arc::new(move |paused| hotkeys.set_paused(paused)));
+        }
+
         // Wire LiveCaptureEngine state changes directly into Tray icon + HUD pill + live 1s timer!
         if let Some(eng) = runtime.engine() {
             let tray_sync = Arc::clone(&tray);
             let hud_sync = Arc::clone(&hud);
             let cfg_sync = Arc::clone(&shared_cfg);
+            let hotkeys_sync = Arc::clone(&hotkeys);
+            let last_problem = Mutex::new(None::<String>);
             eng.set_state_listener(Arc::new(move |st| {
                 let c = cfg_sync.lock().clone();
+                hotkeys_sync.follow_state(st.state);
+                // Each problem is announced once.
+                let problem = st.last_error.clone();
+                let is_news = {
+                    let mut last = last_problem.lock();
+                    let is_news = problem.is_some() && *last != problem;
+                    *last = problem.clone();
+                    is_news
+                };
                 match st.state {
                     RecorderState::Recording => {
                         let m = st.elapsed_secs / 60;
@@ -751,127 +962,20 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
                         // The floating pill only appears while actively recording or as a 2s save toast.
                         hud_sync.set_mode(HudMode::Hidden);
                     }
-                    RecorderState::Error => {
-                        let detail = st.last_error.as_deref().unwrap_or("Capture error");
-                        let short: String = detail.chars().take(72).collect();
-                        tray_sync
-                            .set_state(TrayVisualState::Idle, format!("Qlen  ·  Error: {short}"));
-                        if hud_sync.is_excluded_from_capture() {
-                            let toast_msg = if detail.to_ascii_lowercase().contains("disk")
-                                || detail.to_ascii_lowercase().contains("space")
-                            {
-                                "Disk full"
-                            } else {
-                                "Record error"
-                            };
-                            hud_sync.set_mode(HudMode::SavedToast {
-                                message: toast_msg.into(),
-                            });
-                        } else {
-                            hud_sync.set_mode(HudMode::Hidden);
-                        }
-                    }
-                    RecorderState::Idle | RecorderState::Stopping => {
-                        tray_sync.set_state(TrayVisualState::Idle, "Qlen  ·  Idle".to_string());
+                    RecorderState::Idle | RecorderState::Stopping | RecorderState::Error => {
+                        let label = problem.as_deref().map_or_else(
+                            || "Qlen  ·  Idle".to_string(),
+                            |p| format!("Qlen  ·  {}", short_text(p, 100)),
+                        );
+                        tray_sync.set_state(TrayVisualState::Idle, label);
                         hud_sync.set_mode(HudMode::Hidden);
                     }
                 }
-            }));
-        }
-
-        let rt_hk = Arc::clone(&runtime);
-        let hud_hk = Arc::clone(&hud);
-        let make_on_hotkey = move || {
-            let rt_hk = Arc::clone(&rt_hk);
-            let hud_hk = Arc::clone(&hud_hk);
-            move |action: HotkeyAction| match action {
-                HotkeyAction::SaveReplay => {
-                    let resp = rt_hk.handle_command(IpcCommand::SaveClip {
-                        duration_secs: None,
-                        out_path: None,
-                    });
-                    if hud_hk.is_excluded_from_capture() {
-                        if resp.ok {
-                            hud_hk.set_mode(HudMode::SavedToast {
-                                message: "Saved clip".into(),
-                            });
-                        } else {
-                            warn!(error = %resp.message, "Hotkey SaveReplay failed");
-                            hud_hk.set_mode(HudMode::SavedToast {
-                                message: "Clip failed".into(),
-                            });
-                        }
-                    }
+                if let (true, Some(problem)) = (is_news, &problem) {
+                    let is_wait = st.state == RecorderState::Idle;
+                    let prefix = if is_wait { "" } else { "Error: " };
+                    show_error_toast(&hud_sync, &format!("{prefix}{problem}"));
                 }
-                HotkeyAction::ToggleRecord => {
-                    let resp = rt_hk.handle_command(IpcCommand::RecordToggle { out_path: None });
-                    if hud_hk.is_excluded_from_capture() {
-                        if resp.ok && resp.message.contains("saved") {
-                            hud_hk.set_mode(HudMode::SavedToast {
-                                message: "Saved video".into(),
-                            });
-                        } else if !resp.ok {
-                            warn!(error = %resp.message, "Hotkey ToggleRecord failed");
-                            hud_hk.set_mode(HudMode::SavedToast {
-                                message: "Record failed".into(),
-                            });
-                        }
-                    }
-                }
-                HotkeyAction::AddBookmark => {
-                    let resp = rt_hk.handle_command(IpcCommand::Mark { label: None });
-                    if resp.ok && hud_hk.is_excluded_from_capture() {
-                        hud_hk.set_mode(HudMode::SavedToast {
-                            message: "Bookmark".into(),
-                        });
-                    }
-                }
-            }
-        };
-
-        #[cfg(target_os = "windows")]
-        let hotkeys = Arc::new(Mutex::new(
-            qlen_hotkey::win::WinHotkeyService::start(hotkey_plan, make_on_hotkey()).ok(),
-        ));
-        #[cfg(target_os = "macos")]
-        let hotkeys = Arc::new(Mutex::new(
-            qlen_hotkey::mac::MacHotkeyService::start(hotkey_plan, make_on_hotkey()).ok(),
-        ));
-        #[cfg(target_os = "linux")]
-        let hotkeys = Arc::new(Mutex::new(
-            qlen_hotkey::linux::LinuxHotkeyService::start(hotkey_plan, make_on_hotkey()).ok(),
-        ));
-
-        // Live hotkey reload hook: re-registers global hotkeys immediately when user rebinds in Settings.
-        {
-            let hotkeys_reload = Arc::clone(&hotkeys);
-            runtime.set_hotkey_reload_hook(Arc::new(move |new_cfg: &AppConfig| {
-                let new_plan = build_hotkey_plan(&new_cfg.hotkeys);
-                let mut guard = hotkeys_reload.lock();
-                // Drop old service first to unregister previous bindings cleanly.
-                *guard = None;
-                #[cfg(target_os = "windows")]
-                {
-                    *guard =
-                        qlen_hotkey::win::WinHotkeyService::start(new_plan, make_on_hotkey()).ok();
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    *guard =
-                        qlen_hotkey::mac::MacHotkeyService::start(new_plan, make_on_hotkey()).ok();
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    *guard =
-                        qlen_hotkey::linux::LinuxHotkeyService::start(new_plan, make_on_hotkey())
-                            .ok();
-                }
-                info!(
-                    record = %new_cfg.hotkeys.toggle_record,
-                    replay = %new_cfg.hotkeys.save_replay,
-                    bookmark = %new_cfg.hotkeys.add_bookmark,
-                    "Live-reloaded global hotkeys"
-                );
             }));
         }
 
@@ -1080,7 +1184,7 @@ fn print_cli_help() {
         "  Qlen clip [--secs N] [--out clip.mp4]    Save instant replay clip from RAM ring buffer"
     );
     println!("  Qlen mark [label]                        Drop an Alt+M timeline marker");
-    println!("  Qlen export <file.mp4> [--preset discord10|discord50|discord500|original|youtube] [--secs N] [--height H]");
+    println!("  Qlen export <file.mp4> [--preset discord10|discord50|original|youtube] [--secs N] [--height H]");
     println!("  Qlen repair <file.mp4>                   Repair an unfinalized fMP4 in place");
     println!("  Qlen update [--check|--apply]            Check or apply SHA-256 verified GitHub Release update");
     println!("  Qlen selftest [--live] [--secs N]        Run core or live GPU zero-copy selftest");
@@ -1190,7 +1294,7 @@ fn cmd_update(args: &[String]) -> ExitCode {
 
 fn cmd_export(args: &[String]) -> ExitCode {
     let Some(file_str) = args.first() else {
-        eprintln!("Usage: Qlen export <file.mp4> [--preset discord10|discord50|discord500|original|youtube] [--secs N] [--height H]");
+        eprintln!("Usage: Qlen export <file.mp4> [--preset discord10|discord50|original|youtube] [--secs N] [--height H]");
         return ExitCode::FAILURE;
     };
     let path = PathBuf::from(file_str);
@@ -1202,9 +1306,12 @@ fn cmd_export(args: &[String]) -> ExitCode {
         }
     };
 
+    let info = qlen_export::probe_mp4(&path).ok();
     let mut preset = ExportPreset::Discord10Mb;
-    let mut duration_secs = 30.0f64;
-    let mut height = 1080u32;
+    let mut duration_secs = info
+        .as_ref()
+        .map_or(30.0, |i| i.duration_ms as f64 / 1000.0);
+    let mut height = info.as_ref().map_or(1080, |i| i.height);
 
     let mut i = 1;
     while i < args.len() {
@@ -1212,7 +1319,6 @@ fn cmd_export(args: &[String]) -> ExitCode {
             "--preset" if i + 1 < args.len() => {
                 preset = match args[i + 1].to_ascii_lowercase().as_str() {
                     "discord50" => ExportPreset::Discord50Mb,
-                    "discord500" => ExportPreset::Discord500Mb,
                     "original" => ExportPreset::Original,
                     "youtube" => ExportPreset::YouTube,
                     _ => ExportPreset::Discord10Mb,
@@ -1283,5 +1389,35 @@ mod shortcut_tests {
         assert!(bytes.len() > 76, "lnk file too small");
         // Windows Shell Link (.lnk) HeaderSize magic = 0x0000004C
         assert_eq!(&bytes[0..4], &[0x4C, 0x00, 0x00, 0x00]);
+    }
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    #[test]
+    fn bookmark_key_is_only_taken_while_it_does_something() {
+        let hk = qlen_core::HotkeyConfig::default();
+        let bookmarks = |keys| {
+            build_hotkey_plan(&hk, keys)
+                .iter()
+                .filter(|r| r.action == HotkeyAction::AddBookmark)
+                .count()
+        };
+        assert_eq!(bookmarks(BookmarkKeys::None), 0);
+        assert_eq!(bookmarks(BookmarkKeys::HotkeyOnly), 1);
+        assert_eq!(bookmarks(BookmarkKeys::WithVariants), 4);
+        assert_eq!(build_hotkey_plan(&hk, BookmarkKeys::None).len(), 8);
+    }
+
+    #[test]
+    fn long_messages_are_cut_at_a_word() {
+        assert_eq!(short_text("Saved clip", 20), "Saved clip");
+        assert_eq!(
+            short_text("Waiting for Game.exe to open", 20),
+            "Waiting for..."
+        );
+        assert_eq!(short_text("ääääää", 3), "äää...");
     }
 }

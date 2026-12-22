@@ -77,6 +77,10 @@ pub enum AudioSourceSpec {
     LoopbackDevice(String),
     /// Per-app isolated audio loopback by process ID (Win10 2004+ / macOS SCK / Linux PipeWire).
     ProcessLoopback { pid: u32, include_tree: bool },
+    /// Only this app's audio (`include`), or everything except it. Found by process name, so the
+    /// app may start later or restart while the stream runs.
+    #[cfg(target_os = "windows")]
+    AppLoopback { process_name: String, include: bool },
     /// Default microphone input.
     DefaultMic,
     /// Specific microphone input by OS device ID.
@@ -88,6 +92,8 @@ impl AudioSourceSpec {
         match self {
             Self::SystemLoopback | Self::LoopbackDevice(_) => AudioTrackRole::SystemMix,
             Self::ProcessLoopback { .. } => AudioTrackRole::Game,
+            #[cfg(target_os = "windows")]
+            Self::AppLoopback { .. } => AudioTrackRole::Comms,
             Self::DefaultMic | Self::MicDevice(_) => AudioTrackRole::Microphone,
         }
     }

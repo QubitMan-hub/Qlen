@@ -77,6 +77,7 @@ pub fn select_screen_region() -> Result<Option<SelectedRegion>, String> {
 
 #[cfg(target_os = "windows")]
 mod win {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
 
     use parking_lot::Mutex;
@@ -91,14 +92,18 @@ mod win {
         OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, ReleaseCapture, SetCapture, MOD_NOREPEAT, VK_ESCAPE,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         GetSystemMetrics, LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
         SetLayeredWindowAttributes, ShowWindow, TranslateMessage, IDC_CROSS, LWA_ALPHA, MSG,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW,
-        WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-        WM_RBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+        WM_RBUTTONDOWN, WNDCLASSW, WS_EX_COMPOSITED, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
 
     use super::{clamp_selection_to_monitor, SelectedRegion};
@@ -115,12 +120,28 @@ mod win {
         confirmed: Option<(i32, i32, i32, i32)>,
     }
 
+    /// Smaller drags are treated as a slip of the hand.
+    const MIN_DRAG: i32 = 32;
+    const HOTKEY_ESC: i32 = 1;
+
+    static PICKER_OPEN: AtomicBool = AtomicBool::new(false);
+    struct PickerOpenGuard;
+    impl Drop for PickerOpenGuard {
+        fn drop(&mut self) {
+            PICKER_OPEN.store(false, Ordering::Release);
+        }
+    }
+
     static DRAG_STATE: OnceLock<Mutex<DragState>> = OnceLock::new();
     fn drag_state() -> &'static Mutex<DragState> {
         DRAG_STATE.get_or_init(|| Mutex::new(DragState::default()))
     }
 
     pub fn select_screen_region_win() -> Result<Option<SelectedRegion>, String> {
+        if PICKER_OPEN.swap(true, Ordering::AcqRel) {
+            return Err("The region picker is already open.".to_string());
+        }
+        let _open = PickerOpenGuard;
         let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
         let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
         let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(320);
@@ -149,7 +170,7 @@ mod win {
             let _ = RegisterClassW(&wc);
 
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_COMPOSITED,
                 PCWSTR(class_name.as_ptr()),
                 PCWSTR(class_name.as_ptr()),
                 WS_POPUP,
@@ -167,6 +188,9 @@ mod win {
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 148, LWA_ALPHA);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
+            // Windows may refuse the keyboard focus to a background app, so Esc is also a hotkey.
+            // It ends together with the window.
+            let _ = RegisterHotKey(Some(hwnd), HOTKEY_ESC, MOD_NOREPEAT, u32::from(VK_ESCAPE.0));
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -219,10 +243,9 @@ mod win {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        const VK_ESCAPE: usize = 0x1B;
         match msg {
-            WM_KEYDOWN => {
-                if wparam.0 == VK_ESCAPE {
+            WM_KEYDOWN | WM_HOTKEY => {
+                if msg == WM_HOTKEY || wparam.0 == usize::from(VK_ESCAPE.0) {
                     drag_state().lock().confirmed = None;
                     unsafe {
                         let _ = DestroyWindow(hwnd);
@@ -280,11 +303,15 @@ mod win {
                         st.dragging = false;
                         st.cur_x = end_x;
                         st.cur_y = end_y;
-                        let ox = st.origin_x;
-                        let oy = st.origin_y;
-                        st.confirmed =
-                            Some((ox + st.start_x, oy + st.start_y, ox + end_x, oy + end_y));
-                        true
+                        let big_enough = (end_x - st.start_x).abs() >= MIN_DRAG
+                            && (end_y - st.start_y).abs() >= MIN_DRAG;
+                        if big_enough {
+                            let ox = st.origin_x;
+                            let oy = st.origin_y;
+                            st.confirmed =
+                                Some((ox + st.start_x, oy + st.start_y, ox + end_x, oy + end_y));
+                        }
+                        big_enough
                     } else {
                         false
                     }
@@ -293,6 +320,9 @@ mod win {
                     let _ = ReleaseCapture();
                     if finish {
                         let _ = DestroyWindow(hwnd);
+                    } else {
+                        // Stay open for another try.
+                        let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 }
                 LRESULT(0)
@@ -315,8 +345,9 @@ mod win {
                     };
 
                     let font_face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+                    let scale = |v: i32| v * GetDpiForSystem().max(96) as i32 / 96;
                     let font = CreateFontW(
-                        18,
+                        scale(18),
                         0,
                         0,
                         0,
@@ -341,9 +372,9 @@ mod win {
                     hint_w.push(0);
                     let mut hint_rc = RECT {
                         left: 0,
-                        top: 28,
+                        top: scale(28),
                         right: rc.right,
-                        bottom: 64,
+                        bottom: scale(64),
                     };
                     let _ = DrawTextW(
                         hdc,
@@ -383,9 +414,9 @@ mod win {
                         dims_w.push(0);
                         let mut dims_rc = RECT {
                             left: l,
-                            top: (t - 28).max(8),
-                            right: (l + 160).max(r),
-                            bottom: (t - 4).max(32),
+                            top: (t - scale(28)).max(scale(8)),
+                            right: (l + scale(160)).max(r),
+                            bottom: (t - scale(4)).max(scale(32)),
                         };
                         let _ = DrawTextW(
                             hdc,

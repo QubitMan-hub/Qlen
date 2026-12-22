@@ -10,8 +10,7 @@ use crate::error::CoreResult;
 /// Current `.qlen.json` sidecar schema version.
 pub const CURRENT_SIDECAR_VERSION: u32 = 1;
 
-/// High-level capture mode recorded in the sidecar so export-time features (like optional
-/// desktop cursor polish) stay strictly disabled for fullscreen/game recordings.
+/// What was captured. `Game` only appears in old sidecars.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureModeKind {
@@ -20,13 +19,6 @@ pub enum CaptureModeKind {
     Window,
     Region,
     Game,
-}
-
-impl CaptureModeKind {
-    /// Cursor/click event logging is only allowed on desktop/window/region captures, never games.
-    pub fn allows_cursor_log(self) -> bool {
-        !matches!(self, Self::Game)
-    }
 }
 
 /// Kind of timeline marker dropped onto a recording.
@@ -47,17 +39,6 @@ pub struct TimelineMarker {
     pub label: Option<String>,
 }
 
-/// Compact 60 Hz desktop/window cursor sample (~50 KB/min raw JSON; enables export-time
-/// smooth cursor and click auto-zoom with zero live capture cost).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CursorSample {
-    pub t_ms: u64,
-    pub x: i32,
-    pub y: i32,
-    /// Bitmask: bit 0 = left button, bit 1 = right button, bit 2 = middle button.
-    pub buttons: u8,
-}
-
 /// Versioned `<clip>.qlen.json` sidecar file stored alongside recordings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipSidecar {
@@ -74,9 +55,10 @@ pub struct ClipSidecar {
     pub source_title: Option<String>,
     #[serde(default = "default_audio_tracks")]
     pub audio_tracks: u8,
+    /// Track names in file order. Empty in sidecars written by v0.2.0 and older.
+    #[serde(default)]
+    pub audio_track_names: Vec<String>,
     pub markers: Vec<TimelineMarker>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor_log: Option<Vec<CursorSample>>,
 }
 
 fn default_audio_tracks() -> u8 {
@@ -110,8 +92,8 @@ impl ClipSidecar {
             capture_mode,
             source_title,
             audio_tracks: 1,
+            audio_track_names: Vec::new(),
             markers: Vec::new(),
-            cursor_log: None,
         }
     }
 
@@ -119,14 +101,6 @@ impl ClipSidecar {
     pub fn add_marker(&mut self, t_ms: u64, kind: MarkerKind, label: Option<String>) {
         self.markers.push(TimelineMarker { t_ms, kind, label });
         self.markers.sort_by_key(|m| m.t_ms);
-    }
-
-    /// Appends a desktop/window cursor sample; ignored automatically in `Game` mode.
-    pub fn push_cursor_sample(&mut self, sample: CursorSample) {
-        if !self.capture_mode.allows_cursor_log() {
-            return;
-        }
-        self.cursor_log.get_or_insert_with(Vec::new).push(sample);
     }
 
     /// Formats markers into YouTube-compatible `0:00` chapter lines.
@@ -189,7 +163,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn sidecar_roundtrips_markers_and_blocks_cursor_log_for_game_mode() {
+    fn sidecar_roundtrips_markers() {
         let dir = tempdir().expect("tempdir");
         let clip = dir.path().join("match_01.mp4");
         let sidecar_path = sidecar_path_for_clip(&clip);
@@ -212,15 +186,6 @@ mod tests {
         );
         game_sc.add_marker(45_000, MarkerKind::Manual, Some("Big play".into()));
         game_sc.add_marker(12_000, MarkerKind::Manual, None);
-        // Must ignore cursor logging in Game mode.
-        game_sc.push_cursor_sample(CursorSample {
-            t_ms: 100,
-            x: 500,
-            y: 300,
-            buttons: 1,
-        });
-        assert!(game_sc.cursor_log.is_none());
-
         game_sc.save_atomic(&sidecar_path).expect("save sidecar");
         let loaded = ClipSidecar::load(&sidecar_path).expect("load sidecar");
         assert_eq!(loaded.version, CURRENT_SIDECAR_VERSION);
@@ -231,25 +196,13 @@ mod tests {
             "0:00 Start\n0:12 Marker 1\n0:45 Big play"
         );
 
-        // Window mode allows cursor samples.
-        let mut win_sc = ClipSidecar::new(
-            "demo.mp4",
-            1_700_000_000_000,
-            5_000,
-            1920,
-            1080,
-            60,
-            1,
-            VideoCodec::H264,
-            CaptureModeKind::Window,
-            Some("Editor".into()),
-        );
-        win_sc.push_cursor_sample(CursorSample {
-            t_ms: 16,
-            x: 120,
-            y: 240,
-            buttons: 1,
-        });
-        assert_eq!(win_sc.cursor_log.as_ref().map(Vec::len), Some(1));
+        // A sidecar from an older version: no track names, and a field that is gone.
+        let old = fs::read_to_string(&sidecar_path)
+            .expect("read")
+            .replace("\"audio_track_names\": [],", "\"cursor_log\": [],");
+        fs::write(&sidecar_path, old).expect("write");
+        let loaded = ClipSidecar::load(&sidecar_path).expect("load old sidecar");
+        assert!(loaded.audio_track_names.is_empty());
+        assert_eq!(loaded.markers.len(), 2);
     }
 }

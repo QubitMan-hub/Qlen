@@ -72,6 +72,52 @@ impl KeyCombo {
     }
 }
 
+/// Checks hotkeys the user typed. The error text is for the user.
+pub fn check_hotkeys(specs: [&str; 3]) -> Result<(), String> {
+    const NAMED_KEYS: [&str; 14] = [
+        "SPACE",
+        "ENTER",
+        "RETURN",
+        "ESC",
+        "ESCAPE",
+        "TAB",
+        "HOME",
+        "END",
+        "INSERT",
+        "INS",
+        "DELETE",
+        "DEL",
+        "PAUSE",
+        "PRINTSCREEN",
+    ];
+    let mut seen = HashSet::new();
+    for spec in specs {
+        let combo =
+            KeyCombo::parse(spec).map_err(|_| format!("{spec} is not a key combination"))?;
+        let key = combo.key.as_str();
+        let is_f_key = key
+            .strip_prefix('F')
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|n| (1..=24).contains(&n));
+        let is_char = key.len() == 1 && key.bytes().all(|b| b.is_ascii_alphanumeric());
+        if !is_f_key && !is_char && !NAMED_KEYS.contains(&key) {
+            return Err(format!(
+                "{spec} cannot be used. Try a letter, a digit or F1 to F24"
+            ));
+        }
+        let m = combo.modifiers;
+        let works_alone = is_f_key || key == "PAUSE" || key == "PRINTSCREEN";
+        if !works_alone && !(m.ctrl || m.alt || m.meta) {
+            // Shift+A would block typing a capital A in every program.
+            return Err(format!("{spec} would block normal typing. Add Ctrl or Alt"));
+        }
+        if !seen.insert(combo) {
+            return Err(format!("{spec} is already used for another action"));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedRegistration {
     pub action: HotkeyAction,
@@ -146,12 +192,6 @@ pub fn plan_combat_tolerant_registrations(
     plan
 }
 
-/// Cross-platform global hotkey manager contract.
-pub trait HotkeyBackend: Send + Sync {
-    fn register_all(&mut self, plan: &[PlannedRegistration]) -> HotkeyResult<()>;
-    fn unregister_all(&mut self);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,5 +216,25 @@ mod tests {
         let ctrl_alt_f10: Vec<_> = plan.iter().filter(|p| p.combo == rec).collect();
         assert_eq!(ctrl_alt_f10.len(), 1);
         assert_eq!(ctrl_alt_f10[0].action, HotkeyAction::ToggleRecord);
+    }
+
+    #[test]
+    fn hotkeys_that_block_typing_or_clash_are_refused() {
+        let check = |a| check_hotkeys([a, "Alt+F9", "Alt+M"]);
+        for good in [
+            "Alt+F10",
+            "F10",
+            "Shift+F5",
+            "Ctrl+Alt+1",
+            "Pause",
+            "Win+Space",
+        ] {
+            assert_eq!(check(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "Shift+A", "A", "Home", "Alt+-", "Ctrl+F25", "Ctrl", "", "alt+f9",
+        ] {
+            assert!(check(bad).is_err(), "{bad}");
+        }
     }
 }

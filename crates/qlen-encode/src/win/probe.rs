@@ -173,7 +173,8 @@ pub fn friendly_name(activate: &IMFActivate) -> Option<String> {
                 && !ptr.is_null()
             {
                 let slice = std::slice::from_raw_parts(ptr.0, len as usize);
-                let s = String::from_utf16_lossy(slice);
+                // Intel's driver stores its (R) sign with a stray character in front.
+                let s = String::from_utf16_lossy(slice).replace('Â', "");
                 CoTaskMemFree(Some(ptr.0.cast()));
                 return Some(s);
             }

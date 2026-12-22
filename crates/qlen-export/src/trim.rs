@@ -5,8 +5,9 @@ use std::path::Path;
 
 use bytes::Bytes;
 use qlen_core::{
-    write_fast_start_mp4_to_path, AudioCodec, AudioTrackConfig, BitstreamFormat, EncodedPacket,
-    MediaKind, MuxReport, VideoCodec, VideoTrackConfig,
+    sidecar_path_for_clip, write_fast_start_mp4_to_path, AudioCodec, AudioTrackConfig,
+    BitstreamFormat, CaptureModeKind, ClipSidecar, ColorSpace, EncodedPacket, MediaKind, MuxReport,
+    VideoCodec, VideoTrackConfig,
 };
 
 use crate::{ExportError, ExportResult};
@@ -14,32 +15,139 @@ use crate::{ExportError, ExportResult};
 const MAX_MOOV_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_MOOF_BYTES: u64 = 16 * 1024 * 1024;
 
+/// What the file itself says about a clip, for clips whose `.qlen.json` sidecar is missing.
+#[derive(Debug, Clone)]
+pub struct ClipInfo {
+    pub duration_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: VideoCodec,
+    pub is_hdr: bool,
+    pub audio_track_names: Vec<String>,
+}
+
+/// Reads duration, size, frame rate, HDR flag and track names from an MP4 or fMP4.
+pub fn probe_mp4(path: &Path) -> ExportResult<ClipInfo> {
+    let (_, _, parsed) = open_and_parse(path)?;
+    let video = parsed
+        .video
+        .ok_or_else(|| ExportError::Failed("no supported video track".into()))?;
+    let end_us = video
+        .samples
+        .last()
+        .map_or(0, |s| s.pts_us + i64::from(s.duration_us));
+    Ok(ClipInfo {
+        duration_ms: (end_us / 1_000).max(0) as u64,
+        width: video.config.width,
+        height: video.config.height,
+        fps: video.config.fps_num,
+        codec: video.config.codec,
+        is_hdr: video.config.color_space.is_hdr(),
+        audio_track_names: parsed.audio.into_iter().map(|a| a.config.name).collect(),
+    })
+}
+
+/// Loads the clip's sidecar, or builds one from the file itself when the sidecar is missing.
+pub fn load_or_probe_sidecar(clip: &Path) -> ExportResult<ClipSidecar> {
+    if let Ok(sc) = ClipSidecar::load(&sidecar_path_for_clip(clip)) {
+        if sc.duration_ms > 0 {
+            return Ok(sc);
+        }
+    }
+    let info = probe_mp4(clip)?;
+    let name = clip
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("clip.mp4");
+    let mut sc = ClipSidecar::new(
+        name,
+        0,
+        info.duration_ms,
+        info.width,
+        info.height,
+        info.fps,
+        1,
+        info.codec,
+        CaptureModeKind::Display,
+        None,
+    );
+    sc.audio_tracks = info.audio_track_names.len().min(255) as u8;
+    sc.audio_track_names = info.audio_track_names;
+    Ok(sc)
+}
+
+/// Lossless trim that also writes the new clip's sidecar with its markers moved to match.
+pub fn trim_clip(
+    input: &Path,
+    output: &Path,
+    start_ms: u64,
+    end_ms: u64,
+) -> ExportResult<(MuxReport, ClipSidecar)> {
+    let (report, actual_start_ms) = lossless_trim_mp4(input, output, start_ms, end_ms)?;
+    let mut sc = load_or_probe_sidecar(input)?;
+    sc.clip_file = output
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("clip.mp4")
+        .to_string();
+    sc.duration_ms = report.duration_ms;
+    // The cut lands on a keyframe at or before the requested start, so markers follow that point.
+    sc.markers
+        .retain(|m| m.t_ms >= actual_start_ms && m.t_ms <= end_ms);
+    for m in &mut sc.markers {
+        m.t_ms -= actual_start_ms;
+    }
+    sc.save_atomic(&sidecar_path_for_clip(output))
+        .map_err(|e| ExportError::Failed(format!("write trim sidecar: {e}")))?;
+    Ok((report, sc))
+}
+
+fn open_and_parse(path: &Path) -> ExportResult<(File, u64, ParsedMp4)> {
+    let mut file = File::open(path)
+        .map_err(|e| ExportError::Failed(format!("failed to open {}: {e}", path.display())))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| ExportError::Failed(format!("metadata failed: {e}")))?
+        .len();
+    let mut parsed = parse_mp4_tracks_streaming(&mut file, file_len)?;
+    if let Some(v) = parsed.video.as_mut() {
+        v.config.fps_num = median_fps(&v.samples);
+    }
+    Ok((file, file_len, parsed))
+}
+
+/// Frame rate from the median sample duration. The muxer rounds short gaps up to one frame at
+/// this rate, so a wrong value would stretch the clip.
+fn median_fps(samples: &[ParsedSample]) -> u32 {
+    let mut d: Vec<u32> = samples.iter().map(|s| s.duration_us).collect();
+    if d.is_empty() {
+        return 60;
+    }
+    let mid = d.len() / 2;
+    let median = *d.select_nth_unstable(mid).1;
+    ((1_000_000 + median / 2) / median.max(1)).clamp(1, 240)
+}
+
 /// Pure-Rust, zero-dependency, streaming keyframe-accurate lossless MP4 & fMP4 trimmer.
 ///
 /// Streams directly from disk (never calls `fs::read()` on multi-GB recordings) and supports BOTH
 /// standard Fast-Start MP4s (`stsz`/`stco`/`co64`) and fragmented fMP4s (`moof`/`traf`/`trun`),
 /// anchoring the cut cleanly on the nearest video IDR keyframe at or before `start_ms`.
+/// Returns the mux report and the source time, in ms, where the new clip really starts.
 pub fn lossless_trim_mp4(
     input_path: &Path,
     output_path: &Path,
     start_ms: u64,
     end_ms: u64,
-) -> ExportResult<MuxReport> {
+) -> ExportResult<(MuxReport, u64)> {
     if end_ms <= start_ms {
         return Err(ExportError::Failed(
             "trim end_ms must be greater than start_ms".into(),
         ));
     }
 
-    let mut file = File::open(input_path).map_err(|e| {
-        ExportError::Failed(format!("failed to open {}: {e}", input_path.display()))
-    })?;
-    let file_len = file
-        .metadata()
-        .map_err(|e| ExportError::Failed(format!("metadata failed: {e}")))?
-        .len();
-
-    let parsed = parse_mp4_tracks_streaming(&mut file, file_len)?;
+    let (mut file, file_len, parsed) = open_and_parse(input_path)?;
 
     let video = parsed
         .video
@@ -140,8 +248,9 @@ pub fn lossless_trim_mp4(
         }
     }
 
-    write_fast_start_mp4_to_path(output_path, &video.config, &audio_cfgs, &packets)
-        .map_err(|e| ExportError::Failed(format!("lossless trim mux failed: {e}")))
+    let report = write_fast_start_mp4_to_path(output_path, &video.config, &audio_cfgs, &packets)
+        .map_err(|e| ExportError::Failed(format!("lossless trim mux failed: {e}")))?;
+    Ok((report, (origin_pts_us / 1_000).max(0) as u64))
 }
 
 struct ParsedSample {
@@ -610,6 +719,12 @@ fn parse_video_stsd(stsd: &[u8]) -> ExportResult<VideoTrackConfig> {
     let children = &entry[78..];
 
     let mut cfg = VideoTrackConfig::new_h264(width, height, 60, 1);
+    if let Some(colr) = find_child_box(children, b"colr").filter(|c| c.starts_with(b"nclx")) {
+        // Primaries 9 = BT.2020, transfer 16 = PQ, 18 = HLG.
+        if colr.get(4..6) == Some(&[0, 9]) || matches!(colr.get(6..8), Some([0, 16 | 18])) {
+            cfg.color_space = ColorSpace::Hdr10PqRec2020;
+        }
+    }
     match &fourcc {
         b"avc1" | b"avc3" => {
             cfg.codec = VideoCodec::H264;
@@ -1017,7 +1132,8 @@ mod tests {
         write_fast_start_mp4_to_path(&src, &vcfg, &acfg, &pkts).expect("write src");
 
         // Trim [1500 ms, 4000 ms] -> anchors cleanly on 1000 ms IDR keyframe!
-        let rep = lossless_trim_mp4(&src, &dst, 1_500, 4_000).expect("trim");
+        let (rep, start_ms) = lossless_trim_mp4(&src, &dst, 1_500, 4_000).expect("trim");
+        assert_eq!(start_ms, 1_000);
         assert!(rep.first_video_sample_is_keyframe);
         assert_eq!(rep.audio_tracks, 1);
         assert!((2900..=3200).contains(&rep.duration_ms));
@@ -1072,11 +1188,65 @@ mod tests {
         }
         fw.finalize().expect("finalize fmp4");
 
-        let rep = lossless_trim_mp4(&src, &dst, 1_100, 2_900).expect("trim fmp4");
+        let (rep, _) = lossless_trim_mp4(&src, &dst, 1_100, 2_900).expect("trim fmp4");
         assert!(rep.first_video_sample_is_keyframe);
         assert_eq!(rep.audio_tracks, 1);
         let info = inspect_mp4(&std::fs::read(&dst).expect("read dst")).expect("inspect dst");
         assert!(info.fast_start);
         assert_eq!(info.track_count, 2);
+    }
+
+    /// Writes `frames` H.264 frames with a keyframe every `fps` frames and no audio.
+    fn write_silent_clip(path: &Path, fps: i64, frames: i64, color: ColorSpace) {
+        let idr: &[u8] = &[
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x29, 0xAC, 0xD9, 0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0xB0, 0,
+            0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xA0,
+        ];
+        let pkts: Vec<EncodedPacket> = (0..frames)
+            .map(|i| EncodedPacket {
+                track_id: 0,
+                media: MediaKind::Video,
+                pts_us: i * 1_000_000 / fps,
+                dts_us: i * 1_000_000 / fps,
+                duration_us: (1_000_000 / fps) as u32,
+                is_keyframe: i % fps == 0,
+                format: BitstreamFormat::AnnexB,
+                data: Bytes::from_static(if i % fps == 0 {
+                    idr
+                } else {
+                    &[0, 0, 0, 1, 0x41, 0x9A, 0x24, 0x6C]
+                }),
+            })
+            .collect();
+        let mut cfg = VideoTrackConfig::new_h264(1280, 720, fps as u32, 1);
+        cfg.color_space = color;
+        write_fast_start_mp4_to_path(path, &cfg, &[], &pkts).expect("write clip");
+    }
+
+    #[test]
+    fn trim_keeps_length_of_120_fps_clips_and_the_hdr_flag() {
+        let dir = tempdir().expect("tempdir");
+        let (src, dst) = (dir.path().join("a.mp4"), dir.path().join("b.mp4"));
+        write_silent_clip(&src, 120, 480, ColorSpace::Hdr10PqRec2020);
+        lossless_trim_mp4(&src, &dst, 1_000, 3_000).expect("trim");
+        let info = probe_mp4(&dst).expect("probe");
+        assert_eq!(info.fps, 120);
+        assert!((1_950..=2_050).contains(&info.duration_ms), "{info:?}");
+        assert!(info.is_hdr);
+    }
+
+    #[test]
+    fn trim_moves_markers_by_the_real_keyframe_start() {
+        let dir = tempdir().expect("tempdir");
+        let (src, dst) = (dir.path().join("a.mp4"), dir.path().join("b.mp4"));
+        write_silent_clip(&src, 60, 300, ColorSpace::SdrRec709);
+        let mut sc = load_or_probe_sidecar(&src).expect("probe without sidecar");
+        assert_eq!((sc.width, sc.height, sc.audio_tracks), (1280, 720, 0));
+        assert!((4_950..=5_050).contains(&sc.duration_ms));
+        sc.add_marker(2_500, qlen_core::MarkerKind::Bookmark, None);
+        sc.save_atomic(&sidecar_path_for_clip(&src)).expect("save");
+        // Asked for 1.9 s, the cut lands on the keyframe at 1.0 s.
+        let (_, out) = trim_clip(&src, &dst, 1_900, 4_000).expect("trim");
+        assert_eq!(out.markers[0].t_ms, 1_500);
     }
 }

@@ -9,13 +9,20 @@ use crate::codec::{HdrMode, VideoCodec};
 use crate::error::CoreResult;
 
 /// Current configuration schema version (Lesson #21: corrupt configs reset directly to this).
-pub const CURRENT_CONFIG_VERSION: u32 = 1;
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
+/// The default of version 1, for every screen size and frame rate.
+const OLD_DEFAULT_VIDEO_KBPS: u32 = 16_000;
+
+const DEFAULT_REPLAY_MAX_RAM_MB: u32 = 1024;
+/// The default up to v0.2.0. Too small for two minutes at the default quality.
+const OLD_DEFAULT_REPLAY_MAX_RAM_MB: u32 = 160;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum CaptureTargetConfig {
+    /// Older configs call this `auto_active_game`. It always recorded the main display.
     #[default]
-    AutoActiveGame,
+    #[serde(alias = "auto_active_game")]
     PrimaryMonitor,
     Monitor {
         id: String,
@@ -45,23 +52,22 @@ pub enum MicInputMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AudioConfig {
     pub capture_game_track: bool,
     pub capture_comms_track: bool,
     pub capture_system_mix: bool,
     /// Optional app/process hint (e.g. "Discord") recorded on a dedicated Track 2 via process loopback.
-    #[serde(default)]
     pub comms_app_hint: Option<String>,
     /// Optional app/process hint (e.g. "Spotify") excluded from Track 1 system audio (Windows 11+).
-    #[serde(default)]
     pub excluded_app_hint: Option<String>,
     pub mic_mode: MicInputMode,
     pub mic_gate_enabled: bool,
     /// Optional 1-click pure-Rust RNNoise (`nnnoiseless`) mic cleanup (Stage 2 #7; false = strict bypass).
-    #[serde(default)]
     pub clean_mic_rnnoise: bool,
     pub mix_limiter_enabled: bool,
     pub xlr_auto_center: bool,
+    /// Not used. Stays in the file because v0.2.0 and older cannot read a config without it.
     pub sample_rate_hz: u32,
     pub bitrate_kbps: u32,
 }
@@ -86,6 +92,7 @@ impl Default for AudioConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HotkeyConfig {
     pub save_replay: String,
     pub toggle_record: String,
@@ -104,28 +111,18 @@ impl Default for HotkeyConfig {
     }
 }
 
-/// Replay buffer backing storage (Stage 1 #3: RAM default with 0 SSD wear, optional bounded disk ring).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(tag = "backend", rename_all = "snake_case")]
-pub enum ReplayStorageMode {
-    #[default]
-    Ram,
-    Disk {
-        max_mb: u32,
-    },
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub version: u32,
     /// Lesson #19: Instant Replay is ON by default (0% CPU when idle/no target active).
     pub instant_replay_enabled: bool,
     pub replay_duration_secs: u32,
+    /// Upper limit. The buffer only takes what the replay length and quality need.
     pub replay_max_ram_mb: u32,
-    #[serde(default)]
-    pub replay_storage: ReplayStorageMode,
     pub video_codec: VideoCodec,
     pub fps: u32,
+    /// 0 picks one that suits the picture size, frame rate and codec: see `video_kbps`.
     pub video_bitrate_kbps: u32,
     pub keyframe_interval_secs: u32,
     pub hdr_mode: HdrMode,
@@ -134,13 +131,10 @@ pub struct AppConfig {
     pub capture_target: CaptureTargetConfig,
     pub output_dir: Option<PathBuf>,
     pub retention_max_gb: u32,
-    #[serde(default)]
     pub launch_at_startup: bool,
     /// Set once the user either adds or dismisses the first-run Desktop shortcut prompt.
-    #[serde(default)]
     pub desktop_shortcut_prompt_dismissed: bool,
     /// Persisted Linux Wayland `xdg-desktop-portal` ScreenCast restore token (`persist_mode = 2`).
-    #[serde(default)]
     pub portal_restore_token: Option<String>,
     pub audio: AudioConfig,
     pub hotkeys: HotkeyConfig,
@@ -152,11 +146,10 @@ impl Default for AppConfig {
             version: CURRENT_CONFIG_VERSION,
             instant_replay_enabled: true,
             replay_duration_secs: 120,
-            replay_max_ram_mb: 160,
-            replay_storage: ReplayStorageMode::Ram,
+            replay_max_ram_mb: DEFAULT_REPLAY_MAX_RAM_MB,
             video_codec: VideoCodec::H264,
             fps: 60,
-            video_bitrate_kbps: 16_000,
+            video_bitrate_kbps: 0,
             keyframe_interval_secs: 2,
             hdr_mode: HdrMode::ToneMapSdr,
             show_hud_pill: true,
@@ -298,12 +291,21 @@ pub fn load_or_init_config(path: &Path) -> CoreResult<ConfigLoadOutcome> {
                 );
                 cfg.version = CURRENT_CONFIG_VERSION;
             }
+            if cfg.version == 1 {
+                if cfg.video_bitrate_kbps == OLD_DEFAULT_VIDEO_KBPS {
+                    cfg.video_bitrate_kbps = 0;
+                }
+                cfg.version = CURRENT_CONFIG_VERSION;
+            }
             sanitize_config(&mut cfg);
             Ok(ConfigLoadOutcome::Loaded(cfg))
         }
         Err(err) => {
+            let backup = path.with_extension("json.bak");
+            let _ = fs::copy(path, &backup);
             warn!(
                 path = %path.display(),
+                backup = %backup.display(),
                 error = %err,
                 "Config JSON corrupt; resetting cleanly to CurrentVersion"
             );
@@ -317,11 +319,37 @@ pub fn load_or_init_config(path: &Path) -> CoreResult<ConfigLoadOutcome> {
     }
 }
 
-fn sanitize_config(cfg: &mut AppConfig) {
+impl AppConfig {
+    /// Video bitrate for a picture of this size: the user's own, or 20 Mbps for H.264 at 1080p60
+    /// scaled to the picture (30 at 1440p60, 56 at 4K60). HEVC and AV1 look the same with a
+    /// quarter less.
+    pub fn video_kbps(&self, codec: VideoCodec, width: u32, height: u32) -> u32 {
+        if self.video_bitrate_kbps != 0 {
+            return self.video_bitrate_kbps.clamp(1_000, 120_000);
+        }
+        // Larger and faster pictures repeat more, so they need less per pixel.
+        let size = (f64::from(width) * f64::from(height) / (1920.0 * 1080.0)).powf(0.75);
+        let speed = (f64::from(self.fps) / 60.0).sqrt();
+        let base = if codec == VideoCodec::H264 {
+            20_000.0
+        } else {
+            15_000.0
+        };
+        ((base * size * speed) as u32).clamp(4_000, 120_000)
+    }
+}
+
+/// Brings every value into the range the recorder supports. For configs from disk and from the UI.
+pub fn sanitize_config(cfg: &mut AppConfig) {
+    if cfg.replay_max_ram_mb == OLD_DEFAULT_REPLAY_MAX_RAM_MB {
+        cfg.replay_max_ram_mb = DEFAULT_REPLAY_MAX_RAM_MB;
+    }
     cfg.fps = cfg.fps.clamp(15, 240);
     cfg.replay_duration_secs = cfg.replay_duration_secs.clamp(5, 600);
     cfg.replay_max_ram_mb = cfg.replay_max_ram_mb.clamp(32, 2048);
-    cfg.video_bitrate_kbps = cfg.video_bitrate_kbps.clamp(1_000, 120_000);
+    if cfg.video_bitrate_kbps != 0 {
+        cfg.video_bitrate_kbps = cfg.video_bitrate_kbps.clamp(1_000, 120_000);
+    }
     cfg.keyframe_interval_secs = cfg.keyframe_interval_secs.clamp(1, 5);
 }
 
@@ -431,9 +459,60 @@ mod tests {
             other => panic!("expected ResetFromCorrupt, got {other:?}"),
         }
 
+        assert_eq!(
+            fs::read_to_string(dir.path().join("config.json.bak")).expect("backup"),
+            "{ not valid json !!!",
+            "the user's settings are kept for repair"
+        );
+
         // Subsequent load must succeed cleanly.
         let second = load_or_init_config(&path).expect("reload");
         assert!(matches!(second, ConfigLoadOutcome::Loaded(_)));
+    }
+
+    #[test]
+    fn configs_of_older_versions_load_and_get_the_new_defaults() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.json");
+        let load = |json: &str| {
+            fs::write(&path, json).expect("write");
+            match load_or_init_config(&path).expect("load") {
+                ConfigLoadOutcome::Loaded(cfg) => cfg,
+                other => panic!("expected Loaded, got {other:?}"),
+            }
+        };
+        let cfg = load(
+            r#"{"version":1,"capture_target":{"mode":"auto_active_game"},"fps":30,
+                "replay_storage":"ram","replay_max_ram_mb":160,"video_bitrate_kbps":16000}"#,
+        );
+        assert_eq!(cfg.version, CURRENT_CONFIG_VERSION);
+        assert_eq!(cfg.capture_target, CaptureTargetConfig::PrimaryMonitor);
+        assert_eq!(cfg.fps, 30);
+        assert_eq!(cfg.replay_max_ram_mb, 1024);
+        assert_eq!(
+            cfg.video_bitrate_kbps, 0,
+            "the old default becomes automatic"
+        );
+
+        // A bitrate the user chose stays, also when it equals the old default in a new config.
+        let chosen = load(r#"{"version":1,"video_bitrate_kbps":25000}"#);
+        assert_eq!(chosen.video_bitrate_kbps, 25_000);
+        let new = load(r#"{"version":2,"video_bitrate_kbps":16000}"#);
+        assert_eq!(new.video_bitrate_kbps, 16_000);
+    }
+
+    #[test]
+    fn automatic_bitrate_follows_size_speed_and_codec() {
+        let mut cfg = AppConfig::default();
+        let mbps = |cfg: &AppConfig, codec, w, h| cfg.video_kbps(codec, w, h) / 1_000;
+        assert_eq!(mbps(&cfg, VideoCodec::H264, 1920, 1080), 20);
+        assert_eq!(mbps(&cfg, VideoCodec::Hevc, 1920, 1080), 15);
+        assert_eq!(mbps(&cfg, VideoCodec::H264, 2560, 1440), 30);
+        assert_eq!(mbps(&cfg, VideoCodec::H264, 3840, 2160), 56);
+        cfg.fps = 120;
+        assert_eq!(mbps(&cfg, VideoCodec::H264, 1920, 1080), 28);
+        cfg.video_bitrate_kbps = 8_000;
+        assert_eq!(mbps(&cfg, VideoCodec::H264, 3840, 2160), 8);
     }
 
     #[test]

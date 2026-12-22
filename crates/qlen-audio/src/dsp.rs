@@ -388,8 +388,11 @@ impl BurstJitterTracker {
                         // Gentle 25% drift pull strictly during silence (zero audible click).
                         expected + (drift / 4)
                     } else {
-                        // Strictly contiguous during active audio!
-                        expected
+                        // Contiguous during active audio, except for a slow pull towards the
+                        // clock. It offsets sound cards that run fast or slow, and is far too
+                        // small to follow a late burst.
+                        let max_pull = (dur_us / 500).max(1);
+                        expected + drift.clamp(-max_pull, max_pull)
                     }
                 } else {
                     // Genuine discontinuity (e.g. device reconnect after 250 ms) -> resync cleanly.
@@ -783,12 +786,27 @@ mod tests {
         let mut jt = BurstJitterTracker::new(48_000);
         let p0 = jt.align_pts_us(1_000_000, 480, false); // 10 ms packet
         assert_eq!(p0, 1_000_000);
-        // Simulated Bluetooth 60 ms jitter burst -> stays strictly contiguous at 1_010_000 us!
+        // Simulated Bluetooth 60 ms jitter burst -> stays contiguous at 1_010_000 us (+0.2%).
         let p1 = jt.align_pts_us(1_070_000, 480, false);
-        assert_eq!(p1, 1_010_000);
+        assert_eq!(p1, 1_010_020);
         // Genuine 300 ms device reconnect gap -> resyncs cleanly.
         let p2 = jt.align_pts_us(1_320_000, 480, false);
         assert_eq!(p2, 1_320_000);
+    }
+
+    #[test]
+    fn slow_sound_card_stays_on_the_clock_without_a_jump() {
+        // A device 100 ppm slow: each 10 ms packet really takes 10.001 ms.
+        let mut jt = BurstJitterTracker::new(48_000);
+        let mut last = jt.align_pts_us(0, 480, false);
+        for i in 1..=720_000i64 {
+            let wall = i * 10_001;
+            let pts = jt.align_pts_us(wall, 480, false);
+            assert!((pts - last - 10_000).abs() <= 20, "jump at packet {i}");
+            last = pts;
+        }
+        // Two hours later it would be 720 ms off without the pull.
+        assert!((last - 720_000 * 10_001).abs() < 1_000);
     }
 
     #[test]

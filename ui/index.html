@@ -112,7 +112,7 @@
             <rect x="30.5" y="37.5" width="22" height="6.5" rx="3.25" transform="rotate(45 41.5 40.75)" fill="#FF3B30" />
           </svg>
           <h2>No recordings yet</h2>
-          <p>Click Record above or press <span class="q-mono">Alt+F9</span> to capture, or <span class="q-mono">Alt+F10</span> to save an Instant Replay.</p>
+          <p>Click Record above or press <span id="empty-hk-record" class="q-mono">Alt+F9</span> to capture, or <span id="empty-hk-replay" class="q-mono">Alt+F10</span> to save an Instant Replay.</p>
         </div>
 
         <div id="library-no-matches" class="empty-state hidden">
@@ -303,18 +303,14 @@
             </label>
           </div>
 
-          <!-- Flat Audio Tracks Popover (Anchored to Audio button, real tracks only) -->
+          <!-- Flat Audio Tracks Popover (Anchored to Audio button) -->
           <div id="panel-audio" class="popover popover-audio hidden" role="dialog" aria-label="Audio tracks">
             <div class="mixer-header">
               <strong>Audio Tracks</strong>
               <span id="mixer-track-count">1 track</span>
             </div>
             <div id="mixer-rows" class="mixer-rows"></div>
-            <div class="menu-sep" style="margin: 12px 0 8px;"></div>
-            <label class="toggle-row" style="padding: 2px 0;">
-              <span>Clean mic (RNNoise)</span>
-              <input id="rnnoise-quick-chk" type="checkbox" class="q-switch" />
-            </label>
+            <div class="mixer-row"><span class="mixer-label">Volume</span><span id="mixer-val" class="mixer-val q-mono">100%</span></div>
           </div>
         </div>
       </section>
@@ -361,13 +357,16 @@
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Video bitrate</span>
-                <span class="setting-desc">Target hardware encoder bitrate.</span>
+                <span class="setting-desc">Automatic fits the screen size, frame rate and codec: 20 Mbps for H.264 at 1080p60, 56 at 4K60. A calm screen uses far less.</span>
               </div>
               <select id="cfg-bitrate" class="q-select q-mono">
+                <option value="0">Automatic</option>
                 <option value="8000">8 Mbps</option>
                 <option value="16000">16 Mbps</option>
                 <option value="25000">25 Mbps</option>
                 <option value="40000">40 Mbps</option>
+                <option value="60000">60 Mbps</option>
+                <option value="80000">80 Mbps</option>
               </select>
             </div>
             <div class="setting-row">
@@ -383,14 +382,14 @@
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Instant Replay buffer</span>
-                <span class="setting-desc">Keep a rolling RAM buffer armed in the background (0 bytes SSD writes).</span>
+                <span class="setting-desc">Keeps the last moments in memory so you can save them afterwards. Uses the video encoder all the time, and writes nothing to disk.</span>
               </div>
               <input id="cfg-replay-enabled" type="checkbox" class="q-switch" aria-label="Enable Instant Replay" />
             </div>
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Instant Replay duration</span>
-                <span class="setting-desc">How many recent seconds are kept in RAM for Alt+F10 saves.</span>
+                <span id="replay-ram-desc" class="setting-desc">Recent seconds kept in memory.</span>
               </div>
               <select id="cfg-replay-secs" class="q-select q-mono">
                 <option value="30">30s</option>
@@ -402,7 +401,7 @@
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Floating recording pill</span>
-                <span class="setting-desc">Shows a tiny capture-excluded timer only while recording (hidden while armed).</span>
+                <span class="setting-desc">Small timer on screen while recording. It does not appear in the video.</span>
               </div>
               <input id="cfg-hud" type="checkbox" class="q-switch" aria-label="Show floating recording pill" />
             </div>
@@ -415,7 +414,7 @@
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Separate comms / app track</span>
-                <span class="setting-desc">Records an app (such as Discord) on its own audio track alongside Game/System and Mic.</span>
+                <span class="setting-desc">Windows 11: records one app (such as Discord) on its own audio track.</span>
               </div>
               <select id="cfg-comms-app" class="q-select">
                 <option value="">None (Off)</option>
@@ -443,21 +442,21 @@
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Clean mic (RNNoise)</span>
-                <span class="setting-desc">Pure-Rust speech denoiser. Strict bit-exact bypass when off.</span>
+                <span class="setting-desc">Removes background noise from your voice. Applies to new recordings.</span>
               </div>
               <input id="cfg-rnnoise" type="checkbox" class="q-switch" aria-label="Clean mic RNNoise" />
             </div>
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Adaptive noise gate</span>
-                <span class="setting-desc">80 Hz high-pass filter and automatic analog preamp hiss floor tracking.</span>
+                <span class="setting-desc">Mutes hum and hiss while you are not speaking.</span>
               </div>
               <input id="cfg-mic-gate" type="checkbox" class="q-switch" aria-label="Adaptive noise gate" />
             </div>
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">XLR single-channel auto-center</span>
-                <span class="setting-desc">Centers left-only or right-only 2-channel XLR mics automatically.</span>
+                <span class="setting-desc">Centers microphones that only record on the left or right side.</span>
               </div>
               <input id="cfg-xlr" type="checkbox" class="q-switch" aria-label="XLR single-channel auto-center" />
             </div>
@@ -473,12 +472,15 @@
                 <span class="setting-label">Clips folder</span>
                 <span class="setting-desc">Destination folder for saved recordings and Instant Replay clips.</span>
               </div>
-              <input id="cfg-output-dir" type="text" class="q-text q-mono" placeholder="Default Videos/Qlen" aria-label="Clips folder" />
+              <div class="action-group">
+                <input id="cfg-output-dir" type="text" class="q-text q-mono" placeholder="Default Videos/Qlen" aria-label="Clips folder" />
+                <button id="pick-folder-btn" class="btn-secondary hidden">Browse</button>
+              </div>
             </div>
             <div class="setting-row">
               <div class="setting-info">
-                <span class="setting-label">Storage cap</span>
-                <span class="setting-desc">Target library budget shown in the top bar.</span>
+                <span class="setting-label">Library budget</span>
+                <span class="setting-desc">The top bar warns you above this size. Nothing is deleted automatically.</span>
               </div>
               <select id="cfg-retention-gb" class="q-select q-mono">
                 <option value="20">20 GB</option>
@@ -497,28 +499,31 @@
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Launch at Windows startup</span>
-                <span class="setting-desc">Starts Qlen quietly in the system tray at login (0% idle CPU).</span>
+                <span class="setting-desc">Starts Qlen quietly in the system tray when you sign in.</span>
               </div>
               <input id="cfg-autostart" type="checkbox" class="q-switch" aria-label="Launch at startup" />
             </div>
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Record hotkey</span>
-                <span class="setting-desc">Click to rebind Start / Stop Recording. Active inside fullscreen games.</span>
+                <span class="setting-desc">Starts and stops recording, also inside fullscreen games. Click to change.</span>
+                <span id="hk-record-conflict" class="setting-desc is-warn hidden">Also used by another app. Both will react.</span>
               </div>
               <button id="hk-record-btn" class="btn-secondary q-mono" data-hotkey-field="toggle_record">Alt+F9</button>
             </div>
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Instant Replay hotkey</span>
-                <span class="setting-desc">Click to rebind Save Replay Clip from RAM.</span>
+                <span class="setting-desc">Saves the last moments as a clip. Click to change.</span>
+                <span id="hk-replay-conflict" class="setting-desc is-warn hidden">Also used by another app. Both will react.</span>
               </div>
               <button id="hk-replay-btn" class="btn-secondary q-mono" data-hotkey-field="save_replay">Alt+F10</button>
             </div>
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Bookmark hotkey</span>
-                <span class="setting-desc">Click to rebind Drop Timeline Marker.</span>
+                <span class="setting-desc">Marks a moment while recording or while replay is armed. Click to change.</span>
+                <span id="hk-bookmark-conflict" class="setting-desc is-warn hidden">Also used by another app. Both will react.</span>
               </div>
               <button id="hk-bookmark-btn" class="btn-secondary q-mono" data-hotkey-field="add_bookmark">Alt+M</button>
             </div>
@@ -566,6 +571,7 @@
         <line x1="12" y1="16" x2="12.01" y2="16" />
       </svg>
       <span id="toast-text">Done.</span>
+      <button id="toast-cancel" class="btn-ghost hidden">Cancel</button>
     </div>
   </div>
 

@@ -11,20 +11,22 @@ use parking_lot::Mutex;
 use qlen_audio::default_backend as default_audio_backend;
 use qlen_capture::default_backend as default_capture_backend;
 use qlen_core::{
-    check_github_release, download_verify_and_apply_update, save_config_atomic,
+    check_github_release, download_verify_and_apply_update, sanitize_config, save_config_atomic,
     sidecar_path_for_clip, AppConfig, CaptureModeKind, ClipSidecar, MarkerKind, TimelineMarker,
     VideoCodec, DEFAULT_GITHUB_REPO,
 };
 use qlen_encode::default_backend as default_encode_backend;
 use qlen_export::{
-    execute_share, lossless_trim_mp4, reveal_in_file_manager, ShareRequest, ShareTarget,
+    execute_share, load_or_probe_sidecar, reveal_in_file_manager, share::unique_sibling_path,
+    trim_clip, ExportJob, ShareRequest, ShareTarget,
 };
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::engine::free_disk_bytes;
 use crate::ipc::{DaemonRuntime, IpcCommand};
 use crate::runner::{
-    desktop_shortcut_exists, desktop_shortcut_path, desktop_shortcut_supported,
+    desktop_shortcut_exists, desktop_shortcut_path, desktop_shortcut_supported, pick_folder,
     set_desktop_shortcut, sync_windows_autostart,
 };
 
@@ -69,6 +71,7 @@ pub struct ClipListItem {
     pub height: u32,
     pub fps: u32,
     pub audio_tracks: u8,
+    pub audio_track_names: Vec<String>,
     pub capture_mode: CaptureModeKind,
     pub is_clip: bool,
     pub markers: Vec<TimelineMarker>,
@@ -160,6 +163,7 @@ impl LoopbackHttpServer {
             config,
             runtime,
             export_in_flight: Arc::new(AtomicBool::new(false)),
+            export_job: ExportJob::default(),
         });
 
         // True event-driven blocking accept() -> 0 wakeups/sec and 0.000% CPU while idle.
@@ -234,6 +238,7 @@ struct HttpState {
     config: Arc<Mutex<AppConfig>>,
     runtime: Arc<DaemonRuntime>,
     export_in_flight: Arc<AtomicBool>,
+    export_job: ExportJob,
 }
 
 struct ExportLockGuard {
@@ -458,6 +463,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                     "replay_duration_secs": cfg.replay_duration_secs,
                     "capture_target": cfg.capture_target,
                     "hotkeys": cfg.hotkeys,
+                    "hotkey_conflicts": *state.runtime.hotkey_conflicts.lock(),
                 }),
             )
         }
@@ -510,6 +516,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                     "clips_dir": clips_dir,
                     "total_bytes": total_bytes,
                     "retention_max_gb": max_gb,
+                    "free_bytes": free_disk_bytes(&clips_dir),
                     "clips": clips,
                 }),
             )
@@ -655,7 +662,21 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
             write_json_response(&mut stream, 200, cors, &cfg)
         }
         ("POST", "/api/config") => match serde_json::from_slice::<AppConfig>(&body) {
-            Ok(new_cfg) => {
+            Ok(mut new_cfg) => {
+                sanitize_config(&mut new_cfg);
+                let old_cfg = state.config.lock().clone();
+                // The UI may hold an older copy of these two.
+                new_cfg.portal_restore_token = old_cfg.portal_restore_token.clone();
+                new_cfg.desktop_shortcut_prompt_dismissed |=
+                    old_cfg.desktop_shortcut_prompt_dismissed;
+                if let Err(e) = check_changed_settings(&old_cfg, &new_cfg) {
+                    return write_json_response(
+                        &mut stream,
+                        400,
+                        cors,
+                        &serde_json::json!({ "error": e }),
+                    );
+                }
                 if let Err(e) = save_config_atomic(&state.config_path, &new_cfg) {
                     return write_json_response(
                         &mut stream,
@@ -674,6 +695,22 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                 cors,
                 &serde_json::json!({ "error": format!("invalid config JSON: {e}") }),
             ),
+        },
+        ("POST", "/api/hotkeys/pause") => {
+            let paused = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("paused").and_then(serde_json::Value::as_bool))
+                .unwrap_or(false);
+            state.runtime.reload_hotkeys(paused);
+            write_json_response(&mut stream, 200, cors, &serde_json::json!({ "ok": true }))
+        }
+        ("POST", "/api/folder/pick") => match pick_folder(&clips_dir) {
+            Ok(path) => {
+                write_json_response(&mut stream, 200, cors, &serde_json::json!({ "path": path }))
+            }
+            Err(e) => {
+                write_json_response(&mut stream, 400, cors, &serde_json::json!({ "error": e }))
+            }
         },
         ("GET", "/api/update/check") => {
             match check_github_release(DEFAULT_GITHUB_REPO, env!("CARGO_PKG_VERSION")) {
@@ -751,6 +788,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                     "encoders": encoders,
                     "audio_devices": audio_devices,
                     "bluetooth_warning": bt_warning,
+                    "app_audio_supported": app_audio_supported(),
                 }),
             )
         }
@@ -809,6 +847,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                     &serde_json::json!({ "error": "Another trim or share export is already running." }),
                 );
             };
+            state.export_job.reset();
             match serde_json::from_slice::<ShareBody>(&body) {
                 Ok(req) => {
                     let Some(path) = safe_clip_path(&clips_dir, &req.file_name) else {
@@ -819,14 +858,15 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                             &serde_json::json!({ "error": "invalid clip filename" }),
                         );
                     };
-                    match execute_share(&ShareRequest {
+                    let share = ShareRequest {
                         input_path: path,
                         target: req.target,
                         trim_start_ms: req.trim_start_ms,
                         trim_end_ms: req.trim_end_ms,
                         sdr_tonemap_for_web: req.sdr_tonemap_for_web,
                         copy_to_clipboard: true,
-                    }) {
+                    };
+                    match execute_share(&share, &state.export_job) {
                         Ok(outcome) => write_json_response(&mut stream, 200, cors, &outcome),
                         Err(e) => write_json_response(
                             &mut stream,
@@ -843,6 +883,19 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                     &serde_json::json!({ "error": e.to_string() }),
                 ),
             }
+        }
+        ("GET", "/api/export") => write_json_response(
+            &mut stream,
+            200,
+            cors,
+            &serde_json::json!({
+                "active": state.export_in_flight.load(Ordering::Acquire),
+                "percent": state.export_job.percent(),
+            }),
+        ),
+        ("POST", "/api/export/cancel") => {
+            state.export_job.cancel();
+            write_json_response(&mut stream, 200, cors, &serde_json::json!({ "ok": true }))
         }
         ("POST", "/api/reveal") => match serde_json::from_slice::<RevealBody>(&body) {
             Ok(req) => {
@@ -912,6 +965,40 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
             cors,
             &serde_json::json!({ "error": "endpoint not found" }),
         ),
+    }
+}
+
+/// Recording or leaving out a single app needs Windows 11.
+fn app_audio_supported() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        qlen_audio::win::wasapi::supports_process_loopback_os_build()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+/// Refuses settings that would only fail later, during a recording. The text is for the user.
+fn check_changed_settings(old: &AppConfig, new: &AppConfig) -> Result<(), String> {
+    if new.hotkeys != old.hotkeys {
+        let hk = &new.hotkeys;
+        qlen_hotkey::check_hotkeys([&hk.save_replay, &hk.toggle_record, &hk.add_bookmark])?;
+    }
+    match &new.output_dir {
+        Some(dir) if new.output_dir != old.output_dir => {
+            if !dir.is_absolute() {
+                return Err("Enter the full path of the clips folder".to_string());
+            }
+            let probe = dir.join(".qlen-write-test");
+            fs::create_dir_all(dir)
+                .and_then(|()| File::create(&probe).map(drop))
+                .map_err(|e| format!("Cannot save clips in this folder: {e}"))?;
+            let _ = fs::remove_file(&probe);
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1221,9 +1308,11 @@ fn scan_clips_dir(dir: &Path, active_output_path: Option<&str>) -> Vec<ClipListI
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("mp4") {
-            continue;
-        }
+        let is_gif = match path.extension().and_then(|e| e.to_str()) {
+            Some("mp4") => false,
+            Some("gif") => true,
+            _ => continue,
+        };
         let Some(file_name) = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1246,46 +1335,44 @@ fn scan_clips_dir(dir: &Path, active_output_path: Option<&str>) -> Vec<ClipListI
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        let sc = ClipSidecar::load(&sidecar_path_for_clip(&path)).ok();
-        let (title, duration_ms, width, height, fps, audio_tracks, capture_mode, markers) = match sc
-        {
-            Some(s) => (
-                s.source_title
-                    .unwrap_or_else(|| file_name.trim_end_matches(".mp4").to_string()),
-                s.duration_ms,
-                s.width,
-                s.height,
-                s.fps_num / s.fps_den.max(1),
-                s.audio_tracks,
-                s.capture_mode,
-                s.markers,
-            ),
-            None => (
-                file_name.trim_end_matches(".mp4").to_string(),
-                0,
-                1920,
-                1080,
-                60,
-                1,
-                CaptureModeKind::Display,
-                Vec::new(),
-            ),
+        // A GIF shares its name with the clip it came from, so that clip's sidecar is not its own.
+        let sc = if is_gif {
+            None
+        } else {
+            load_or_probe_sidecar(&path).ok()
         };
+        let sc = sc.unwrap_or_else(|| {
+            ClipSidecar::new(
+                file_name.clone(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                VideoCodec::H264,
+                CaptureModeKind::Display,
+                None,
+            )
+        });
         let is_clip = file_name.contains("_clip")
-            || (!file_name.contains("_rec") && duration_ms > 0 && duration_ms <= 180_000);
+            || (!file_name.contains("_rec") && sc.duration_ms > 0 && sc.duration_ms <= 180_000);
         out.push(ClipListItem {
+            title: sc
+                .source_title
+                .unwrap_or_else(|| file_name.trim_end_matches(".mp4").to_string()),
             file_name,
-            title,
             size_bytes: meta.len(),
             modified_unix_ms,
-            duration_ms,
-            width,
-            height,
-            fps,
-            audio_tracks,
-            capture_mode,
+            duration_ms: sc.duration_ms,
+            width: sc.width,
+            height: sc.height,
+            fps: sc.fps_num / sc.fps_den.max(1),
+            audio_tracks: if is_gif { 0 } else { sc.audio_tracks },
+            audio_track_names: sc.audio_track_names,
+            capture_mode: sc.capture_mode,
             is_clip,
-            markers,
+            markers: sc.markers,
         });
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.modified_unix_ms));
@@ -1295,80 +1382,24 @@ fn scan_clips_dir(dir: &Path, active_output_path: Option<&str>) -> Vec<ClipListI
 fn add_marker_to_clip(dir: &Path, req: &AddMarkerBody) -> Result<Vec<TimelineMarker>, String> {
     let path = safe_clip_path(dir, &req.file_name).ok_or_else(|| "invalid filename".to_string())?;
     let sc_path = sidecar_path_for_clip(&path);
-    let mut sc = ClipSidecar::load(&sc_path).unwrap_or_else(|_| {
-        ClipSidecar::new(
-            req.file_name.clone(),
-            0,
-            0,
-            1920,
-            1080,
-            60,
-            1,
-            VideoCodec::H264,
-            CaptureModeKind::Display,
-            None,
-        )
-    });
+    let mut sc = load_or_probe_sidecar(&path).map_err(|e| e.to_string())?;
     sc.add_marker(req.t_ms, MarkerKind::Manual, req.label.clone());
     sc.save_atomic(&sc_path).map_err(|e| e.to_string())?;
     Ok(sc.markers)
 }
 
-fn unique_trim_filename(dir: &Path, stem: &str) -> (String, PathBuf) {
-    let base = format!("{stem}_trim.mp4");
-    let first = dir.join(&base);
-    if !first.exists() {
-        return (base, first);
-    }
-    for n in 2..1000u32 {
-        let name = format!("{stem}_trim_{n}.mp4");
-        let cand = dir.join(&name);
-        if !cand.exists() {
-            return (name, cand);
-        }
-    }
-    let fallback = format!("{stem}_trim_{}.mp4", std::process::id());
-    (fallback.clone(), dir.join(fallback))
-}
-
 fn run_lossless_trim(dir: &Path, req: &TrimBody) -> Result<serde_json::Value, String> {
     let src = safe_clip_path(dir, &req.file_name).ok_or_else(|| "invalid filename".to_string())?;
     let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
-    let (out_name, dst) = unique_trim_filename(dir, stem);
+    let dst = unique_sibling_path(dir, stem, "_trim", "mp4");
     let t0 = std::time::Instant::now();
-    let rep = lossless_trim_mp4(&src, &dst, req.start_ms, req.end_ms).map_err(|e| e.to_string())?;
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    let sc_dst = sidecar_path_for_clip(&dst);
-    let mut sc = ClipSidecar::load(&sidecar_path_for_clip(&src)).unwrap_or_else(|_| {
-        ClipSidecar::new(
-            out_name.clone(),
-            0,
-            rep.duration_ms,
-            1920,
-            1080,
-            60,
-            1,
-            VideoCodec::H264,
-            CaptureModeKind::Display,
-            None,
-        )
-    });
-    sc.clip_file = out_name.clone();
-    sc.duration_ms = rep.duration_ms;
-    sc.markers
-        .retain(|m| m.t_ms >= req.start_ms && m.t_ms <= req.end_ms);
-    for m in &mut sc.markers {
-        m.t_ms = m.t_ms.saturating_sub(req.start_ms);
-    }
-    let _ = sc.save_atomic(&sc_dst);
-
+    let (rep, sc) = trim_clip(&src, &dst, req.start_ms, req.end_ms).map_err(|e| e.to_string())?;
     Ok(serde_json::json!({
         "ok": true,
-        "file_name": out_name,
+        "file_name": sc.clip_file,
         "duration_ms": rep.duration_ms,
         "bytes_written": rep.bytes_written,
-        "elapsed_ms": elapsed_ms,
+        "elapsed_ms": t0.elapsed().as_secs_f64() * 1000.0,
     }))
 }
 
@@ -1685,6 +1716,33 @@ mod tests {
         assert_eq!(allowed_cors_origin(Some("http://localhost/evil")), None);
         assert_eq!(allowed_cors_origin(Some("https://127.0.0.1")), None);
         assert_eq!(allowed_cors_origin(Some("http://127.0.0.1:99999")), None);
+    }
+
+    #[test]
+    fn settings_that_cannot_work_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = AppConfig::default();
+        let with_dir = |d: PathBuf| AppConfig {
+            output_dir: Some(d),
+            ..AppConfig::default()
+        };
+        let good = dir.path().join("new").join("clips");
+        assert_eq!(
+            check_changed_settings(&old, &with_dir(good.clone())),
+            Ok(())
+        );
+        assert_eq!(fs::read_dir(&good).expect("created").count(), 0);
+        assert!(check_changed_settings(&old, &with_dir("clips".into())).is_err());
+        let file = dir.path().join("file");
+        fs::write(&file, b"x").expect("write");
+        assert!(check_changed_settings(&old, &with_dir(file.clone())).is_err());
+        // An unplugged drive must not block other changes.
+        assert!(check_changed_settings(&with_dir(file.clone()), &with_dir(file)).is_ok());
+
+        let mut twice = AppConfig::default();
+        twice.hotkeys.add_bookmark = twice.hotkeys.toggle_record.clone();
+        assert!(check_changed_settings(&old, &twice).is_err());
+        assert!(check_changed_settings(&twice, &twice).is_ok());
     }
 
     #[test]

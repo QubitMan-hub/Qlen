@@ -1,3 +1,6 @@
+use std::any::Any;
+use std::sync::Arc;
+
 use bytes::Bytes;
 use qlen_capture::win::WinGpuFrame;
 use qlen_capture::{CapturedFrame, FrameSurface};
@@ -7,27 +10,31 @@ use qlen_core::{
 };
 use tracing::{debug, warn};
 use windows::core::{IUnknown, Interface};
+use windows::Win32::Foundation::E_UNEXPECTED;
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base, eAVEncH264VProfile_High,
-    eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_10, CODECAPI_AVEncCommonLowLatency,
+    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
+    eAVEncH264VProfile_Base, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
+    eAVEncH265VProfile_Main_420_10, CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMaxBitRate,
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+    CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
-    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFSample, IMFTransform, MEError,
-    METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
+    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown,
+    IMFTransform, MEError, METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
     MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint, MFVideoFormat_NV12,
-    MFVideoFormat_P010, MFVideoInterlace_Progressive, MFVideoPrimaries_BT2020,
-    MFVideoTransFunc_2084, MFVideoTransferMatrix_BT2020_10, MFT_MESSAGE_COMMAND_DRAIN,
+    MFCreateSample, MFMediaType_Video, MFNominalRange_16_235, MFSampleExtension_CleanPoint,
+    MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive, MFVideoPrimaries_BT2020,
+    MFVideoPrimaries_BT709, MFVideoTransFunc_2084, MFVideoTransFunc_709,
+    MFVideoTransferMatrix_BT2020_10, MFVideoTransferMatrix_BT709, MFT_MESSAGE_COMMAND_DRAIN,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_NOTACCEPTING,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
     MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC,
-    MF_TRANSFORM_ASYNC_UNLOCK,
+    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows_core::GUID;
@@ -42,14 +49,20 @@ use crate::{EncodeError, EncodeResult, EncoderCapability, VideoEncoder, VideoEnc
 enum Nv12InputPath {
     ZeroCopyGpu {
         _dxgi_manager: IMFDXGIDeviceManager,
-        converter: GpuNv12Converter,
+        converter: Box<GpuNv12Converter>,
+        /// The last captured picture and its converted copy. A screen that did not change needs no
+        /// second conversion. Holding the picture keeps its address from being given to a new one.
+        last: Option<(Arc<dyn Any + Send + Sync>, ID3D11Texture2D)>,
     },
     SoftwareStaging {
         converter: CpuNv12Converter,
+        /// The picture `converter` holds now.
+        last: Option<Arc<dyn Any + Send + Sync>>,
     },
 }
 
 struct ActiveMftPipeline {
+    activate: IMFActivate,
     transform: IMFTransform,
     codec_api: Option<ICodecAPI>,
     event_gen: Option<IMFMediaEventGenerator>,
@@ -263,6 +276,8 @@ impl WinMfVideoEncoder {
         out_w: u32,
         out_h: u32,
     ) -> EncodeResult<ActiveMftPipeline> {
+        // A candidate that failed before may have chosen HDR.
+        self.track_config.color_space = ColorSpace::SdrRec709;
         let transform: IMFTransform = unsafe {
             activate
                 .ActivateObject()
@@ -357,6 +372,38 @@ impl WinMfVideoEncoder {
         let frame_rate = pack_u32_pair(self.config.fps_num.max(1), self.config.fps_den.max(1));
         let par = pack_u32_pair(1, 1);
 
+        // Written into the stream itself (VUI), for players that ignore the tags of the MP4.
+        // `None` removes them again, for drivers that refuse types with colour tags.
+        let tag_colors = |mt: &IMFMediaType, hdr: Option<bool>| {
+            let (primaries, transfer, matrix) = if hdr == Some(true) {
+                (
+                    MFVideoPrimaries_BT2020.0,
+                    MFVideoTransFunc_2084.0,
+                    MFVideoTransferMatrix_BT2020_10.0,
+                )
+            } else {
+                (
+                    MFVideoPrimaries_BT709.0,
+                    MFVideoTransFunc_709.0,
+                    MFVideoTransferMatrix_BT709.0,
+                )
+            };
+            for (key, value) in [
+                (&MF_MT_VIDEO_PRIMARIES, primaries),
+                (&MF_MT_TRANSFER_FUNCTION, transfer),
+                (&MF_MT_YUV_MATRIX, matrix),
+                (&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0),
+            ] {
+                let _ = unsafe {
+                    match hdr {
+                        Some(_) => mt.SetUINT32(key, value as u32),
+                        None => mt.DeleteItem(key),
+                    }
+                };
+            }
+        };
+        tag_colors(&out_mt, Some(want_10bit_hdr));
+
         unsafe {
             out_mt
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
@@ -400,6 +447,7 @@ impl WinMfVideoEncoder {
                         .is_err()
                     {
                         let _ = out_mt.DeleteItem(&MF_MT_MPEG2_PROFILE);
+                        tag_colors(&out_mt, None);
                         transform
                             .SetOutputType(output_stream_id, &out_mt, 0)
                             .map_err(mf_err("SetOutputType"))?;
@@ -412,17 +460,15 @@ impl WinMfVideoEncoder {
                         eAVEncH265VProfile_Main_420_10.0 as u32,
                     );
                 }
-                if want_10bit_hdr {
-                    let _ =
-                        out_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020.0 as u32);
-                    let _ =
-                        out_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084.0 as u32);
-                    let _ = out_mt
-                        .SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10.0 as u32);
-                }
-                transform
+                if transform
                     .SetOutputType(output_stream_id, &out_mt, 0)
-                    .map_err(mf_err("SetOutputType"))?;
+                    .is_err()
+                {
+                    tag_colors(&out_mt, None);
+                    transform
+                        .SetOutputType(output_stream_id, &out_mt, 0)
+                        .map_err(mf_err("SetOutputType"))?;
+                }
             }
         }
 
@@ -452,45 +498,63 @@ impl WinMfVideoEncoder {
 
             if want_10bit_hdr {
                 let _ = in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_P010);
-                let _ = in_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020.0 as u32);
-                let _ = in_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084.0 as u32);
-                let _ =
-                    in_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10.0 as u32);
+                tag_colors(&in_mt, Some(true));
                 if transform.SetInputType(input_stream_id, &in_mt, 0).is_ok() {
                     using_10bit_p010 = true;
                     self.track_config.color_space = ColorSpace::Hdr10PqRec2020;
                 } else {
-                    let _ = in_mt.DeleteItem(&MF_MT_VIDEO_PRIMARIES);
-                    let _ = in_mt.DeleteItem(&MF_MT_TRANSFER_FUNCTION);
-                    let _ = in_mt.DeleteItem(&MF_MT_YUV_MATRIX);
+                    // This encoder has no 10 bits after all: the file will hold SDR.
+                    let _ = out_mt.DeleteItem(&MF_MT_MPEG2_PROFILE);
+                    tag_colors(&out_mt, Some(false));
+                    let _ = transform.SetOutputType(output_stream_id, &out_mt, 0);
                 }
             }
             if !using_10bit_p010 {
                 in_mt
                     .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
                     .map_err(mf_err("in subtype NV12"))?;
-                transform
-                    .SetInputType(input_stream_id, &in_mt, 0)
-                    .map_err(mf_err("SetInputType(NV12)"))?;
+                tag_colors(&in_mt, Some(false));
+                if transform.SetInputType(input_stream_id, &in_mt, 0).is_err() {
+                    tag_colors(&in_mt, None);
+                    transform
+                        .SetInputType(input_stream_id, &in_mt, 0)
+                        .map_err(mf_err("SetInputType(NV12)"))?;
+                }
             }
         }
 
-        // Configure ICodecAPI for crisp low-latency zero-B-frame CBR encoding with regular IDR keyframes.
+        // Configure ICodecAPI for crisp low-latency zero-B-frame encoding with regular IDR keyframes.
         let codec_api = transform.cast::<ICodecAPI>().ok();
         if let Some(api) = &codec_api {
             let gop_frames = (self.config.fps_num.max(1) / self.config.fps_den.max(1))
                 .saturating_mul(self.config.keyframe_interval_secs.max(1))
                 .max(15);
-            set_codec_u32(
+            // Constant bitrate pads a still picture with 10 times the data it needs, all of it in
+            // the replay memory. In motion both score the same, and peaks give scene cuts room.
+            if !set_codec_u32(
                 api,
                 &CODECAPI_AVEncCommonRateControlMode,
-                eAVEncCommonRateControlMode_CBR.0 as u32,
-            );
+                eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+            ) {
+                set_codec_u32(
+                    api,
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    eAVEncCommonRateControlMode_CBR.0 as u32,
+                );
+            }
             set_codec_u32(
                 api,
                 &CODECAPI_AVEncCommonMeanBitRate,
                 self.config.bitrate_bps,
             );
+            set_codec_u32(
+                api,
+                &CODECAPI_AVEncCommonMaxBitRate,
+                self.config.bitrate_bps / 2 * 3,
+            );
+            if self.config.codec == VideoCodec::H264 && use_hardware_d3d {
+                set_codec_bool(api, &CODECAPI_AVEncH264CABACEnable, true);
+            }
             set_codec_u32(api, &CODECAPI_AVEncMPVGOPSize, gop_frames);
             set_codec_u32(api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
             set_codec_bool(api, &CODECAPI_AVLowLatencyMode, true);
@@ -538,7 +602,8 @@ impl WinMfVideoEncoder {
             )?;
             Nv12InputPath::ZeroCopyGpu {
                 _dxgi_manager: dxgi_manager,
-                converter,
+                converter: Box::new(converter),
+                last: None,
             }
         } else {
             Nv12InputPath::SoftwareStaging {
@@ -548,6 +613,7 @@ impl WinMfVideoEncoder {
                     out_w,
                     out_h,
                 ),
+                last: None,
             }
         };
 
@@ -566,6 +632,7 @@ impl WinMfVideoEncoder {
         );
 
         Ok(ActiveMftPipeline {
+            activate: activate.clone(),
             transform,
             codec_api,
             event_gen,
@@ -579,6 +646,18 @@ impl WinMfVideoEncoder {
             output_stream_id,
             last_output_pts_us: None,
         })
+    }
+}
+
+impl Drop for ActiveMftPipeline {
+    /// Hardware encoders keep their threads and driver memory until they are told to shut down.
+    fn drop(&mut self) {
+        unsafe {
+            if let Ok(encoder) = self.transform.cast::<IMFShutdown>() {
+                let _ = encoder.Shutdown();
+            }
+            let _ = self.activate.ShutdownObject();
+        }
     }
 }
 
@@ -596,11 +675,12 @@ impl VideoEncoder for WinMfVideoEncoder {
         frame: &CapturedFrame,
         force_keyframe: bool,
     ) -> EncodeResult<Vec<EncodedPacket>> {
-        let gpu_frame = match &frame.surface {
+        let (picture, gpu_frame) = match &frame.surface {
             FrameSurface::NativeGpu(any_arc) => {
-                any_arc.downcast_ref::<WinGpuFrame>().ok_or_else(|| {
+                let gpu_frame = any_arc.downcast_ref::<WinGpuFrame>().ok_or_else(|| {
                     EncodeError::EncodeFailed("NativeGpu surface is not a WinGpuFrame".into())
-                })?
+                })?;
+                (any_arc, gpu_frame)
             }
             FrameSurface::CpuBgra8 { .. } => {
                 return Err(EncodeError::EncodeFailed(
@@ -627,19 +707,35 @@ impl VideoEncoder for WinMfVideoEncoder {
             };
         let pts_hns = frame.pts_us.saturating_mul(10);
         let sample = match &mut pipe.input_path {
-            Nv12InputPath::ZeroCopyGpu { converter, .. } => {
-                let nv12_tex = converter.convert_to_nv12(
-                    &gpu_frame.texture,
-                    frame.color_space,
-                    effective_hdr_mode,
-                    gpu_frame.crop_rect,
-                )?;
+            Nv12InputPath::ZeroCopyGpu {
+                converter, last, ..
+            } => {
+                let nv12_tex = match last {
+                    Some((same, converted)) if Arc::ptr_eq(same, picture) => converted.clone(),
+                    _ => {
+                        let converted = converter.convert_to_nv12(
+                            &gpu_frame.texture,
+                            frame.color_space,
+                            effective_hdr_mode,
+                            gpu_frame.crop_rect,
+                        )?;
+                        *last = Some((Arc::clone(picture), converted.clone()));
+                        converted
+                    }
+                };
                 create_dxgi_mf_sample(&nv12_tex, pts_hns, self.default_frame_duration_hns)?
             }
-            Nv12InputPath::SoftwareStaging { converter } => {
-                let nv12_bytes =
+            Nv12InputPath::SoftwareStaging { converter, last } => {
+                if !last.as_ref().is_some_and(|same| Arc::ptr_eq(same, picture)) {
+                    *last = None;
                     converter.convert_to_nv12_bytes(&gpu_frame.texture, gpu_frame.crop_rect)?;
-                create_memory_mf_sample(nv12_bytes, pts_hns, self.default_frame_duration_hns)?
+                    *last = Some(Arc::clone(picture));
+                }
+                create_memory_mf_sample(
+                    converter.converted(),
+                    pts_hns,
+                    self.default_frame_duration_hns,
+                )?
             }
         };
 
@@ -684,7 +780,13 @@ impl VideoEncoder for WinMfVideoEncoder {
                     }
                     Err(_) => {
                         if std::time::Instant::now() >= wait_deadline {
-                            warn!("Async MFT GetEvent timed out after 150 ms; skipping frame to prevent deadlock");
+                            if emitted.is_empty() {
+                                // The caller drops this frame, and restarts the encoder if it
+                                // stays stuck.
+                                return Err(EncodeError::EncodeFailed(
+                                    "the encoder took no input for 150 ms".into(),
+                                ));
+                            }
                             break;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -1048,6 +1150,11 @@ fn pull_mft_output(
             Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
                 return Ok(None);
             }
+            // An async encoder that has no output yet. After a stream change Intel sends a new
+            // event first, and the packet is read then.
+            Err(err) if err.code() == E_UNEXPECTED && pipe.is_async => {
+                return Ok(None);
+            }
             Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE && attempt == 0 => {
                 // Iterate available output types to select the subtype matching our requested codec
                 // (prevents AMD AMF / Intel QSV from switching to an unexpected subtype at index 0).
@@ -1210,9 +1317,10 @@ fn extract_param_sets_into_config(codec: VideoCodec, data: &[u8], cfg: &mut Vide
     }
 }
 
-fn set_codec_u32(api: &ICodecAPI, key: &GUID, val: u32) {
+/// False if this encoder does not know the setting.
+fn set_codec_u32(api: &ICodecAPI, key: &GUID, val: u32) -> bool {
     let v = VARIANT::from(val);
-    let _ = unsafe { api.SetValue(key, &v) };
+    unsafe { api.SetValue(key, &v) }.is_ok()
 }
 
 fn set_codec_bool(api: &ICodecAPI, key: &GUID, val: bool) {

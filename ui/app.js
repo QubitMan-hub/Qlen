@@ -20,10 +20,11 @@
     lastVol: 0.85,
     speeds: [0.5, 1.0, 1.5, 2.0],
     speedIdx: 1,
-    tracks: [],
     audioCtx: null,
     thumbObserver: null,
-    busyAction: false
+    busyAction: false,
+    // Text shown while an export runs, or null.
+    exporting: null
   };
 
   const $ = (id) => document.getElementById(id);
@@ -48,6 +49,14 @@
     return res.json();
   }
 
+  function postJson(path, body = {}) {
+    return apiFetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+  }
+
   function mediaUrl(fileName) {
     return `${api.baseUrl}/media/${encodeURIComponent(fileName)}?token=${encodeURIComponent(api.token)}`;
   }
@@ -70,14 +79,30 @@
 
   let toastTimer = null;
   function showToast(msg, isError = false) {
+    // An export in progress keeps its own message, unless something failed.
+    if (state.exporting && !isError) return;
     const el = $('toast');
+    $('toast-cancel').classList.add('hidden');
     $('toast-text').textContent = msg;
     el.classList.toggle('is-error', isError);
     $('toast-icon-ok').classList.toggle('hidden', isError);
     $('toast-icon-err').classList.toggle('hidden', !isError);
     el.classList.remove('hidden');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add('hidden'), isError ? 4200 : 2600);
+    toastTimer = setTimeout(() => {
+      el.classList.add('hidden');
+      if (state.exporting) showExportToast();
+    }, isError ? 5000 : 2600);
+  }
+
+  // Stays on screen with a Cancel button until the export ends.
+  function showExportToast() {
+    clearTimeout(toastTimer);
+    $('toast').classList.remove('hidden', 'is-error');
+    $('toast-icon-ok').classList.add('hidden');
+    $('toast-icon-err').classList.add('hidden');
+    $('toast-cancel').classList.remove('hidden');
+    $('toast-text').textContent = state.exporting;
   }
 
   function closePopovers() {
@@ -175,43 +200,43 @@
       if (tail) tail.setAttribute('fill', '#F59E0B');
       const bufS = Math.floor(st.ring_buffered_secs || 0);
       const maxS = st.replay_duration_secs || 120;
-      txt.textContent = `Replay Armed · ${bufS}s / ${maxS}s`;
+      txt.textContent = `Replay armed · ${Math.min(bufS, maxS)}s / ${maxS}s`;
       recBtn.classList.remove('btn-recording');
       recLabel.textContent = 'Record';
       recSvg.innerHTML = '<circle cx="12" cy="12" r="6" fill="currentColor" stroke="none" />';
     } else {
       dot.classList.add('is-idle');
       if (tail) tail.setAttribute('fill', '#A1A1AA');
-      txt.textContent = st.last_error ? `Idle (${st.last_error})` : 'Idle';
+      txt.textContent = st.last_error || 'Idle';
       recBtn.classList.remove('btn-recording');
       recLabel.textContent = 'Record';
       recSvg.innerHTML = '<circle cx="12" cy="12" r="6" fill="currentColor" stroke="none" />';
     }
 
+    txt.title = txt.textContent;
     if (st.hotkeys) {
-      syncHotkeyButtons(st.hotkeys);
+      syncHotkeyButtons(st.hotkeys, st.hotkey_conflicts || []);
     }
   }
 
   let listeningHotkeyBtn = null;
 
-  function syncHotkeyButtons(hk) {
-    if (!hk) return;
-    if ($('hk-record-btn') && listeningHotkeyBtn !== $('hk-record-btn')) {
-      $('hk-record-btn').textContent = hk.toggle_record || 'Alt+F9';
+  const HOTKEYS = {
+    toggle_record: 'hk-record',
+    save_replay: 'hk-replay',
+    add_bookmark: 'hk-bookmark'
+  };
+
+  function syncHotkeyButtons(hk, conflicts) {
+    for (const [field, id] of Object.entries(HOTKEYS)) {
+      const btn = $(`${id}-btn`);
+      if (listeningHotkeyBtn !== btn) btn.textContent = hk[field];
+      if (conflicts) $(`${id}-conflict`).classList.toggle('hidden', !conflicts.includes(field));
     }
-    if ($('hk-replay-btn') && listeningHotkeyBtn !== $('hk-replay-btn')) {
-      $('hk-replay-btn').textContent = hk.save_replay || 'Alt+F10';
-    }
-    if ($('hk-bookmark-btn') && listeningHotkeyBtn !== $('hk-bookmark-btn')) {
-      $('hk-bookmark-btn').textContent = hk.add_bookmark || 'Alt+M';
-    }
-    if ($('record-toggle-btn')) {
-      $('record-toggle-btn').title = `Start or Stop Recording (${hk.toggle_record || 'Alt+F9'})`;
-    }
-    if ($('save-replay-btn')) {
-      $('save-replay-btn').title = `Save Instant Replay (${hk.save_replay || 'Alt+F10'})`;
-    }
+    $('record-toggle-btn').title = `Start or Stop Recording (${hk.toggle_record})`;
+    $('save-replay-btn').title = `Save Instant Replay (${hk.save_replay})`;
+    $('empty-hk-record').textContent = hk.toggle_record;
+    $('empty-hk-replay').textContent = hk.save_replay;
   }
 
   async function pollLiveStatus() {
@@ -251,6 +276,37 @@
     return { mode: 'primary_monitor' };
   }
 
+  // The saved value is the program name, so the choice still works after the program restarts.
+  // Programs with several windows are told apart by title.
+  function windowOptions(windows) {
+    const perApp = {};
+    const nameOf = (w) => (w.process_name || '').trim().toLowerCase();
+    windows.forEach((w) => { perApp[nameOf(w)] = (perApp[nameOf(w)] || 0) + 1; });
+    return windows.slice(0, 40).map((w) => {
+      const name = nameOf(w);
+      const byName = name && name !== 'unknown.exe' && perApp[name] === 1;
+      return {
+        value: `window:${byName ? w.process_name : w.title}`,
+        text: `Window: ${w.title.slice(0, 42)}`
+      };
+    });
+  }
+
+  function targetName(t) {
+    if (t && t.mode === 'window') return `Window: ${t.title_hint} (not open)`;
+    return 'Saved display (not connected)';
+  }
+
+  // Selects a saved value. One that is not in the list stays as an entry of its own, so opening
+  // Settings never changes it.
+  function selectOrKeep(sel, value, label) {
+    sel.value = value;
+    if (sel.value !== value) {
+      sel.add(new Option(label, value));
+      sel.value = value;
+    }
+  }
+
   async function loadTargets() {
     if (!api.baseUrl) return;
     try {
@@ -261,34 +317,14 @@
       selects.forEach((sel) => {
         if (!sel) return;
         sel.innerHTML = '';
-        const optPrimary = document.createElement('option');
-        optPrimary.value = 'primary_monitor';
-        optPrimary.textContent = 'Primary Display';
-        sel.appendChild(optPrimary);
-
+        const add = (value, text) => sel.add(new Option(text, value));
+        add('primary_monitor', 'Primary Display');
         if (currentTarget && currentTarget.mode === 'region') {
-          const optReg = document.createElement('option');
-          optReg.value = currentVal;
-          optReg.textContent = `Region (${currentTarget.width}x${currentTarget.height})`;
-          sel.appendChild(optReg);
+          add(currentVal, `Region (${currentTarget.width}x${currentTarget.height})`);
         }
-
-        (data.monitors || []).forEach((m) => {
-          const opt = document.createElement('option');
-          opt.value = `monitor:${m.id}`;
-          opt.textContent = `${m.name} (${m.width}x${m.height})`;
-          sel.appendChild(opt);
-        });
-
-        (data.windows || []).slice(0, 20).forEach((w) => {
-          const opt = document.createElement('option');
-          opt.value = `window:${w.id}`;
-          opt.textContent = `Window: ${w.title.slice(0, 42)}`;
-          sel.appendChild(opt);
-        });
-
-        sel.value = currentVal;
-        if (sel.value !== currentVal) sel.value = 'primary_monitor';
+        (data.monitors || []).forEach((m) => add(`monitor:${m.id}`, `${m.name} (${m.width}x${m.height})`));
+        windowOptions(data.windows || []).forEach((w) => add(w.value, w.text));
+        selectOrKeep(sel, currentVal, targetName(currentTarget));
       });
 
       // Populate per-app Comms track & Excluded app dropdowns from running processes.
@@ -306,26 +342,12 @@
       appNames.sort((a, b) => a.localeCompare(b));
 
       const populateAppSelect = (el, noneLabel, savedVal) => {
-        if (!el) return;
+        const saved = (savedVal || '').trim();
         el.innerHTML = '';
-        const noneOpt = document.createElement('option');
-        noneOpt.value = '';
-        noneOpt.textContent = noneLabel;
-        el.appendChild(noneOpt);
-        const cur = (savedVal || '').trim();
-        if (cur && !seenApps.has(cur.toLowerCase())) {
-          const savedOpt = document.createElement('option');
-          savedOpt.value = cur;
-          savedOpt.textContent = `${cur} (not running)`;
-          el.appendChild(savedOpt);
-        }
-        appNames.forEach((name) => {
-          const opt = document.createElement('option');
-          opt.value = name;
-          opt.textContent = name;
-          el.appendChild(opt);
-        });
-        el.value = cur;
+        el.add(new Option(noneLabel, ''));
+        appNames.forEach((name) => el.add(new Option(name, name)));
+        const running = appNames.find((name) => name.toLowerCase() === saved.toLowerCase());
+        selectOrKeep(el, running || saved, `${saved} (not running)`);
       };
       const audioCfg = (state.config && state.config.audio) || {};
       populateAppSelect($('cfg-comms-app'), 'None (Off)', audioCfg.comms_app_hint);
@@ -343,17 +365,7 @@
         return;
       }
       if (res.region) {
-        if (state.config) {
-          state.config.capture_target = {
-            mode: 'region',
-            monitor_id: res.region.monitor_id,
-            x: res.region.x,
-            y: res.region.y,
-            width: res.region.width,
-            height: res.region.height
-          };
-        }
-        await loadTargets();
+        await loadSettingsAndProbe();
         showToast(`Capture region set to ${res.region.width}x${res.region.height}.`);
         pollLiveStatus();
       }
@@ -365,8 +377,8 @@
   if ($('cfg-select-region-btn')) $('cfg-select-region-btn').addEventListener('click', pickScreenRegion);
 
   $('capture-target-select').addEventListener('change', (e) => {
-    $('cfg-target').value = e.target.value;
-    saveConfig();
+    selectOrKeep($('cfg-target'), e.target.value, e.target.selectedOptions[0].textContent);
+    saveConfig('cfg-target');
   });
 
   $('record-toggle-btn').addEventListener('click', async () => {
@@ -392,11 +404,7 @@
     const btn = $('save-replay-btn');
     btn.disabled = true;
     try {
-      const res = await apiFetch('/api/replay/save', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({})
-      });
+      const res = await postJson('/api/replay/save');
       const fname = res.data && res.data.file_name ? res.data.file_name : 'replay clip';
       showToast(`Saved ${fname}.`);
       await loadLibrary();
@@ -415,7 +423,16 @@
     try {
       const data = await apiFetch('/api/clips');
       state.clips = data.clips || [];
-      $('storage-usage').textContent = `${formatBytes(data.total_bytes || 0)} / ${data.retention_max_gb || 50} GB`;
+      const used = data.total_bytes || 0;
+      const budget = (data.retention_max_gb || 50) * 1024 ** 3;
+      const low = data.free_bytes != null && data.free_bytes < 5 * 1024 ** 3;
+      const usage = $('storage-usage');
+      usage.textContent = `${used ? formatBytes(used) : '0 MB'} / ${data.retention_max_gb || 50} GB`
+        + (low ? ` · ${formatBytes(data.free_bytes)} free on disk` : '');
+      usage.classList.toggle('is-over', low || used > budget);
+      usage.title = used > budget
+        ? 'The library is over its budget. Delete clips you no longer need.'
+        : 'Library size and budget. Nothing is deleted automatically.';
       renderLibrary();
     } catch (err) {
       showToast(`Failed to load library: ${err.message}`, true);
@@ -457,18 +474,29 @@
     for (const clip of filtered) {
       const btn = document.createElement('button');
       btn.className = 'clip-item';
-      const durText = clip.duration_ms > 0 ? formatTime(clip.duration_ms / 1000, false) : '00:00';
-      const meta = `${clip.height}p${clip.fps} · ${formatBytes(clip.size_bytes)}`;
+      const isGif = /\.gif$/i.test(clip.file_name);
+      const durText = isGif ? 'GIF' : formatTime(clip.duration_ms / 1000, false);
+      const meta = isGif
+        ? formatBytes(clip.size_bytes)
+        : `${clip.height}p${clip.fps} · ${formatBytes(clip.size_bytes)}`;
 
       const thumb = document.createElement('div');
       thumb.className = 'clip-thumb';
 
-      const vid = document.createElement('video');
-      vid.preload = 'metadata';
-      vid.muted = true;
-      vid.dataset.src = mediaUrl(clip.file_name);
-      thumb.appendChild(vid);
-      state.thumbObserver.observe(vid);
+      if (isGif) {
+        const img = document.createElement('img');
+        img.loading = 'lazy';
+        img.alt = '';
+        img.src = mediaUrl(clip.file_name);
+        thumb.appendChild(img);
+      } else {
+        const vid = document.createElement('video');
+        vid.preload = 'metadata';
+        vid.muted = true;
+        vid.dataset.src = mediaUrl(clip.file_name);
+        thumb.appendChild(vid);
+        state.thumbObserver.observe(vid);
+      }
 
       const durBadge = document.createElement('span');
       durBadge.className = 'clip-duration q-mono';
@@ -486,7 +514,9 @@
       btn.appendChild(thumb);
       btn.appendChild(title);
       btn.appendChild(metaEl);
-      btn.addEventListener('click', () => openClip(clip));
+      // The viewer plays video files. A GIF is ready to share as it is.
+      if (isGif) btn.title = 'Show in folder';
+      btn.addEventListener('click', () => (isGif ? revealFile(clip) : openClip(clip)));
       grid.appendChild(btn);
     }
   }
@@ -515,17 +545,6 @@
   // ======================================================
   // PRO MINIMAL VIDEO PLAYER
   // ======================================================
-  function buildRealTracksForClip(clip) {
-    const count = Math.max(0, Number(clip.audio_tracks || 1));
-    const currentPct = video.muted ? 0 : Math.round(video.volume * 100);
-    if (count === 0) return [];
-    const list = [{ id: 'mix', name: 'Playback', val: currentPct || 100, muted: video.muted, live: true }];
-    if (count >= 2) {
-      list.push({ id: 'mic', name: 'Mic Track', val: 100, muted: false, live: false });
-    }
-    return list;
-  }
-
   function openClip(clip) {
     // Pause & reset without emitting a spurious empty-src `error` before the new src binds.
     video.pause();
@@ -540,10 +559,10 @@
     state.trimIn = 0;
     state.trimOut = 1;
     state.speedIdx = 1;
-    state.tracks = buildRealTracksForClip(clip);
     $('speed-btn').textContent = '1.0x';
     $('viewer-filename').textContent = clip.file_name;
     $('viewer-specs').textContent = `${clip.width}x${clip.height} · ${clip.fps} fps · ${formatBytes(clip.size_bytes)}`;
+    $('viewer-specs').title = clip.audio_track_names.join(', ');
 
     video.src = mediaUrl(clip.file_name);
     video.load();
@@ -650,18 +669,7 @@
     $('vol-svg').innerHTML = muted
       ? '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><line x1="23" y1="9" x2="17" y2="15" /><line x1="17" y1="9" x2="23" y2="15" />'
       : '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /><path d="M19.07 4.93a10 10 0 0 1 0 14.14" />';
-    if (state.tracks.length > 0 && state.tracks[0].live) {
-      state.tracks[0].muted = muted;
-      state.tracks[0].val = pct;
-      const row = $('mixer-rows').firstElementChild;
-      if (row) {
-        row.classList.toggle('muted', muted);
-        const sl = row.querySelector('input[type="range"]');
-        const val = row.querySelector('.mixer-val');
-        if (sl && document.activeElement !== sl) sl.value = String(pct);
-        if (val) val.textContent = muted ? 'Mute' : `${pct}%`;
-      }
-    }
+    $('mixer-val').textContent = muted ? 'Muted' : `${pct}%`;
   }
 
   function toggleMute() {
@@ -785,12 +793,26 @@
     $('handle-in').style.left = `${inPct}%`;
     $('handle-out').style.left = `${outPct}%`;
 
-    const dur = Number.isFinite(video.duration) && video.duration > 0
-      ? video.duration
-      : (state.currentClip ? state.currentClip.duration_ms / 1000 : 0);
+    const dur = clipSecs();
     const s = state.trimIn * dur;
     const e = state.trimOut * dur;
     $('trim-label').innerHTML = `Trim ${formatTime(s, false)} to ${formatTime(e, false)} <strong>(${Math.max(0, e - s).toFixed(1)}s)</strong>`;
+    $('save-trim-btn').disabled = state.busyAction || !isTrimmed();
+  }
+
+  function clipSecs() {
+    if (Number.isFinite(video.duration) && video.duration > 0) return video.duration;
+    return state.currentClip ? state.currentClip.duration_ms / 1000 : 0;
+  }
+
+  const isTrimmed = () => state.trimIn > 0 || state.trimOut < 1;
+
+  // Keeps at least half a second between the handles, in clips of any length.
+  function setTrim(which, frac) {
+    const gap = Math.min(1, 0.5 / Math.max(clipSecs(), 0.5));
+    if (which === 'in') state.trimIn = Math.max(0, Math.min(frac, state.trimOut - gap));
+    else state.trimOut = Math.min(1, Math.max(frac, state.trimIn + gap));
+    updateTrimVisuals();
   }
 
   function fracFromPointer(e) {
@@ -816,14 +838,8 @@
   window.addEventListener('mousemove', (e) => {
     if (state.draggingHandle) {
       const f = fracFromPointer(e);
-      if (state.draggingHandle === 'in') {
-        state.trimIn = Math.min(f, state.trimOut - 0.01);
-        seekToFrac(state.trimIn);
-      } else {
-        state.trimOut = Math.max(f, state.trimIn + 0.01);
-        seekToFrac(state.trimOut);
-      }
-      updateTrimVisuals();
+      setTrim(state.draggingHandle, f);
+      seekToFrac(state.draggingHandle === 'in' ? state.trimIn : state.trimOut);
     } else if (state.draggingScrub) {
       seekToFrac(fracFromPointer(e));
     }
@@ -848,12 +864,9 @@
     if (!state.currentClip) return;
     const tMs = Math.round((video.currentTime || 0) * 1000);
     try {
-      const resp = await apiFetch('/api/markers', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ file_name: state.currentClip.file_name, t_ms: tMs, label: null })
-      });
-      state.currentClip.markers = resp.markers || [];
+      const clip = state.currentClip;
+      const resp = await postJson('/api/markers', { file_name: clip.file_name, t_ms: tMs, label: null });
+      clip.markers = resp.markers || [];
       renderMarkers();
       showToast(`Added bookmark at ${formatTime(tMs / 1000, true)}.`);
     } catch (err) {
@@ -865,17 +878,15 @@
   // Lossless Trim Save (disabled while in flight)
   $('save-trim-btn').addEventListener('click', async () => {
     if (!state.currentClip || state.busyAction) return;
-    const durMs = Math.round(((video.duration > 0 ? video.duration : state.currentClip.duration_ms / 1000) || 1) * 1000);
+    const durMs = Math.round(clipSecs() * 1000);
     const startMs = Math.round(state.trimIn * durMs);
     const endMs = Math.round(state.trimOut * durMs);
     const btn = $('save-trim-btn');
     state.busyAction = true;
     btn.disabled = true;
     try {
-      const res = await apiFetch('/api/trim', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ file_name: state.currentClip.file_name, start_ms: startMs, end_ms: endMs })
+      const res = await postJson('/api/trim', {
+        file_name: state.currentClip.file_name, start_ms: startMs, end_ms: endMs
       });
       showToast(`Saved lossless trim (${res.file_name}) in ${Math.round(res.elapsed_ms)} ms.`);
       loadLibrary();
@@ -883,7 +894,7 @@
       showToast(`Trim failed: ${err.message}`, true);
     } finally {
       state.busyAction = false;
-      btn.disabled = false;
+      updateTrimVisuals();
     }
   });
 
@@ -898,41 +909,50 @@
   async function runShare(target) {
     if (!state.currentClip || state.busyAction) return;
     closePopovers();
-    const durMs = Math.round(((video.duration > 0 ? video.duration : state.currentClip.duration_ms / 1000) || 0) * 1000);
-    const isTrimmed = state.trimIn > 0.005 || state.trimOut < 0.995;
-    const shareBtn = $('share-panel-btn');
+    const durMs = Math.round(clipSecs() * 1000);
+    const trimmed = isTrimmed();
     state.busyAction = true;
-    shareBtn.disabled = true;
-    showToast('Preparing clip...');
+    state.exporting = 'Preparing clip...';
+    $('share-panel-btn').disabled = true;
+    updateTrimVisuals();
+    showExportToast();
+    const progress = setInterval(async () => {
+      const st = await apiFetch('/api/export').catch(() => null);
+      if (!st || !st.active || !state.exporting || !st.percent) return;
+      state.exporting = `Preparing clip... ${st.percent}%`;
+      if (!$('toast').classList.contains('is-error')) showExportToast();
+    }, 400);
+    let done = null;
     try {
-      const res = await apiFetch('/api/share', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          file_name: state.currentClip.file_name,
-          target,
-          trim_start_ms: isTrimmed ? Math.round(state.trimIn * durMs) : null,
-          trim_end_ms: isTrimmed ? Math.round(state.trimOut * durMs) : null,
-          sdr_tonemap_for_web: $('sdr-tonemap-chk').checked
-        })
+      const res = await postJson('/api/share', {
+        file_name: state.currentClip.file_name,
+        target,
+        trim_start_ms: trimmed ? Math.round(state.trimIn * durMs) : null,
+        trim_end_ms: trimmed ? Math.round(state.trimOut * durMs) : null,
+        sdr_tonemap_for_web: $('sdr-tonemap-chk').checked
       });
-      showToast(res.summary || 'Ready.');
+      done = [res.summary || 'Ready.'];
       loadLibrary();
     } catch (err) {
-      showToast(`Share failed: ${err.message}`, true);
+      done = /cancel/i.test(err.message) ? ['Export cancelled.'] : [`Share failed: ${err.message}`, true];
     } finally {
+      clearInterval(progress);
+      state.exporting = null;
       state.busyAction = false;
-      shareBtn.disabled = false;
+      $('share-panel-btn').disabled = false;
+      updateTrimVisuals();
     }
+    showToast(...done);
   }
+  $('toast-cancel').addEventListener('click', () => {
+    postJson('/api/export/cancel').catch(() => {});
+  });
 
-  $('reveal-btn').addEventListener('click', async () => {
-    if (!state.currentClip) return;
-    await apiFetch('/api/reveal', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ file_name: state.currentClip.file_name })
-    }).catch(() => {});
+  function revealFile(clip) {
+    postJson('/api/reveal', { file_name: clip.file_name }).catch(() => {});
+  }
+  $('reveal-btn').addEventListener('click', () => {
+    if (state.currentClip) revealFile(state.currentClip);
   });
 
   // Confirmed Recycle Bin delete: await server DELETE cleanly and restore if error
@@ -953,66 +973,23 @@
     }
   });
 
-  // Audio Tracks Popover: updates nodes IN PLACE (never destroys active slider while dragging!)
+  // The player can only play the first track, which holds the full mix. The others are for editing.
   function renderMixer() {
+    const names = state.currentClip.audio_track_names;
+    $('mixer-track-count').textContent = names.length === 1 ? '1 track' : `${names.length} tracks`;
     const wrap = $('mixer-rows');
     wrap.innerHTML = '';
-    const count = state.tracks.length;
-    $('mixer-track-count').textContent = count === 1 ? '1 track' : `${count} tracks`;
-
-    if (count === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'setting-desc';
-      empty.textContent = 'No audio tracks in this recording.';
-      wrap.appendChild(empty);
-      return;
-    }
-
-    state.tracks.forEach((t) => {
+    if (names.length === 0) wrap.textContent = 'This recording has no sound.';
+    names.forEach((name, i) => {
       const row = document.createElement('div');
-      row.className = `mixer-row${t.muted ? ' muted' : ''}`;
-
-      const lbl = document.createElement('button');
-      lbl.className = 'mixer-label';
-      lbl.textContent = t.name;
-
-      const slider = document.createElement('input');
-      slider.type = 'range';
-      slider.min = '0';
-      slider.max = '100';
-      slider.value = t.muted ? '0' : String(t.val);
-      slider.className = 'q-slider';
-      slider.setAttribute('aria-label', `${t.name} volume`);
-      if (!t.live) slider.disabled = true;
-
-      const val = document.createElement('span');
-      val.className = 'mixer-val q-mono';
-      val.textContent = t.live ? (t.muted ? 'Mute' : `${t.val}%`) : 'ISO';
-
-      const syncRow = () => {
-        row.classList.toggle('muted', t.muted);
-        val.textContent = t.live ? (t.muted ? 'Mute' : `${t.val}%`) : 'ISO';
-      };
-
-      lbl.addEventListener('click', () => {
-        if (!t.live) return;
-        toggleMute();
-      });
-
-      slider.addEventListener('input', (e) => {
-        if (!t.live) return;
-        t.val = Number(e.target.value);
-        t.muted = t.val === 0;
-        if (t.val > 0) state.lastVol = t.val / 100;
-        video.volume = t.val / 100;
-        video.muted = t.muted;
-        syncRow();
-        syncVolumeUi();
-      });
-
-      row.appendChild(lbl);
-      row.appendChild(slider);
-      row.appendChild(val);
+      row.className = 'mixer-row';
+      const label = document.createElement('span');
+      label.className = 'mixer-label';
+      label.textContent = name;
+      const use = document.createElement('span');
+      use.className = 'mixer-val';
+      use.textContent = i === 0 ? 'Playing' : 'In the file';
+      row.append(label, use);
       wrap.appendChild(row);
     });
   }
@@ -1028,6 +1005,9 @@
     const ignored = ['Control', 'Shift', 'Alt', 'Meta'];
     if (ignored.includes(e.key)) return null;
     let key = e.key;
+    // Physical keys: Shift+1 types "!", and other layouts type other characters with Alt.
+    const typed = /^(?:Digit|Key)([0-9A-Z])$/.exec(e.code);
+    if (/^Digit/.test(e.code) || (typed && !/^[a-z]$/i.test(key))) key = typed[1];
     if (key === ' ') key = 'Space';
     else if (key.length === 1) key = key.toUpperCase();
     else if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(key)) key = key.toUpperCase();
@@ -1047,36 +1027,37 @@
     return parts.join('+');
   }
 
-  document.querySelectorAll('[data-hotkey-field]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      if (listeningHotkeyBtn === btn) {
-        listeningHotkeyBtn = null;
-        if (state.config && state.config.hotkeys) syncHotkeyButtons(state.config.hotkeys);
-        return;
-      }
-      listeningHotkeyBtn = btn;
+  // The current hotkeys pause while a new one is pressed. Otherwise pressing one would run it.
+  let hotkeyTimer = null;
+  function setHotkeyListening(btn) {
+    clearTimeout(hotkeyTimer);
+    listeningHotkeyBtn = btn;
+    if (state.config) syncHotkeyButtons(state.config.hotkeys);
+    if (btn) {
       btn.textContent = 'Press keys...';
-    });
+      hotkeyTimer = setTimeout(() => setHotkeyListening(null), 10000);
+    }
+    return postJson('/api/hotkeys/pause', { paused: Boolean(btn) }).catch(() => {});
+  }
+
+  document.querySelectorAll('[data-hotkey-field]').forEach((btn) => {
+    btn.addEventListener('click', () => setHotkeyListening(listeningHotkeyBtn === btn ? null : btn));
+    btn.addEventListener('blur', () => { if (listeningHotkeyBtn === btn) setHotkeyListening(null); });
   });
 
-  document.addEventListener('keydown', (e) => {
+  document.addEventListener('keydown', async (e) => {
     if (listeningHotkeyBtn) {
       e.preventDefault();
       e.stopPropagation();
+      const field = listeningHotkeyBtn.dataset.hotkeyField;
       if (e.key === 'Escape') {
-        listeningHotkeyBtn = null;
-        if (state.config && state.config.hotkeys) syncHotkeyButtons(state.config.hotkeys);
+        setHotkeyListening(null);
         return;
       }
       const combo = keyEventToCombo(e);
-      if (!combo) return;
-      const field = listeningHotkeyBtn.dataset.hotkeyField;
-      listeningHotkeyBtn = null;
-      if (state.config && state.config.hotkeys && field) {
-        state.config.hotkeys[field] = combo;
-        syncHotkeyButtons(state.config.hotkeys);
-        saveConfig();
-      }
+      if (!combo || !state.config) return;
+      await setHotkeyListening(null);
+      sendConfig({ hotkeys: { ...state.config.hotkeys, [field]: combo } });
       return;
     }
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
@@ -1084,16 +1065,18 @@
     if (e.ctrlKey || e.altKey || e.metaKey) return;
     if (state.view !== 'viewer') return;
 
+    if (!state.currentClip) return;
+    const frameSecs = () => 1 / (state.currentClip.fps || 60);
     const k = e.key.toLowerCase();
     if (k === ' ' || k === 'k') { e.preventDefault(); togglePlay(); }
     else if (k === 'j') { video.currentTime = Math.max(0, video.currentTime - 5); }
     else if (k === 'l') { video.currentTime = Math.min(video.duration || 0, video.currentTime + 5); }
     else if (e.key === 'ArrowLeft') { e.preventDefault(); video.currentTime = Math.max(0, video.currentTime - (e.shiftKey ? 1 : 5)); }
     else if (e.key === 'ArrowRight') { e.preventDefault(); video.currentTime = Math.min(video.duration || 0, video.currentTime + (e.shiftKey ? 1 : 5)); }
-    else if (k === ',') { video.pause(); video.currentTime = Math.max(0, video.currentTime - 1 / 60); }
-    else if (k === '.') { video.pause(); video.currentTime = Math.min(video.duration || 0, video.currentTime + 1 / 60); }
-    else if (k === 'i' && video.duration > 0) { state.trimIn = Math.min(video.currentTime / video.duration, state.trimOut - 0.01); updateTrimVisuals(); }
-    else if (k === 'o' && video.duration > 0) { state.trimOut = Math.max(video.currentTime / video.duration, state.trimIn + 0.01); updateTrimVisuals(); }
+    else if (k === ',') { video.pause(); video.currentTime = Math.max(0, video.currentTime - frameSecs()); }
+    else if (k === '.') { video.pause(); video.currentTime = Math.min(video.duration || 0, video.currentTime + frameSecs()); }
+    else if (k === 'i' && video.duration > 0) { setTrim('in', video.currentTime / video.duration); }
+    else if (k === 'o' && video.duration > 0) { setTrim('out', video.currentTime / video.duration); }
     else if (k === 'm' && e.shiftKey) { e.preventDefault(); toggleMute(); }
     else if (k === 'm') { addMarkerAtPlayhead(); }
     else if (k === 'y') { runShare('you_tube'); }
@@ -1116,35 +1099,48 @@
     return 'auto_safe';
   }
 
+  function showConfig(cfg) {
+    state.config = cfg;
+    $('cfg-codec').value = cfg.video_codec;
+    selectOrKeep($('cfg-fps'), String(cfg.fps), `${cfg.fps} fps`);
+    selectOrKeep($('cfg-bitrate'), String(cfg.video_bitrate_kbps), `${cfg.video_bitrate_kbps / 1000} Mbps`);
+    $('cfg-hdr').value = cfg.hdr_mode;
+    $('cfg-replay-enabled').checked = cfg.instant_replay_enabled;
+    selectOrKeep($('cfg-replay-secs'), String(cfg.replay_duration_secs), `${cfg.replay_duration_secs}s`);
+    $('cfg-hud').checked = cfg.show_hud_pill;
+    $('cfg-output-dir').value = cfg.output_dir || '';
+    selectOrKeep($('cfg-retention-gb'), String(cfg.retention_max_gb), `${cfg.retention_max_gb} GB`);
+    $('cfg-autostart').checked = cfg.launch_at_startup;
+    $('cfg-rnnoise').checked = cfg.audio.clean_mic_rnnoise;
+    $('cfg-mic-gate').checked = cfg.audio.mic_gate_enabled;
+    $('cfg-xlr').checked = cfg.audio.xlr_auto_center;
+    syncHotkeyButtons(cfg.hotkeys);
+
+    // Same sum as the recorder: video and up to 3 audio tracks, plus 5 seconds.
+    const kbps = (cfg.video_bitrate_kbps || 20000) + 3 * cfg.audio.bitrate_kbps;
+    const mb = Math.min(cfg.replay_max_ram_mb, Math.round(kbps * (cfg.replay_duration_secs + 5) / 8 / 1024));
+    $('replay-ram-desc').textContent =
+      `Recent seconds kept in memory. Uses up to about ${mb} MB of RAM${cfg.video_bitrate_kbps ? '' : ' at 1080p60'} in fast scenes, far less on a calm screen.`;
+  }
+
   async function loadSettingsAndProbe() {
     if (!api.baseUrl) return;
     try {
-      const cfg = await apiFetch('/api/config');
-      state.config = cfg;
-      $('cfg-codec').value = cfg.video_codec || 'h264';
-      $('cfg-fps').value = String(cfg.fps || 60);
-      $('cfg-bitrate').value = String(cfg.video_bitrate_kbps || 16000);
-      $('cfg-hdr').value = cfg.hdr_mode || 'tone_map_sdr';
-      $('cfg-replay-enabled').checked = Boolean(cfg.instant_replay_enabled);
-      $('cfg-replay-secs').value = String(cfg.replay_duration_secs || 120);
-      $('cfg-hud').checked = Boolean(cfg.show_hud_pill);
-      $('cfg-output-dir').value = cfg.output_dir || '';
-      $('cfg-retention-gb').value = String(cfg.retention_max_gb || 50);
-      $('cfg-autostart').checked = Boolean(cfg.launch_at_startup);
-      $('cfg-rnnoise').checked = Boolean(cfg.audio && cfg.audio.clean_mic_rnnoise);
-      $('rnnoise-quick-chk').checked = Boolean(cfg.audio && cfg.audio.clean_mic_rnnoise);
-      $('cfg-mic-gate').checked = Boolean(cfg.audio && cfg.audio.mic_gate_enabled);
-      $('cfg-xlr').checked = Boolean(cfg.audio && cfg.audio.xlr_auto_center);
-      if (cfg.hotkeys) syncHotkeyButtons(cfg.hotkeys);
-      const tVal = targetToSelectValue(cfg.capture_target);
-      $('capture-target-select').value = tVal;
-      $('cfg-target').value = tVal;
-    } catch (_) {}
+      showConfig(await apiFetch('/api/config'));
+    } catch (err) {
+      showToast(`Cannot load settings: ${err.message}`, true);
+      return;
+    }
 
     await loadTargets();
 
     try {
       const probe = await apiFetch('/api/probe');
+      $('pick-folder-btn').classList.toggle('hidden', probe.os !== 'windows');
+      ['cfg-comms-app', 'cfg-exclude-app'].forEach((id) => {
+        $(id).disabled = !probe.app_audio_supported;
+        $(id).title = probe.app_audio_supported ? '' : 'Needs Windows 11';
+      });
       const bt = $('bt-warning');
       if (probe.bluetooth_warning) {
         bt.textContent = probe.bluetooth_warning;
@@ -1171,7 +1167,8 @@
         micSel.appendChild(opt);
       });
       if (state.config && state.config.audio) {
-        micSel.value = micModeToSelectValue(state.config.audio.mic_mode);
+        const saved = micModeToSelectValue(state.config.audio.mic_mode);
+        selectOrKeep(micSel, saved, 'Saved microphone (not connected)');
       }
 
       const list = $('hardware-list');
@@ -1199,57 +1196,59 @@
     } catch (_) {}
   }
 
-  async function saveConfig() {
-    if (!state.config || !api.baseUrl) return;
-    state.config.capture_target = selectValueToTarget($('cfg-target').value);
-    $('capture-target-select').value = $('cfg-target').value;
-    state.config.video_codec = $('cfg-codec').value;
-    state.config.fps = Number($('cfg-fps').value);
-    state.config.video_bitrate_kbps = Number($('cfg-bitrate').value);
-    state.config.hdr_mode = $('cfg-hdr').value;
-    state.config.instant_replay_enabled = $('cfg-replay-enabled').checked;
-    state.config.replay_duration_secs = Number($('cfg-replay-secs').value);
-    state.config.show_hud_pill = $('cfg-hud').checked;
-    const outDir = $('cfg-output-dir').value.trim();
-    state.config.output_dir = outDir ? outDir : null;
-    state.config.retention_max_gb = Number($('cfg-retention-gb').value);
-    state.config.launch_at_startup = $('cfg-autostart').checked;
-    if (state.config.audio) {
-      state.config.audio.mic_mode = selectValueToMicMode($('cfg-mic-mode').value);
-      state.config.audio.clean_mic_rnnoise = $('cfg-rnnoise').checked;
-      state.config.audio.mic_gate_enabled = $('cfg-mic-gate').checked;
-      state.config.audio.xlr_auto_center = $('cfg-xlr').checked;
-      const commsVal = $('cfg-comms-app') ? $('cfg-comms-app').value.trim() : '';
-      const exclVal = $('cfg-exclude-app') ? $('cfg-exclude-app').value.trim() : '';
-      state.config.audio.comms_app_hint = commsVal ? commsVal : null;
-      state.config.audio.excluded_app_hint = exclVal ? exclVal : null;
-    }
-    try {
-      await apiFetch('/api/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(state.config)
-      });
-      showToast('Settings applied.');
-      pollLiveStatus();
-      loadLibrary();
-    } catch (err) {
-      showToast(`Save failed: ${err.message}`, true);
-    }
+  // What each settings control changes. Only that is sent, on top of the newest settings.
+  const CONTROLS = {
+    'cfg-target': (el) => ({ capture_target: selectValueToTarget(el.value) }),
+    'cfg-codec': (el) => ({ video_codec: el.value }),
+    'cfg-fps': (el) => ({ fps: Number(el.value) }),
+    'cfg-bitrate': (el) => ({ video_bitrate_kbps: Number(el.value) }),
+    'cfg-hdr': (el) => ({ hdr_mode: el.value }),
+    'cfg-replay-enabled': (el) => ({ instant_replay_enabled: el.checked }),
+    'cfg-replay-secs': (el) => ({ replay_duration_secs: Number(el.value) }),
+    'cfg-hud': (el) => ({ show_hud_pill: el.checked }),
+    'cfg-output-dir': (el) => ({ output_dir: el.value.trim() || null }),
+    'cfg-retention-gb': (el) => ({ retention_max_gb: Number(el.value) }),
+    'cfg-autostart': (el) => ({ launch_at_startup: el.checked }),
+    'cfg-mic-mode': (el) => ({ audio: { mic_mode: selectValueToMicMode(el.value) } }),
+    'cfg-comms-app': (el) => ({ audio: { comms_app_hint: el.value || null } }),
+    'cfg-exclude-app': (el) => ({ audio: { excluded_app_hint: el.value || null } }),
+    'cfg-rnnoise': (el) => ({ audio: { clean_mic_rnnoise: el.checked } }),
+    'cfg-mic-gate': (el) => ({ audio: { mic_gate_enabled: el.checked } }),
+    'cfg-xlr': (el) => ({ audio: { xlr_auto_center: el.checked } })
+  };
+  // Changing any other control starts the capture again, with an empty replay buffer.
+  const KEEPS_BUFFER = ['cfg-hud', 'cfg-output-dir', 'cfg-retention-gb', 'cfg-autostart', 'cfg-replay-enabled'];
+
+  function saveConfig(id) {
+    const wasArmed = state.liveStatus && state.liveStatus.state === 'buffering';
+    return sendConfig(CONTROLS[id]($(id)), wasArmed && !KEEPS_BUFFER.includes(id));
   }
 
-  [
-    'cfg-target', 'cfg-codec', 'cfg-fps', 'cfg-bitrate', 'cfg-hdr',
-    'cfg-replay-enabled', 'cfg-replay-secs', 'cfg-hud', 'cfg-mic-mode',
-    'cfg-comms-app', 'cfg-exclude-app',
-    'cfg-rnnoise', 'cfg-mic-gate', 'cfg-xlr', 'cfg-output-dir',
-    'cfg-retention-gb', 'cfg-autostart'
-  ].forEach((id) => {
-    if ($(id)) $(id).addEventListener('change', saveConfig);
-  });
-  $('rnnoise-quick-chk').addEventListener('change', (e) => {
-    $('cfg-rnnoise').checked = e.target.checked;
-    saveConfig();
+  async function sendConfig(change, restartsReplay = false) {
+    if (!state.config || !api.baseUrl) return;
+    try {
+      const cfg = await apiFetch('/api/config');
+      const next = { ...cfg, ...change, audio: { ...cfg.audio, ...change.audio } };
+      showConfig(await postJson('/api/config', next));
+      showToast(restartsReplay ? 'Settings applied. The replay buffer starts again.' : 'Settings applied.');
+    } catch (err) {
+      showConfig(state.config);
+      showToast(`Not saved: ${err.message}`, true);
+    }
+    loadTargets();
+    pollLiveStatus();
+    loadLibrary();
+  }
+
+  Object.keys(CONTROLS).forEach((id) => $(id).addEventListener('change', () => saveConfig(id)));
+
+  $('pick-folder-btn').addEventListener('click', async () => {
+    try {
+      const res = await postJson('/api/folder/pick');
+      if (res.path) sendConfig({ output_dir: res.path });
+    } catch (err) {
+      showToast(err.message, true);
+    }
   });
 
   // In-app SHA-256 verified GitHub Releases auto-updater
@@ -1262,7 +1261,7 @@
       desc.textContent = 'Checking GitHub Releases...';
       try {
         const res = await apiFetch('/api/update/check');
-        $('update-version-label').textContent = `Qlen v${res.current_version || '0.1.0'}`;
+        $('update-version-label').textContent = `Qlen v${res.current_version}`;
         if (res.error) {
           desc.textContent = `Update check unavailable: ${res.error}`;
           applyUpdateBtn.classList.add('hidden');
@@ -1382,5 +1381,6 @@
   loadSettingsAndProbe();
   loadShortcutState();
   pollLiveStatus();
-  setInterval(pollLiveStatus, 1000);
+  // No polling while the window is minimized.
+  setInterval(() => { if (!document.hidden) pollLiveStatus(); }, 1000);
 })();

@@ -3,9 +3,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use crate::codec::{AudioCodec, AudioTrackConfig, ColorSpace, VideoCodec, VideoTrackConfig};
+use crate::codec::{AudioCodec, AudioTrackConfig, VideoCodec, VideoTrackConfig};
 use crate::error::{CoreError, CoreResult};
-use crate::mp4::{build_audio_sample_entry, build_colr_box, split_annex_b_nals};
+use crate::mp4::{build_audio_sample_entry, build_video_sample_entry, split_annex_b_nals};
 use crate::packet::{BitstreamFormat, EncodedPacket, MediaKind};
 
 const TIMESCALE: u32 = 90_000;
@@ -930,7 +930,7 @@ fn build_fmp4_video_trak(cfg: &VideoTrackConfig) -> Vec<u8> {
     hdlr.extend_from_slice(&[0u8; 12]);
     hdlr.extend_from_slice(b"Qlen Video\0");
 
-    let entry = build_sample_entry(cfg);
+    let entry = build_video_sample_entry(cfg);
     let mut stsd_p = Vec::with_capacity(4 + entry.len());
     stsd_p.extend_from_slice(&1u32.to_be_bytes());
     stsd_p.extend_from_slice(&entry);
@@ -1017,117 +1017,6 @@ fn build_fmp4_audio_trak(mp4_track_id: u32, acfg: &AudioTrackConfig) -> Vec<u8> 
     trak_p.extend_from_slice(&wrap_full_box(b"tkhd", 1, 3, &tkhd));
     trak_p.extend_from_slice(&wrap_box(b"mdia", &mdia_p));
     wrap_box(b"trak", &trak_p)
-}
-
-fn build_sample_entry(cfg: &VideoTrackConfig) -> Vec<u8> {
-    let mut p = Vec::with_capacity(96);
-    p.extend_from_slice(&[0u8; 6]);
-    p.extend_from_slice(&1u16.to_be_bytes());
-    p.extend_from_slice(&[0u8; 16]);
-    p.extend_from_slice(&(cfg.width as u16).to_be_bytes());
-    p.extend_from_slice(&(cfg.height as u16).to_be_bytes());
-    p.extend_from_slice(&0x0048_0000u32.to_be_bytes());
-    p.extend_from_slice(&0x0048_0000u32.to_be_bytes());
-    p.extend_from_slice(&0u32.to_be_bytes());
-    p.extend_from_slice(&1u16.to_be_bytes());
-    p.extend_from_slice(&[0u8; 32]);
-    p.extend_from_slice(&0x0018u16.to_be_bytes());
-    p.extend_from_slice(&0xFFFFu16.to_be_bytes());
-
-    match cfg.codec {
-        VideoCodec::H264 => {
-            let mut avcc = Vec::new();
-            let (profile, compat, level) = cfg
-                .sps
-                .first()
-                .filter(|s| s.len() >= 4)
-                .map(|s| (s[1], s[2], s[3]))
-                .unwrap_or((100, 0, 41));
-            avcc.extend_from_slice(&[
-                1,
-                profile,
-                compat,
-                level,
-                0xFF,
-                0xE0 | (cfg.sps.len().min(31) as u8),
-            ]);
-            for sps in cfg.sps.iter().take(31) {
-                avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
-                avcc.extend_from_slice(sps);
-            }
-            avcc.push(cfg.pps.len().min(255) as u8);
-            for pps in cfg.pps.iter().take(255) {
-                avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
-                avcc.extend_from_slice(pps);
-            }
-            p.extend_from_slice(&wrap_box(b"avcC", &avcc));
-            p.extend_from_slice(&build_colr_box(cfg.color_space));
-            wrap_box(b"avc1", &p)
-        }
-        VideoCodec::Hevc => {
-            let is_10bit = cfg.color_space == ColorSpace::Hdr10PqRec2020;
-            let profile_idc: u8 = if is_10bit { 0x02 } else { 0x01 };
-            let bit_depth_byte: u8 = if is_10bit { 0xFA } else { 0xF8 };
-            let mut hvcc = vec![
-                1,
-                profile_idc,
-                0x60,
-                0x00,
-                0x00,
-                0x00,
-                0x90,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                120,
-                0xF0,
-                0x00,
-                0xFC,
-                0xFD,
-                bit_depth_byte,
-                bit_depth_byte,
-                0x00,
-                0x00,
-                0x0F,
-            ];
-            let arrays = [
-                !cfg.vps.is_empty(),
-                !cfg.sps.is_empty(),
-                !cfg.pps.is_empty(),
-            ]
-            .into_iter()
-            .filter(|&b| b)
-            .count() as u8;
-            hvcc.push(arrays);
-            for (nal_type, list) in [(32u8, &cfg.vps), (33u8, &cfg.sps), (34u8, &cfg.pps)] {
-                if list.is_empty() {
-                    continue;
-                }
-                hvcc.push(0x80 | nal_type);
-                hvcc.extend_from_slice(&(list.len() as u16).to_be_bytes());
-                for nal in list {
-                    hvcc.extend_from_slice(&(nal.len() as u16).to_be_bytes());
-                    hvcc.extend_from_slice(nal);
-                }
-            }
-            p.extend_from_slice(&wrap_box(b"hvcC", &hvcc));
-            p.extend_from_slice(&build_colr_box(cfg.color_space));
-            wrap_box(b"hvc1", &p)
-        }
-        VideoCodec::Av1 => {
-            let default_av1c = if cfg.color_space == ColorSpace::Hdr10PqRec2020 {
-                vec![0x81, 0x08, 0x4C, 0x00]
-            } else {
-                vec![0x81, 0x08, 0x0C, 0x00]
-            };
-            let av1c = cfg.av1_config.clone().unwrap_or(default_av1c);
-            p.extend_from_slice(&wrap_box(b"av1C", &av1c));
-            p.extend_from_slice(&build_colr_box(cfg.color_space));
-            wrap_box(b"av01", &p)
-        }
-    }
 }
 
 fn build_moof_multitrack(

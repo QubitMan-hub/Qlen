@@ -4,6 +4,8 @@ pub mod trim;
 #[cfg(target_os = "windows")]
 pub mod win_transcode;
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -11,7 +13,7 @@ pub use share::{
     copy_file_to_clipboard, copy_text_to_clipboard, execute_share, open_url,
     reveal_in_file_manager, ShareOutcome, ShareRequest, ShareTarget,
 };
-pub use trim::lossless_trim_mp4;
+pub use trim::{load_or_probe_sidecar, lossless_trim_mp4, probe_mp4, trim_clip, ClipInfo};
 
 #[derive(Debug, Error)]
 pub enum ExportError {
@@ -20,17 +22,56 @@ pub enum ExportError {
 
     #[error("export failed: {0}")]
     Failed(String),
+
+    #[error("Export cancelled")]
+    Cancelled,
 }
 
 pub type ExportResult<T> = Result<T, ExportError>;
 
-/// 1-click export target presets (Lesson #26: Lossless-first + Discord 10/50/500 MB + YouTube).
+/// Progress and cancel flag of a running export, shared between the export and the UI.
+#[derive(Debug, Default)]
+pub struct ExportJob {
+    percent: AtomicU32,
+    cancelled: AtomicBool,
+}
+
+impl ExportJob {
+    /// Clears the state left by the previous export.
+    pub fn reset(&self) {
+        self.percent.store(0, Ordering::Relaxed);
+        self.cancelled.store(false, Ordering::Relaxed);
+    }
+
+    pub fn percent(&self) -> u32 {
+        self.percent.load(Ordering::Relaxed)
+    }
+
+    pub fn set_progress(&self, done: f64, total: f64) {
+        if total > 0.0 {
+            let pct = (done / total * 100.0).clamp(0.0, 99.0) as u32;
+            self.percent.store(pct, Ordering::Relaxed);
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn check_cancelled(&self) -> ExportResult<()> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(ExportError::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+/// 1-click export target presets (Lesson #26: Lossless-first + Discord 10/50 MB + YouTube).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportPreset {
     Discord10Mb,
     Discord50Mb,
-    Discord500Mb,
     Original,
     YouTube,
 }
@@ -41,7 +82,6 @@ impl ExportPreset {
         match self {
             Self::Discord10Mb => Some(9_600_000),
             Self::Discord50Mb => Some(48_500_000),
-            Self::Discord500Mb => Some(490_000_000),
             Self::Original | Self::YouTube => None,
         }
     }
@@ -59,6 +99,9 @@ pub enum ExportPlan {
         target_height: Option<u32>,
     },
 }
+
+/// Below this total bitrate a video is no longer watchable.
+const MIN_TOTAL_KBPS: f64 = 250.0;
 
 /// Plans optimal lossless-first or target-size hardware transcode settings (Lesson #26).
 pub fn plan_export(
@@ -79,8 +122,17 @@ pub fn plan_export(
         return Ok(ExportPlan::LosslessStreamCopy);
     }
 
-    let usable_bits = (max_bytes as f64) * 8.0 * 0.975;
-    let total_kbps = (usable_bits / duration_secs / 1_000.0).max(200.0);
+    // Encoders overshoot a little, and a second pass costs more time than this costs quality.
+    let usable_bits = (max_bytes as f64) * 8.0 * 0.95;
+    let total_kbps = usable_bits / duration_secs / 1_000.0;
+    if total_kbps < MIN_TOTAL_KBPS {
+        let max_secs = usable_bits / MIN_TOTAL_KBPS / 1_000.0;
+        return Err(ExportError::Failed(format!(
+            "This clip is too long to fit {} MB. Trim it to under {} minutes first.",
+            max_bytes.div_ceil(5_000_000) * 5,
+            (max_secs / 60.0) as u32
+        )));
+    }
 
     let audio_bitrate_kbps: u32 = if total_kbps >= 1_500.0 {
         128
@@ -90,12 +142,12 @@ pub fn plan_export(
         64
     };
 
-    let video_bitrate_kbps = ((total_kbps as u32).saturating_sub(audio_bitrate_kbps)).max(150);
+    let video_bitrate_kbps = (total_kbps as u32).saturating_sub(audio_bitrate_kbps);
 
-    let target_height = if video_bitrate_kbps < 1_200 && source_height > 720 {
-        Some(720)
-    } else if video_bitrate_kbps < 500 && source_height > 480 {
+    let target_height = if video_bitrate_kbps < 700 && source_height > 480 {
         Some(480)
+    } else if video_bitrate_kbps < 2_500 && source_height > 720 {
+        Some(720)
     } else {
         None
     };
@@ -105,33 +157,6 @@ pub fn plan_export(
         audio_bitrate_kbps,
         target_height,
     })
-}
-
-/// Formats YouTube `0:00` chapter timestamps cleanly from sorted `(timestamp_secs, label)` entries.
-pub fn format_youtube_chapters(markers: &[(u64, String)]) -> String {
-    let mut lines = Vec::new();
-    let has_zero = markers.first().is_some_and(|(s, _)| *s == 0);
-    if !has_zero {
-        lines.push("0:00 Start".to_string());
-    }
-    for (secs, label) in markers {
-        let h = secs / 3600;
-        let m = (secs % 3600) / 60;
-        let s = secs % 60;
-        let ts = if h > 0 {
-            format!("{h}:{m:02}:{s:02}")
-        } else {
-            format!("{m}:{s:02}")
-        };
-        let clean_label = label.trim();
-        let text = if clean_label.is_empty() {
-            "Highlight"
-        } else {
-            clean_label
-        };
-        lines.push(format!("{ts} {text}"));
-    }
-    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -164,8 +189,21 @@ mod tests {
     }
 
     #[test]
-    fn formats_youtube_chapters_with_leading_zero_timestamp() {
-        let out = format_youtube_chapters(&[(42, "Clutch play".into()), (135, "Ending".into())]);
-        assert_eq!(out, "0:00 Start\n0:42 Clutch play\n2:15 Ending");
+    fn drops_to_480p_when_the_bitrate_is_too_low_for_720p() {
+        let plan = plan_export(ExportPreset::Discord10Mb, 300_000_000, 150.0, 1080).expect("plan");
+        assert!(matches!(
+            plan,
+            ExportPlan::HardwareTranscode {
+                target_height: Some(480),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn refuses_clips_that_cannot_fit_instead_of_overshooting() {
+        let err = plan_export(ExportPreset::Discord10Mb, 900_000_000, 1_800.0, 1080)
+            .expect_err("30 minutes cannot fit 10 MB");
+        assert!(err.to_string().contains("too long to fit 10 MB"), "{err}");
     }
 }

@@ -57,6 +57,7 @@ pub mod win {
         status_label: String,
         callback: Option<TrayCallback>,
         current_icon: Option<isize>,
+        hotkeys: qlen_core::HotkeyConfig,
     }
 
     static TRAY_SHARED: OnceLock<Mutex<TrayShared>> = OnceLock::new();
@@ -64,11 +65,17 @@ pub mod win {
         TRAY_SHARED.get_or_init(|| {
             Mutex::new(TrayShared {
                 visual: TrayVisualState::Armed,
-                status_label: "Qlen  ·  Replay Armed (2m)".to_string(),
+                status_label: "Qlen".to_string(),
                 callback: None,
                 current_icon: None,
+                hotkeys: Default::default(),
             })
         })
+    }
+
+    /// Hotkeys shown next to the menu items.
+    pub fn set_menu_hotkeys(hotkeys: qlen_core::HotkeyConfig) {
+        shared().lock().hotkeys = hotkeys;
     }
 
     pub struct NativeTray {
@@ -332,9 +339,9 @@ pub mod win {
     }
 
     fn show_context_menu(hwnd: HWND) {
-        let (visual, status_label) = {
+        let (visual, status_label, hotkeys) = {
             let s = shared().lock();
-            (s.visual, s.status_label.clone())
+            (s.visual, s.status_label.clone(), s.hotkeys.clone())
         };
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
@@ -346,16 +353,26 @@ pub mod win {
                 menu,
                 MF_STRING,
                 IDM_SAVE_REPLAY,
-                "Save Replay Clip\tAlt+F10",
+                &format!("Save Replay Clip\t{}", hotkeys.save_replay),
             );
-            let rec_text = if visual == TrayVisualState::Recording {
-                "Stop Recording\tAlt+F9"
+            let rec_verb = if visual == TrayVisualState::Recording {
+                "Stop"
             } else {
-                "Start Recording\tAlt+F9"
+                "Start"
             };
-            append_item(menu, MF_STRING, IDM_TOGGLE_RECORD, rec_text);
+            append_item(
+                menu,
+                MF_STRING,
+                IDM_TOGGLE_RECORD,
+                &format!("{rec_verb} Recording\t{}", hotkeys.toggle_record),
+            );
             if visual == TrayVisualState::Recording {
-                append_item(menu, MF_STRING, IDM_DROP_BOOKMARK, "Drop Bookmark\tAlt+M");
+                append_item(
+                    menu,
+                    MF_STRING,
+                    IDM_DROP_BOOKMARK,
+                    &format!("Drop Bookmark\t{}", hotkeys.add_bookmark),
+                );
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             append_item(menu, MF_STRING, IDM_OPEN_LIBRARY, "Open Library");

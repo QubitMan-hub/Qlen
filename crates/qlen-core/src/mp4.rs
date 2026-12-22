@@ -576,11 +576,7 @@ fn build_video_trak(
 
 fn build_video_stbl(cfg: &VideoTrackConfig, samples: &[PreparedSample]) -> CoreResult<Vec<u8>> {
     let mut stbl_p = Vec::new();
-    let sample_entry = match cfg.codec {
-        VideoCodec::H264 => build_avc1_entry(cfg),
-        VideoCodec::Hevc => build_hvc1_entry(cfg),
-        VideoCodec::Av1 => build_av01_entry(cfg),
-    };
+    let sample_entry = build_video_sample_entry(cfg);
     let mut stsd_p = Vec::with_capacity(4 + sample_entry.len());
     stsd_p.extend_from_slice(&1u32.to_be_bytes());
     stsd_p.extend_from_slice(&sample_entry);
@@ -596,6 +592,15 @@ fn build_video_stbl(cfg: &VideoTrackConfig, samples: &[PreparedSample]) -> CoreR
     stbl_p.extend_from_slice(&build_co64(samples));
 
     Ok(wrap_box(b"stbl", &stbl_p))
+}
+
+/// Builds the codec sample entry shared by the fast-start and fragmented writers.
+pub(crate) fn build_video_sample_entry(cfg: &VideoTrackConfig) -> Vec<u8> {
+    match cfg.codec {
+        VideoCodec::H264 => build_avc1_entry(cfg),
+        VideoCodec::Hevc => build_hvc1_entry(cfg),
+        VideoCodec::Av1 => build_av01_entry(cfg),
+    }
 }
 
 fn build_visual_sample_entry_header(width: u32, height: u32) -> Vec<u8> {
@@ -616,7 +621,7 @@ fn build_visual_sample_entry_header(width: u32, height: u32) -> Vec<u8> {
 }
 
 /// Builds an ISO BMFF `colr` (`nclx`) color signaling box for SDR Rec.709 or HDR10 PQ BT.2020.
-pub(crate) fn build_colr_box(color_space: ColorSpace) -> Vec<u8> {
+fn build_colr_box(color_space: ColorSpace) -> Vec<u8> {
     let (primaries, transfer, matrix) = match color_space {
         ColorSpace::Hdr10PqRec2020 => (9u16, 16u16, 9u16), // BT.2020, SMPTE ST 2084 PQ, BT.2020nc
         ColorSpace::SdrRec709 | ColorSpace::ScRgbLinear => (1u16, 1u16, 1u16), // Rec.709
@@ -659,6 +664,21 @@ fn build_avc1_entry(cfg: &VideoTrackConfig) -> Vec<u8> {
     wrap_box(b"avc1", &p)
 }
 
+/// Copies the 12-byte general profile, tier and level block out of an HEVC SPS NAL unit, so the
+/// `hvcC` header states what the encoder really produced (1440p and 4K need a level above 4.0).
+fn hevc_profile_tier_level(sps: &[u8]) -> Option<[u8; 12]> {
+    // Drop emulation prevention bytes (00 00 03) in the part that is read.
+    let mut rbsp = Vec::with_capacity(24);
+    for &b in sps.iter().take(32) {
+        if b == 3 && rbsp.ends_with(&[0, 0]) {
+            continue;
+        }
+        rbsp.push(b);
+    }
+    // 2-byte NAL header, then 1 byte with vps id, sub-layer count and nesting flag.
+    rbsp.get(3..15)?.try_into().ok()
+}
+
 fn build_hvc1_entry(cfg: &VideoTrackConfig) -> Vec<u8> {
     let mut p = build_visual_sample_entry_header(cfg.width, cfg.height);
     let is_10bit = cfg.color_space == ColorSpace::Hdr10PqRec2020;
@@ -688,6 +708,10 @@ fn build_hvc1_entry(cfg: &VideoTrackConfig) -> Vec<u8> {
         0x00, // avgFrameRate
         0x0F, // constantFrameRate/numTemporalLayers/temporalIdNested/lengthSizeMinusOne=3
     ];
+
+    if let Some(ptl) = cfg.sps.first().and_then(|s| hevc_profile_tier_level(s)) {
+        hvcc[1..13].copy_from_slice(&ptl);
+    }
 
     let mut num_arrays = 0u8;
     if !cfg.vps.is_empty() {
@@ -1048,6 +1072,20 @@ mod tests {
     use super::*;
     use crate::ring::EncodedPacketRing;
     use bytes::Bytes;
+
+    #[test]
+    fn hevc_header_states_the_profile_and_level_of_the_stream() {
+        // Main 10, level 5.1, with an emulation prevention byte inside the zeros.
+        let sps = [
+            0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x03, 0x00, 0x99, 0xA0,
+        ];
+        assert_eq!(
+            hevc_profile_tier_level(&sps),
+            Some([0x02, 0x20, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x99])
+        );
+        assert_eq!(hevc_profile_tier_level(&sps[..8]), None);
+    }
 
     #[test]
     fn muxes_fast_start_mp4_from_ram_ring_with_sps_pps_and_audio() {

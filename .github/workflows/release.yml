@@ -18,6 +18,23 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    name: Tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          V="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "v$V" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match version $V in Cargo.toml"
+            exit 1
+          fi
+
   build-windows:
     name: Package Windows (Portable Qlen.exe)
     runs-on: windows-latest
@@ -157,7 +174,7 @@ jobs:
 
   publish:
     name: Generate SHA256SUMS & Publish Release
-    needs: [build-windows, build-macos, build-linux]
+    needs: [ci, version, build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

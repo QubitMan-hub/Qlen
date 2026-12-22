@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
@@ -94,7 +93,8 @@ impl Default for StateMachine {
 /// (ZergVOD Lesson #4).
 #[derive(Debug, Default)]
 pub struct ActiveSessionRegistry {
-    active_dirs: Mutex<HashSet<PathBuf>>,
+    /// One entry per session: the last one may still be closing its file when the next starts.
+    active_dirs: Mutex<Vec<PathBuf>>,
 }
 
 impl ActiveSessionRegistry {
@@ -104,7 +104,7 @@ impl ActiveSessionRegistry {
 
     pub fn register(&self, dir: impl Into<PathBuf>) -> ActiveSessionGuard<'_> {
         let path = dir.into();
-        self.active_dirs.lock().insert(path.clone());
+        self.active_dirs.lock().push(path.clone());
         ActiveSessionGuard {
             registry: self,
             path,
@@ -112,7 +112,7 @@ impl ActiveSessionRegistry {
     }
 
     pub fn is_active(&self, dir: &Path) -> bool {
-        self.active_dirs.lock().contains(dir)
+        self.active_dirs.lock().iter().any(|d| d == dir)
     }
 
     pub fn active_count(&self) -> usize {
@@ -129,7 +129,10 @@ pub struct ActiveSessionGuard<'a> {
 
 impl Drop for ActiveSessionGuard<'_> {
     fn drop(&mut self) {
-        self.registry.active_dirs.lock().remove(&self.path);
+        let mut dirs = self.registry.active_dirs.lock();
+        if let Some(at) = dirs.iter().position(|d| *d == self.path) {
+            dirs.swap_remove(at);
+        }
     }
 }
 

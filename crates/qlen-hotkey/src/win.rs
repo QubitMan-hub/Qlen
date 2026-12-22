@@ -47,7 +47,7 @@ pub struct WinHotkeyService {
     thread_id: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
-    dispatcher: Option<JoinHandle<()>>,
+    conflicts: Vec<HotkeyAction>,
 }
 
 impl WinHotkeyService {
@@ -58,9 +58,11 @@ impl WinHotkeyService {
         let thread_id = Arc::new(AtomicU32::new(0));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (action_tx, action_rx) = mpsc::sync_channel::<HotkeyAction>(32);
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Vec<HotkeyAction>>(1);
 
-        let dispatcher = thread::Builder::new()
+        // Ends by itself when the hotkey thread is gone. Not joined, because an action such as
+        // finishing a recording may still run while new hotkeys are being set up.
+        thread::Builder::new()
             .name("qlen-hotkey-dispatch".into())
             .spawn(move || {
                 while let Ok(action) = action_rx.recv() {
@@ -80,14 +82,21 @@ impl WinHotkeyService {
             .map_err(|_| crate::HotkeyError::Conflict)?;
 
         // Wait until the message queue and thread_id exist so immediate `stop()` never deadlocks.
-        let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(2));
+        let conflicts = ready_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap_or_default();
 
         Ok(Self {
             thread_id,
             stop_flag,
             worker: Some(worker),
-            dispatcher: Some(dispatcher),
+            conflicts,
         })
+    }
+
+    /// Actions whose main hotkey another app already uses. Both apps then react to it.
+    pub fn conflicts(&self) -> &[HotkeyAction] {
+        &self.conflicts
     }
 
     pub fn stop(&mut self) {
@@ -100,9 +109,6 @@ impl WinHotkeyService {
         }
         if let Some(h) = self.worker.take() {
             let _ = h.join();
-        }
-        if let Some(d) = self.dispatcher.take() {
-            let _ = d.join();
         }
     }
 }
@@ -118,7 +124,7 @@ fn hotkey_thread_main(
     action_tx: mpsc::SyncSender<HotkeyAction>,
     thread_id: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
-    ready_tx: mpsc::SyncSender<()>,
+    ready_tx: mpsc::SyncSender<Vec<HotkeyAction>>,
 ) {
     let tid = unsafe { GetCurrentThreadId() };
     thread_id.store(tid, Ordering::SeqCst);
@@ -131,6 +137,7 @@ fn hotkey_thread_main(
 
     let mut id_to_action: HashMap<i32, HotkeyAction> = HashMap::new();
     let mut fallback_entries: Vec<FallbackEntry> = Vec::new();
+    let mut conflicts: Vec<HotkeyAction> = Vec::new();
     let mut next_id: i32 = 1;
 
     for reg in &plan {
@@ -160,6 +167,9 @@ fn hotkey_thread_main(
                     error = %err,
                     "RegisterHotKey conflicted (e.g. ShadowPlay owns binding); enabling read-only LL observer"
                 );
+                if reg.is_primary {
+                    conflicts.push(reg.action);
+                }
                 fallback_entries.push(FallbackEntry {
                     vk,
                     modifiers: reg.combo.modifiers,
@@ -190,7 +200,7 @@ fn hotkey_thread_main(
         None
     };
 
-    let _ = ready_tx.send(());
+    let _ = ready_tx.send(conflicts);
 
     let mut msg = MSG::default();
     while !stop_flag.load(Ordering::Relaxed) {
