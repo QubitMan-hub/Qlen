@@ -375,6 +375,19 @@ button {
   background: var(--qlen-bg-surface);
 }
 
+/* Fullscreen: the video gets the whole screen, the bars lie over it. */
+.viewer-view:fullscreen .stage { position: absolute; inset: 0; }
+.viewer-view:fullscreen .timeline-bar { margin-top: auto; }
+.viewer-view:fullscreen > :not(.stage, .toast) {
+  position: relative;
+  z-index: 1;
+  background: rgba(11, 12, 16, 0.88);
+  transition: opacity var(--qlen-dur-fast) var(--qlen-ease-out);
+}
+.viewer-view.is-idle > :not(.stage, .toast),
+.viewer-view.is-idle .stage .play-overlay { opacity: 0; }
+.viewer-view.is-idle .stage { cursor: none; }
+
 .viewer-header {
   height: 42px;
   flex-shrink: 0;

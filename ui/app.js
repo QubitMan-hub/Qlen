@@ -162,6 +162,7 @@
       $(`view-${v}`).classList.toggle('hidden', v !== view);
       $(`nav-${v}`).classList.toggle('active', v === view);
     });
+    if (view !== 'viewer' && document.fullscreenElement) document.exitFullscreen();
     if (view !== 'viewer' && !video.paused) {
       video.pause();
       syncPlayIcons();
@@ -737,7 +738,25 @@
 
   document.addEventListener('fullscreenchange', () => {
     if (window.ipc) window.ipc.postMessage(document.fullscreenElement ? 'fullscreen' : 'window');
+    // Only what is inside the fullscreen element is visible.
+    (document.fullscreenElement || document.body).appendChild($('toast'));
   });
+
+  // In fullscreen the controls leave when the mouse rests while the clip plays.
+  let idleTimer = null;
+  function showControls(e) {
+    // The browser also sends a move when something changes under a resting mouse.
+    if (e.type === 'mousemove' && !e.movementX && !e.movementY) return;
+    const view = $('view-viewer');
+    view.classList.remove('is-idle');
+    clearTimeout(idleTimer);
+    if (!document.fullscreenElement) return;
+    idleTimer = setTimeout(() => {
+      if (!video.paused && !view.querySelector('.popover:not(.hidden)')) view.classList.add('is-idle');
+    }, 2000);
+  }
+  ['fullscreenchange', 'mousemove', 'click', 'keydown'].forEach((name) => document.addEventListener(name, showControls));
+  ['play', 'pause'].forEach((name) => video.addEventListener(name, showControls));
 
   $('play-btn').addEventListener('click', togglePlay);
   $('fs-btn').addEventListener('click', toggleFullscreen);

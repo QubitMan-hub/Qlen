@@ -77,7 +77,7 @@ All UI surfaces and native components MUST import or mirror `ui/tokens.css`. Nev
 - Spawns only when opened; terminates cleanly on close (`0 MB` idle UI RAM).
 - **Library view:** Clean 16:9 thumbnail grid with subtle duration pill (`0:42`) bottom-right, then title and quiet metadata. Minimal top bar: search + `All / Clips / Recordings` filter + Settings gear.
 - **Clip viewer (pro minimal player):**
-  - Clean full-bleed `#0B0C10` stage. Single fullscreen toggle (never duplicate controls). Single click toggles play/pause (debounced cleanly against double-click fullscreen).
+  - Clean full-bleed `#0B0C10` stage. Single fullscreen toggle (never duplicate controls). In fullscreen the video fills the screen and the controls hide while the mouse rests. Single click toggles play/pause (debounced cleanly against double-click fullscreen).
   - Compact timeline scrubber with vermilion trim handles (`In` / `Out`) and small amber ticks for `Alt+M` markers.
   - **One clean action row** below the timeline:
     - Primary button (`#FF3B30` or crisp snow pill): **Share** (opens compact popover: `Discord 10 MB`, `Nitro 50 MB`, `Original`, `YouTube`, `9:16 Vertical`, `GIF`, with instant clipboard copy)
