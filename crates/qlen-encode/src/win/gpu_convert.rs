@@ -20,7 +20,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SAMPLE_DESC,
 };
 
 use crate::{EncodeError, EncodeResult};
@@ -68,14 +69,62 @@ float4 PSMain(VSOut inp) : SV_Target {
 }
 "#;
 
-struct HdrToneMapPass {
+/// Embedded HLSL shader for GPU-only native 10-bit HDR10 encoding:
+/// Windows linear scRGB (`1.0 = 80 nits`, Rec.709 primaries) -> Rec.2020 primaries ->
+/// SMPTE ST 2084 PQ OETF -> `R10G10B10A2_UNORM` for 10-bit `P010` HEVC Main10 / AV1 output.
+const HDR_PQ_HLSL: &str = r#"
+Texture2D<float4> srcTex : register(t0);
+SamplerState linSamp : register(s0);
+
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOut VSMain(uint id : SV_VertexID) {
+    VSOut o;
+    o.uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(o.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    return o;
+}
+
+float3 Rec709ToRec2020(float3 rgb) {
+    float3 r2020;
+    r2020.r = dot(rgb, float3(0.6274040, 0.3292820, 0.0433136));
+    r2020.g = dot(rgb, float3(0.0690970, 0.9195400, 0.0113612));
+    r2020.b = dot(rgb, float3(0.0163916, 0.0880132, 0.8955950));
+    return max(r2020, 0.0);
+}
+
+float3 LinearToPQ(float3 l) {
+    // SMPTE ST 2084 constants
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 y = pow(saturate(l), m1);
+    return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+}
+
+float4 PSMain(VSOut inp) : SV_Target {
+    float4 hdr = srcTex.Sample(linSamp, inp.uv);
+    // scRGB 1.0 = 80 nits; PQ 1.0 = 10,000 nits.
+    float3 rec2020 = Rec709ToRec2020(max(hdr.rgb, 0.0)) * (80.0 / 10000.0);
+    float3 pq = LinearToPQ(rec2020);
+    return float4(pq, 1.0);
+}
+"#;
+
+struct HdrShaderPass {
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
-    sdr_bgra: ID3D11Texture2D,
-    sdr_rtv: ID3D11RenderTargetView,
+    out_tex: ID3D11Texture2D,
+    out_rtv: ID3D11RenderTargetView,
     width: u32,
     height: u32,
+    is_pq: bool,
 }
 
 /// 100% GPU-resident converter: WGC `BGRA8`/`RGBA16F` -> hardware `NV12` VRAM textures for MF MFT.
@@ -94,7 +143,7 @@ pub struct GpuNv12Converter {
     /// Cached input views keyed by `(raw_ptr, width, height, format)` and cleared on resize.
     input_view_cache: HashMap<(usize, u32, u32, i32), ID3D11VideoProcessorInputView>,
     last_src_dims: (u32, u32),
-    hdr_pass: Option<HdrToneMapPass>,
+    hdr_pass: Option<HdrShaderPass>,
 }
 
 impl GpuNv12Converter {
@@ -233,13 +282,15 @@ impl GpuNv12Converter {
             self.recreate_video_processor(src_desc.Width, src_desc.Height)?;
         }
 
-        // If the source is HDR and user selected ToneMapSdr (default), run the GPU HLSL tone-map pass first.
-        let vp_source_tex: ID3D11Texture2D =
-            if color_space.is_hdr() && hdr_mode == HdrMode::ToneMapSdr {
-                self.run_hdr_tonemap(src_tex, src_desc.Width, src_desc.Height)?
-            } else {
-                src_tex.clone()
-            };
+        // Run GPU HLSL HDR pass when source is scRGB HDR:
+        // - ToneMapSdr -> ACES Rec.709 BGRA8
+        // - PreserveHdr10 -> Rec.2020 SMPTE ST 2084 PQ R10G10B10A2_UNORM for 10-bit P010 output
+        let vp_source_tex: ID3D11Texture2D = if color_space.is_hdr() {
+            let want_pq = hdr_mode == HdrMode::PreserveHdr10;
+            self.run_hdr_pass(src_tex, src_desc.Width, src_desc.Height, want_pq)?
+        } else {
+            src_tex.clone()
+        };
 
         let mut vp_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe {
@@ -414,18 +465,19 @@ impl GpuNv12Converter {
         Ok(())
     }
 
-    fn run_hdr_tonemap(
+    fn run_hdr_pass(
         &mut self,
         src_hdr: &ID3D11Texture2D,
         width: u32,
         height: u32,
+        is_pq: bool,
     ) -> EncodeResult<ID3D11Texture2D> {
         let needs_init = match &self.hdr_pass {
-            Some(p) => p.width != width || p.height != height,
+            Some(p) => p.width != width || p.height != height || p.is_pq != is_pq,
             None => true,
         };
         if needs_init {
-            self.hdr_pass = Some(compile_hdr_tonemap_pass(&self.device, width, height)?);
+            self.hdr_pass = Some(compile_hdr_shader_pass(&self.device, width, height, is_pq)?);
         }
         let pass = self
             .hdr_pass
@@ -453,7 +505,7 @@ impl GpuNv12Converter {
 
         unsafe {
             self.context
-                .OMSetRenderTargets(Some(&[Some(pass.sdr_rtv.clone())]), None);
+                .OMSetRenderTargets(Some(&[Some(pass.out_rtv.clone())]), None);
             self.context.RSSetViewports(Some(&[viewport]));
             self.context
                 .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -463,22 +515,29 @@ impl GpuNv12Converter {
                 .PSSetSamplers(0, Some(&[Some(pass.sampler.clone())]));
             self.context.PSSetShaderResources(0, Some(&[Some(srv)]));
             self.context.Draw(3, 0);
-            // Unbind SRV & RTV cleanly so VideoProcessor can read sdr_bgra immediately.
+            // Unbind SRV & RTV cleanly so VideoProcessor can read the output texture immediately.
             self.context.PSSetShaderResources(0, Some(&[None]));
             self.context.OMSetRenderTargets(Some(&[None]), None);
         }
 
-        Ok(pass.sdr_bgra.clone())
+        Ok(pass.out_tex.clone())
     }
 }
 
-fn compile_hdr_tonemap_pass(
+fn compile_hdr_shader_pass(
     device: &ID3D11Device,
     width: u32,
     height: u32,
-) -> EncodeResult<HdrToneMapPass> {
-    let vs_blob = compile_hlsl(HDR_TONEMAP_HLSL, b"VSMain\0", b"vs_5_0\0")?;
-    let ps_blob = compile_hlsl(HDR_TONEMAP_HLSL, b"PSMain\0", b"ps_5_0\0")?;
+    is_pq: bool,
+) -> EncodeResult<HdrShaderPass> {
+    let hlsl = if is_pq { HDR_PQ_HLSL } else { HDR_TONEMAP_HLSL };
+    let out_fmt: DXGI_FORMAT = if is_pq {
+        DXGI_FORMAT_R10G10B10A2_UNORM
+    } else {
+        DXGI_FORMAT_B8G8R8A8_UNORM
+    };
+    let vs_blob = compile_hlsl(hlsl, b"VSMain\0", b"vs_5_0\0")?;
+    let ps_blob = compile_hlsl(hlsl, b"PSMain\0", b"ps_5_0\0")?;
 
     let mut vs: Option<ID3D11VertexShader> = None;
     let mut ps: Option<ID3D11PixelShader> = None;
@@ -515,7 +574,7 @@ fn compile_hdr_tonemap_pass(
         Height: height.max(16),
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        Format: out_fmt,
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -525,30 +584,33 @@ fn compile_hdr_tonemap_pass(
         CPUAccessFlags: 0,
         MiscFlags: 0,
     };
-    let mut sdr_bgra: Option<ID3D11Texture2D> = None;
+    let mut out_tex: Option<ID3D11Texture2D> = None;
     unsafe {
         device
-            .CreateTexture2D(&tex_desc, None, Some(&mut sdr_bgra))
-            .map_err(|e| EncodeError::InitFailed(format!("CreateTexture2D(SDR) failed: {e}")))?;
+            .CreateTexture2D(&tex_desc, None, Some(&mut out_tex))
+            .map_err(|e| {
+                EncodeError::InitFailed(format!("CreateTexture2D(HDR out) failed: {e}"))
+            })?;
     }
-    let sdr_bgra = sdr_bgra.ok_or_else(|| EncodeError::InitFailed("null SDR texture".into()))?;
+    let out_tex = out_tex.ok_or_else(|| EncodeError::InitFailed("null HDR out texture".into()))?;
 
-    let mut sdr_rtv: Option<ID3D11RenderTargetView> = None;
+    let mut out_rtv: Option<ID3D11RenderTargetView> = None;
     unsafe {
         device
-            .CreateRenderTargetView(&sdr_bgra, None, Some(&mut sdr_rtv))
+            .CreateRenderTargetView(&out_tex, None, Some(&mut out_rtv))
             .map_err(|e| EncodeError::InitFailed(format!("CreateRenderTargetView failed: {e}")))?;
     }
-    let sdr_rtv = sdr_rtv.ok_or_else(|| EncodeError::InitFailed("null SDR RTV".into()))?;
+    let out_rtv = out_rtv.ok_or_else(|| EncodeError::InitFailed("null HDR RTV".into()))?;
 
-    Ok(HdrToneMapPass {
+    Ok(HdrShaderPass {
         vs,
         ps,
         sampler,
-        sdr_bgra,
-        sdr_rtv,
+        out_tex,
+        out_rtv,
         width,
         height,
+        is_pq,
     })
 }
 

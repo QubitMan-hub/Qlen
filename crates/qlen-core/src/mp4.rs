@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use crate::codec::{AudioCodec, AudioTrackConfig, VideoCodec, VideoTrackConfig};
+use crate::codec::{AudioCodec, AudioTrackConfig, ColorSpace, VideoCodec, VideoTrackConfig};
 use crate::error::{CoreError, CoreResult};
 use crate::packet::{BitstreamFormat, EncodedPacket, MediaKind};
 
@@ -615,6 +615,21 @@ fn build_visual_sample_entry_header(width: u32, height: u32) -> Vec<u8> {
     p
 }
 
+/// Builds an ISO BMFF `colr` (`nclx`) color signaling box for SDR Rec.709 or HDR10 PQ BT.2020.
+pub(crate) fn build_colr_box(color_space: ColorSpace) -> Vec<u8> {
+    let (primaries, transfer, matrix) = match color_space {
+        ColorSpace::Hdr10PqRec2020 => (9u16, 16u16, 9u16), // BT.2020, SMPTE ST 2084 PQ, BT.2020nc
+        ColorSpace::SdrRec709 | ColorSpace::ScRgbLinear => (1u16, 1u16, 1u16), // Rec.709
+    };
+    let mut p = Vec::with_capacity(11);
+    p.extend_from_slice(b"nclx");
+    p.extend_from_slice(&primaries.to_be_bytes());
+    p.extend_from_slice(&transfer.to_be_bytes());
+    p.extend_from_slice(&matrix.to_be_bytes());
+    p.push(0x00); // studio / limited range
+    wrap_box(b"colr", &p)
+}
+
 fn build_avc1_entry(cfg: &VideoTrackConfig) -> Vec<u8> {
     let mut p = build_visual_sample_entry_header(cfg.width, cfg.height);
     let mut avcc = Vec::new();
@@ -640,23 +655,37 @@ fn build_avc1_entry(cfg: &VideoTrackConfig) -> Vec<u8> {
         avcc.extend_from_slice(pps);
     }
     p.extend_from_slice(&wrap_box(b"avcC", &avcc));
+    p.extend_from_slice(&build_colr_box(cfg.color_space));
     wrap_box(b"avc1", &p)
 }
 
 fn build_hvc1_entry(cfg: &VideoTrackConfig) -> Vec<u8> {
     let mut p = build_visual_sample_entry_header(cfg.width, cfg.height);
+    let is_10bit = cfg.color_space == ColorSpace::Hdr10PqRec2020;
+    let profile_idc: u8 = if is_10bit { 0x02 } else { 0x01 }; // Main 10 vs Main
+    let bit_depth_byte: u8 = if is_10bit { 0xFA } else { 0xF8 }; // 10-bit (minus8=2) vs 8-bit
     let mut hvcc = vec![
-        1,    // configurationVersion
-        0x01, // general_profile_space/tier/profile_idc (Main)
-        0x60, 0x00, 0x00, 0x00, // general_profile_compatibility_flags
-        0x90, 0x00, 0x00, 0x00, 0x00, 0x00, // constraint_indicator_flags
+        1,           // configurationVersion
+        profile_idc, // general_profile_space/tier/profile_idc
+        0x60,
+        0x00,
+        0x00,
+        0x00, // general_profile_compatibility_flags
+        0x90,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00, // constraint_indicator_flags
         120,  // general_level_idc (4.0)
-        0xF0, 0x00, // min_spatial_segmentation_idc
-        0xFC, // parallelismType
-        0xFD, // chromaFormat 4:2:0
-        0xF8, // bitDepthLumaMinus8
-        0xF8, // bitDepthChromaMinus8
-        0x00, 0x00, // avgFrameRate
+        0xF0,
+        0x00,           // min_spatial_segmentation_idc
+        0xFC,           // parallelismType
+        0xFD,           // chromaFormat 4:2:0
+        bit_depth_byte, // bitDepthLumaMinus8
+        bit_depth_byte, // bitDepthChromaMinus8
+        0x00,
+        0x00, // avgFrameRate
         0x0F, // constantFrameRate/numTemporalLayers/temporalIdNested/lengthSizeMinusOne=3
     ];
 
@@ -685,16 +714,20 @@ fn build_hvc1_entry(cfg: &VideoTrackConfig) -> Vec<u8> {
     }
 
     p.extend_from_slice(&wrap_box(b"hvcC", &hvcc));
+    p.extend_from_slice(&build_colr_box(cfg.color_space));
     wrap_box(b"hvc1", &p)
 }
 
 fn build_av01_entry(cfg: &VideoTrackConfig) -> Vec<u8> {
     let mut p = build_visual_sample_entry_header(cfg.width, cfg.height);
-    let av1c = cfg
-        .av1_config
-        .clone()
-        .unwrap_or_else(|| vec![0x81, 0x08, 0x0C, 0x00]);
+    let default_av1c = if cfg.color_space == ColorSpace::Hdr10PqRec2020 {
+        vec![0x81, 0x08, 0x4C, 0x00] // Main Profile, high_bitdepth=1 (10-bit)
+    } else {
+        vec![0x81, 0x08, 0x0C, 0x00]
+    };
+    let av1c = cfg.av1_config.clone().unwrap_or(default_av1c);
     p.extend_from_slice(&wrap_box(b"av1C", &av1c));
+    p.extend_from_slice(&build_colr_box(cfg.color_space));
     wrap_box(b"av01", &p)
 }
 
@@ -1077,5 +1110,45 @@ mod tests {
         assert_eq!(info.track_count, 2);
         assert_eq!(info.first_video_sync_sample, Some(1));
         assert_eq!(info.video_sample_count, 60);
+    }
+
+    #[test]
+    fn hdr10_hevc_mp4_writes_main10_hvcc_and_bt2020_pq_colr_box() {
+        let mut vcfg = VideoTrackConfig::new_h264(3840, 2160, 60, 1);
+        vcfg.codec = VideoCodec::Hevc;
+        vcfg.color_space = ColorSpace::Hdr10PqRec2020;
+        let pkt = EncodedPacket {
+            track_id: 0,
+            media: MediaKind::Video,
+            pts_us: 0,
+            dts_us: 0,
+            duration_us: 16_667,
+            is_keyframe: true,
+            format: BitstreamFormat::AnnexB,
+            data: Bytes::from_static(&[
+                0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, // VPS
+                0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x02, // SPS
+                0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x73, // PPS
+                0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x08, // IDR_W_RADL
+            ]),
+        };
+        let mut buf = Vec::new();
+        write_fast_start_mp4(&mut buf, &vcfg, &[], &[pkt]).expect("hdr10 mux");
+
+        // Verify ISO BMFF colr/nclx (9=BT.2020, 16=SMPTE ST 2084 PQ, 9=BT.2020nc, studio range=0)
+        let expected_colr: &[u8] = &[
+            b'c', b'o', b'l', b'r', b'n', b'c', b'l', b'x', 0x00, 0x09, 0x00, 0x10, 0x00, 0x09,
+            0x00,
+        ];
+        assert!(
+            buf.windows(expected_colr.len()).any(|w| w == expected_colr),
+            "expected HDR10 BT.2020/PQ colr box in MP4"
+        );
+        // Verify Main10 profile_idc = 0x02 in hvcC
+        let hvcc_pos = buf
+            .windows(4)
+            .position(|w| w == b"hvcC")
+            .expect("hvcC box present");
+        assert_eq!(buf[hvcc_pos + 5], 0x02, "expected HEVC Main10 profile_idc");
     }
 }

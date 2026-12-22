@@ -57,6 +57,13 @@
               <option value="primary_monitor">Primary Display</option>
             </select>
 
+            <button id="select-region-btn" class="btn-secondary" title="Drag to select a screen region">
+              <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+              </svg>
+              <span>Region</span>
+            </button>
+
             <button id="save-replay-btn" class="btn-secondary" title="Save Instant Replay (Alt+F10)">
               <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <polyline points="1 4 1 10 7 10" />
@@ -320,11 +327,14 @@
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Capture source</span>
-                <span class="setting-desc">Display or application window captured for recordings and Instant Replay.</span>
+                <span class="setting-desc">Display, application window, or dragged screen region.</span>
               </div>
-              <select id="cfg-target" class="q-select target-select">
-                <option value="primary_monitor">Primary Display</option>
-              </select>
+              <div class="action-group">
+                <select id="cfg-target" class="q-select target-select">
+                  <option value="primary_monitor">Primary Display</option>
+                </select>
+                <button id="cfg-select-region-btn" class="btn-secondary">Select region</button>
+              </div>
             </div>
             <div class="setting-row">
               <div class="setting-info">
@@ -363,7 +373,7 @@
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">HDR handling</span>
-                <span class="setting-desc">Tone-map HDR displays to Rec.709 SDR (Windows v0.1.0 always uses GPU SDR tone-map for compatibility).</span>
+                <span class="setting-desc">Tone-map HDR displays to Rec.709 SDR, or preserve native 10-bit HDR10 PQ/BT.2020 with HEVC or AV1.</span>
               </div>
               <select id="cfg-hdr" class="q-select">
                 <option value="tone_map_sdr">Tone-map to SDR</option>
@@ -402,6 +412,24 @@
         <div class="settings-group">
           <h2>Audio &amp; Microphone</h2>
           <div class="settings-list">
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Separate comms / app track</span>
+                <span class="setting-desc">Records an app (such as Discord) on its own audio track alongside Game/System and Mic.</span>
+              </div>
+              <select id="cfg-comms-app" class="q-select">
+                <option value="">None (Off)</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Exclude app from system audio</span>
+                <span class="setting-desc">Windows 11: excludes one app (such as Spotify) from the main System Audio track.</span>
+              </div>
+              <select id="cfg-exclude-app" class="q-select">
+                <option value="">None (Capture all)</option>
+              </select>
+            </div>
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Microphone input</span>
@@ -475,10 +503,24 @@
             </div>
             <div class="setting-row">
               <div class="setting-info">
-                <span class="setting-label">Global hotkeys</span>
-                <span class="setting-desc">Active even inside fullscreen games and ShadowPlay-occupied bindings.</span>
+                <span class="setting-label">Record hotkey</span>
+                <span class="setting-desc">Click to rebind Start / Stop Recording. Active inside fullscreen games.</span>
               </div>
-              <span id="cfg-hotkeys-readout" class="q-mono" style="color:var(--qlen-text-secondary);font-size:12px;">Alt+F9 Rec · Alt+F10 Replay · Alt+M Mark</span>
+              <button id="hk-record-btn" class="btn-secondary q-mono" data-hotkey-field="toggle_record">Alt+F9</button>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Instant Replay hotkey</span>
+                <span class="setting-desc">Click to rebind Save Replay Clip from RAM.</span>
+              </div>
+              <button id="hk-replay-btn" class="btn-secondary q-mono" data-hotkey-field="save_replay">Alt+F10</button>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Bookmark hotkey</span>
+                <span class="setting-desc">Click to rebind Drop Timeline Marker.</span>
+              </div>
+              <button id="hk-bookmark-btn" class="btn-secondary q-mono" data-hotkey-field="add_bookmark">Alt+M</button>
             </div>
           </div>
         </div>
@@ -488,7 +530,7 @@
           <div class="settings-list">
             <div class="setting-row">
               <div class="setting-info">
-                <span id="update-version-label" class="setting-label">Qlen v0.1.4</span>
+                <span id="update-version-label" class="setting-label">Qlen v0.2.0</span>
                 <span id="update-status-desc" class="setting-desc">Verified against GitHub Releases SHA-256 checksums.</span>
               </div>
               <div class="action-group">

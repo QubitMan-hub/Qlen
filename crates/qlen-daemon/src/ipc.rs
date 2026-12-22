@@ -95,6 +95,8 @@ impl IpcResponse {
     }
 }
 
+type HotkeyReloadHook = Arc<dyn Fn(&AppConfig) + Send + Sync>;
+
 /// Shared runtime state owned by the Qlen daemon and mutated cleanly via IPC, HTTP, tray, or hotkeys.
 pub struct DaemonRuntime {
     pub config: Arc<Mutex<AppConfig>>,
@@ -108,6 +110,7 @@ pub struct DaemonRuntime {
     repaired_on_startup: Mutex<u32>,
     shutdown_flag: AtomicBool,
     wake_port: AtomicU16,
+    hotkey_reload_hook: Mutex<Option<HotkeyReloadHook>>,
 }
 
 impl DaemonRuntime {
@@ -126,6 +129,7 @@ impl DaemonRuntime {
             repaired_on_startup: Mutex::new(0),
             shutdown_flag: AtomicBool::new(false),
             wake_port: AtomicU16::new(0),
+            hotkey_reload_hook: Mutex::new(None),
         }
     }
 
@@ -146,6 +150,7 @@ impl DaemonRuntime {
             repaired_on_startup: Mutex::new(0),
             shutdown_flag: AtomicBool::new(false),
             wake_port: AtomicU16::new(0),
+            hotkey_reload_hook: Mutex::new(None),
         }
     }
 
@@ -177,9 +182,25 @@ impl DaemonRuntime {
         }
     }
 
-    /// Hot-reloads updated settings into the live engine immediately without restart.
+    /// Registers a live callback invoked whenever `cfg.hotkeys` changes so global hotkeys
+    /// re-register immediately without restarting Qlen.
+    pub fn set_hotkey_reload_hook(&self, hook: HotkeyReloadHook) {
+        *self.hotkey_reload_hook.lock() = Some(hook);
+    }
+
+    /// Hot-reloads updated settings into the live engine and global hotkeys immediately without restart.
     pub fn apply_updated_config(&self, new_cfg: AppConfig) {
-        *self.config.lock() = new_cfg.clone();
+        let hotkeys_changed = {
+            let mut guard = self.config.lock();
+            let changed = guard.hotkeys != new_cfg.hotkeys;
+            *guard = new_cfg.clone();
+            changed
+        };
+        if hotkeys_changed {
+            if let Some(hook) = self.hotkey_reload_hook.lock().clone() {
+                hook(&new_cfg);
+            }
+        }
         if let Some(eng) = &self.engine {
             eng.apply_config(&new_cfg);
         }

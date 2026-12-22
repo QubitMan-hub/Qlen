@@ -49,6 +49,12 @@ pub struct AudioConfig {
     pub capture_game_track: bool,
     pub capture_comms_track: bool,
     pub capture_system_mix: bool,
+    /// Optional app/process hint (e.g. "Discord") recorded on a dedicated Track 2 via process loopback.
+    #[serde(default)]
+    pub comms_app_hint: Option<String>,
+    /// Optional app/process hint (e.g. "Spotify") excluded from Track 1 system audio (Windows 11+).
+    #[serde(default)]
+    pub excluded_app_hint: Option<String>,
     pub mic_mode: MicInputMode,
     pub mic_gate_enabled: bool,
     /// Optional 1-click pure-Rust RNNoise (`nnnoiseless`) mic cleanup (Stage 2 #7; false = strict bypass).
@@ -66,6 +72,8 @@ impl Default for AudioConfig {
             capture_game_track: true,
             capture_comms_track: true,
             capture_system_mix: true,
+            comms_app_hint: None,
+            excluded_app_hint: None,
             mic_mode: MicInputMode::AutoSafe,
             mic_gate_enabled: true,
             clean_mic_rnnoise: false,

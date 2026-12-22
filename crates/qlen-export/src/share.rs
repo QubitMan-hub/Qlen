@@ -355,27 +355,27 @@ pub fn execute_share(req: &ShareRequest) -> ExportResult<ShareOutcome> {
     }
 }
 
+/// Detects HDR10 PQ / BT.2020 directly from ISO BMFF `colr` (`nclx`) boxes with zero external tools.
 fn input_is_hdr_pq(input: &Path) -> bool {
-    let mut cmd = Command::new("ffprobe");
-    configure_silent_command(&mut cmd);
-    let Ok(out) = cmd
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=color_transfer,color_primaries",
-            "-of",
-            "default=noprint_wrappers=1",
-        ])
-        .arg(input)
-        .output()
-    else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-    text.contains("smpte2084") || text.contains("arib-std-b67") || text.contains("bt2020")
+    if let Ok(mut file) = std::fs::File::open(input) {
+        use std::io::Read;
+        // Scan first 512 KiB (covers fast-start `moov` and fMP4 init `moov`).
+        let mut buf = vec![0u8; 512 * 1024];
+        if let Ok(n) = file.read(&mut buf) {
+            let slice = &buf[..n];
+            // ISO BMFF `colr` box payload: `nclx` + u16 primaries (9=BT.2020) + u16 transfer (16=PQ, 18=HLG)
+            for w in slice.windows(15) {
+                if &w[0..4] == b"colr" && &w[4..8] == b"nclx" {
+                    let primaries = u16::from_be_bytes([w[8], w[9]]);
+                    let transfer = u16::from_be_bytes([w[10], w[11]]);
+                    if primaries == 9 || transfer == 16 || transfer == 18 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn transcode_optional_ffmpeg(
@@ -388,6 +388,28 @@ fn transcode_optional_ffmpeg(
     vertical_9x16: bool,
 ) -> ExportResult<()> {
     let is_hdr = sdr_tonemap && input_is_hdr_pq(input);
+
+    // On Windows, run zero-FFmpeg native Media Foundation transcode first (works on every Windows
+    // 10/11 PC with zero external installs). For HDR10 PQ -> SDR tone-map, try FFmpeg first if
+    // present, falling back to native MF automatically.
+    #[cfg(target_os = "windows")]
+    let native_err: Option<ExportError> = if !is_hdr {
+        match crate::win_transcode::transcode_mp4_native(
+            input,
+            output,
+            video_kbps,
+            audio_kbps,
+            target_height,
+            vertical_9x16,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(e) => Some(e),
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "windows"))]
+    let native_err: Option<ExportError> = None;
     let mut filters = Vec::new();
     if vertical_9x16 {
         filters.push("crop=ih*9/16:ih,scale=1080:1920".to_string());
@@ -431,10 +453,16 @@ fn transcode_optional_ffmpeg(
         ])
         .arg(output);
         cmd.output().map_err(|_| {
-            ExportError::Failed(
-                "Re-encoding requires FFmpeg on PATH (Windows: run `winget install Gyan.FFmpeg`). Lossless Trim and Original Share work with zero external tools."
-                    .to_string(),
-            )
+            if let Some(ref ne) = native_err {
+                ExportError::Failed(format!(
+                    "Native transcode failed ({ne}) and FFmpeg is not on PATH."
+                ))
+            } else {
+                ExportError::Failed(
+                    "Re-encoding requires FFmpeg on PATH (Windows: run `winget install Gyan.FFmpeg`). Lossless Trim and Original Share work with zero external tools."
+                        .to_string(),
+                )
+            }
         })
     };
 
@@ -470,6 +498,16 @@ fn transcode_optional_ffmpeg(
 }
 
 fn export_gif_optional_ffmpeg(input: &Path, output: &Path) -> ExportResult<()> {
+    // On Windows, run zero-FFmpeg native Media Foundation + pure-Rust GIF89a encoder first!
+    #[cfg(target_os = "windows")]
+    let native_err: Option<ExportError> =
+        match crate::win_transcode::export_gif_native(input, output) {
+            Ok(()) => return Ok(()),
+            Err(e) => Some(e),
+        };
+    #[cfg(not(target_os = "windows"))]
+    let native_err: Option<ExportError> = None;
+
     let mut cmd = Command::new("ffmpeg");
     configure_silent_command(&mut cmd);
     let out = cmd
@@ -485,10 +523,16 @@ fn export_gif_optional_ffmpeg(input: &Path, output: &Path) -> ExportResult<()> {
         .arg(output)
         .output()
         .map_err(|_| {
-            ExportError::Failed(
-                "GIF export requires FFmpeg on PATH (Windows: run `winget install Gyan.FFmpeg`)."
-                    .to_string(),
-            )
+            if let Some(ref ne) = native_err {
+                ExportError::Failed(format!(
+                    "Native GIF export failed ({ne}) and FFmpeg is not on PATH."
+                ))
+            } else {
+                ExportError::Failed(
+                    "GIF export requires FFmpeg on PATH (Windows: run `winget install Gyan.FFmpeg`)."
+                        .to_string(),
+                )
+            }
         })?;
     if !out.status.success() {
         return Err(ExportError::Failed(

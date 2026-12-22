@@ -33,6 +33,20 @@ pub enum UiLaunchStrategy {
     SiblingShellBinary,
 }
 
+fn build_hotkey_plan(hk: &qlen_core::HotkeyConfig) -> Vec<qlen_hotkey::PlannedRegistration> {
+    let mut bindings = Vec::new();
+    if let Ok(c) = KeyCombo::parse(&hk.save_replay) {
+        bindings.push((HotkeyAction::SaveReplay, c));
+    }
+    if let Ok(c) = KeyCombo::parse(&hk.toggle_record) {
+        bindings.push((HotkeyAction::ToggleRecord, c));
+    }
+    if let Ok(c) = KeyCombo::parse(&hk.add_bookmark) {
+        bindings.push((HotkeyAction::AddBookmark, c));
+    }
+    plan_combat_tolerant_registrations(&bindings, hk.combat_modifier_tolerance)
+}
+
 pub fn default_data_paths() -> (PathBuf, PathBuf) {
     #[cfg(target_os = "windows")]
     let clips = resolve_windows_videos_dir().unwrap_or_else(default_clips_dir);
@@ -576,18 +590,7 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
     }
 
     // Build cross-platform combat-modifier-tolerant hotkey registration plan (Lesson #18).
-    let mut bindings = Vec::new();
-    if let Ok(c) = KeyCombo::parse(&cfg.hotkeys.save_replay) {
-        bindings.push((HotkeyAction::SaveReplay, c));
-    }
-    if let Ok(c) = KeyCombo::parse(&cfg.hotkeys.toggle_record) {
-        bindings.push((HotkeyAction::ToggleRecord, c));
-    }
-    if let Ok(c) = KeyCombo::parse(&cfg.hotkeys.add_bookmark) {
-        bindings.push((HotkeyAction::AddBookmark, c));
-    }
-    let hotkey_plan =
-        plan_combat_tolerant_registrations(&bindings, cfg.hotkeys.combat_modifier_tolerance);
+    let hotkey_plan = build_hotkey_plan(&cfg.hotkeys);
     info!(
         registrations = hotkey_plan.len(),
         "Prepared global hotkey plan"
@@ -778,56 +781,99 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
 
         let rt_hk = Arc::clone(&runtime);
         let hud_hk = Arc::clone(&hud);
-        let on_hotkey = move |action: HotkeyAction| match action {
-            HotkeyAction::SaveReplay => {
-                let resp = rt_hk.handle_command(IpcCommand::SaveClip {
-                    duration_secs: None,
-                    out_path: None,
-                });
-                if hud_hk.is_excluded_from_capture() {
-                    if resp.ok {
-                        hud_hk.set_mode(HudMode::SavedToast {
-                            message: "Saved clip".into(),
-                        });
-                    } else {
-                        warn!(error = %resp.message, "Hotkey SaveReplay failed");
-                        hud_hk.set_mode(HudMode::SavedToast {
-                            message: "Clip failed".into(),
-                        });
-                    }
-                }
-            }
-            HotkeyAction::ToggleRecord => {
-                let resp = rt_hk.handle_command(IpcCommand::RecordToggle { out_path: None });
-                if hud_hk.is_excluded_from_capture() {
-                    if resp.ok && resp.message.contains("saved") {
-                        hud_hk.set_mode(HudMode::SavedToast {
-                            message: "Saved video".into(),
-                        });
-                    } else if !resp.ok {
-                        warn!(error = %resp.message, "Hotkey ToggleRecord failed");
-                        hud_hk.set_mode(HudMode::SavedToast {
-                            message: "Record failed".into(),
-                        });
-                    }
-                }
-            }
-            HotkeyAction::AddBookmark => {
-                let resp = rt_hk.handle_command(IpcCommand::Mark { label: None });
-                if resp.ok && hud_hk.is_excluded_from_capture() {
-                    hud_hk.set_mode(HudMode::SavedToast {
-                        message: "Bookmark".into(),
+        let make_on_hotkey = move || {
+            let rt_hk = Arc::clone(&rt_hk);
+            let hud_hk = Arc::clone(&hud_hk);
+            move |action: HotkeyAction| match action {
+                HotkeyAction::SaveReplay => {
+                    let resp = rt_hk.handle_command(IpcCommand::SaveClip {
+                        duration_secs: None,
+                        out_path: None,
                     });
+                    if hud_hk.is_excluded_from_capture() {
+                        if resp.ok {
+                            hud_hk.set_mode(HudMode::SavedToast {
+                                message: "Saved clip".into(),
+                            });
+                        } else {
+                            warn!(error = %resp.message, "Hotkey SaveReplay failed");
+                            hud_hk.set_mode(HudMode::SavedToast {
+                                message: "Clip failed".into(),
+                            });
+                        }
+                    }
+                }
+                HotkeyAction::ToggleRecord => {
+                    let resp = rt_hk.handle_command(IpcCommand::RecordToggle { out_path: None });
+                    if hud_hk.is_excluded_from_capture() {
+                        if resp.ok && resp.message.contains("saved") {
+                            hud_hk.set_mode(HudMode::SavedToast {
+                                message: "Saved video".into(),
+                            });
+                        } else if !resp.ok {
+                            warn!(error = %resp.message, "Hotkey ToggleRecord failed");
+                            hud_hk.set_mode(HudMode::SavedToast {
+                                message: "Record failed".into(),
+                            });
+                        }
+                    }
+                }
+                HotkeyAction::AddBookmark => {
+                    let resp = rt_hk.handle_command(IpcCommand::Mark { label: None });
+                    if resp.ok && hud_hk.is_excluded_from_capture() {
+                        hud_hk.set_mode(HudMode::SavedToast {
+                            message: "Bookmark".into(),
+                        });
+                    }
                 }
             }
         };
 
         #[cfg(target_os = "windows")]
-        let hotkeys = qlen_hotkey::win::WinHotkeyService::start(hotkey_plan, on_hotkey).ok();
+        let hotkeys = Arc::new(Mutex::new(
+            qlen_hotkey::win::WinHotkeyService::start(hotkey_plan, make_on_hotkey()).ok(),
+        ));
         #[cfg(target_os = "macos")]
-        let hotkeys = qlen_hotkey::mac::MacHotkeyService::start(hotkey_plan, on_hotkey).ok();
+        let hotkeys = Arc::new(Mutex::new(
+            qlen_hotkey::mac::MacHotkeyService::start(hotkey_plan, make_on_hotkey()).ok(),
+        ));
         #[cfg(target_os = "linux")]
-        let hotkeys = qlen_hotkey::linux::LinuxHotkeyService::start(hotkey_plan, on_hotkey).ok();
+        let hotkeys = Arc::new(Mutex::new(
+            qlen_hotkey::linux::LinuxHotkeyService::start(hotkey_plan, make_on_hotkey()).ok(),
+        ));
+
+        // Live hotkey reload hook: re-registers global hotkeys immediately when user rebinds in Settings.
+        {
+            let hotkeys_reload = Arc::clone(&hotkeys);
+            runtime.set_hotkey_reload_hook(Arc::new(move |new_cfg: &AppConfig| {
+                let new_plan = build_hotkey_plan(&new_cfg.hotkeys);
+                let mut guard = hotkeys_reload.lock();
+                // Drop old service first to unregister previous bindings cleanly.
+                *guard = None;
+                #[cfg(target_os = "windows")]
+                {
+                    *guard =
+                        qlen_hotkey::win::WinHotkeyService::start(new_plan, make_on_hotkey()).ok();
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    *guard =
+                        qlen_hotkey::mac::MacHotkeyService::start(new_plan, make_on_hotkey()).ok();
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    *guard =
+                        qlen_hotkey::linux::LinuxHotkeyService::start(new_plan, make_on_hotkey())
+                            .ok();
+                }
+                info!(
+                    record = %new_cfg.hotkeys.toggle_record,
+                    replay = %new_cfg.hotkeys.save_replay,
+                    bookmark = %new_cfg.hotkeys.add_bookmark,
+                    "Live-reloaded global hotkeys"
+                );
+            }));
+        }
 
         (tray, hud, hotkeys)
     };

@@ -18,14 +18,16 @@ use windows::Win32::Media::MediaFoundation::{
     METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
     MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint, MFVideoFormat_NV12,
-    MFVideoFormat_P010, MFVideoInterlace_Progressive, MFT_MESSAGE_COMMAND_DRAIN,
+    MFVideoFormat_P010, MFVideoInterlace_Progressive, MFVideoPrimaries_BT2020,
+    MFVideoTransFunc_2084, MFVideoTransferMatrix_BT2020_10, MFT_MESSAGE_COMMAND_DRAIN,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_NOTACCEPTING,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
     MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC_UNLOCK,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows_core::GUID;
@@ -149,12 +151,20 @@ impl WinMfVideoEncoder {
     ) -> EncodeResult<()> {
         let (out_w, out_h) =
             clamp_encoder_dimensions(self.config.codec, self.config.width, self.config.height);
-        // On Windows, always tone-map HDR captures cleanly to Rec.709 SDR NV12 on the GPU
-        // so MP4s are guaranteed standards-compliant across every player and browser.
-        if src_color_space.is_hdr() && self.config.hdr_mode == qlen_core::HdrMode::PreserveHdr10 {
-            tracing::info!(
-                "HDR10 display detected; using GPU Rec.709 SDR tone-map for guaranteed playback compatibility"
-            );
+        let want_10bit_hdr = src_color_space.is_hdr()
+            && self.config.hdr_mode == HdrMode::PreserveHdr10
+            && matches!(self.config.codec, VideoCodec::Hevc | VideoCodec::Av1);
+        if src_color_space.is_hdr() && self.config.hdr_mode == HdrMode::PreserveHdr10 {
+            if want_10bit_hdr {
+                tracing::info!(
+                    codec = ?self.config.codec,
+                    "HDR10 display detected; initializing native 10-bit PQ/BT.2020 P010 pipeline"
+                );
+            } else {
+                tracing::info!(
+                    "HDR10 display detected with 8-bit H.264; using GPU Rec.709 SDR tone-map (switch to HEVC/AV1 for 10-bit HDR10)"
+                );
+            }
         }
 
         // Order hardware activates to prefer the vendor matching the capture D3D11 adapter
@@ -186,7 +196,16 @@ impl WinMfVideoEncoder {
                 let act = self.hw_activates[idx].clone();
                 let name = friendly_name(&act)
                     .unwrap_or_else(|| format!("Hardware {:?} MFT", self.config.codec));
-                match self.try_init_single_mft(&act, true, gpu, src_w, src_h, out_w, out_h) {
+                match self.try_init_single_mft(
+                    &act,
+                    true,
+                    want_10bit_hdr,
+                    gpu,
+                    src_w,
+                    src_h,
+                    out_w,
+                    out_h,
+                ) {
                     Ok(pipe) => {
                         self.capability.display_name = name.clone();
                         self.capability.vendor = detect_vendor(&name);
@@ -208,7 +227,7 @@ impl WinMfVideoEncoder {
             let act = self.sw_activates[idx].clone();
             let name =
                 friendly_name(&act).unwrap_or_else(|| "Windows Software H.264 MFT".to_string());
-            match self.try_init_single_mft(&act, false, gpu, src_w, src_h, out_w, out_h) {
+            match self.try_init_single_mft(&act, false, false, gpu, src_w, src_h, out_w, out_h) {
                 Ok(pipe) => {
                     warn!(
                         encoder = %name,
@@ -237,14 +256,13 @@ impl WinMfVideoEncoder {
         &mut self,
         activate: &IMFActivate,
         use_hardware_d3d: bool,
+        want_10bit_hdr: bool,
         gpu: &WinGpuFrame,
         src_w: u32,
         src_h: u32,
         out_w: u32,
         out_h: u32,
     ) -> EncodeResult<ActiveMftPipeline> {
-        let want_10bit_hdr = false;
-
         let transform: IMFTransform = unsafe {
             activate
                 .ActivateObject()
@@ -394,6 +412,14 @@ impl WinMfVideoEncoder {
                         eAVEncH265VProfile_Main_420_10.0 as u32,
                     );
                 }
+                if want_10bit_hdr {
+                    let _ =
+                        out_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020.0 as u32);
+                    let _ =
+                        out_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084.0 as u32);
+                    let _ = out_mt
+                        .SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10.0 as u32);
+                }
                 transform
                     .SetOutputType(output_stream_id, &out_mt, 0)
                     .map_err(mf_err("SetOutputType"))?;
@@ -426,9 +452,17 @@ impl WinMfVideoEncoder {
 
             if want_10bit_hdr {
                 let _ = in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_P010);
+                let _ = in_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020.0 as u32);
+                let _ = in_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084.0 as u32);
+                let _ =
+                    in_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10.0 as u32);
                 if transform.SetInputType(input_stream_id, &in_mt, 0).is_ok() {
                     using_10bit_p010 = true;
                     self.track_config.color_space = ColorSpace::Hdr10PqRec2020;
+                } else {
+                    let _ = in_mt.DeleteItem(&MF_MT_VIDEO_PRIMARIES);
+                    let _ = in_mt.DeleteItem(&MF_MT_TRANSFER_FUNCTION);
+                    let _ = in_mt.DeleteItem(&MF_MT_YUV_MATRIX);
                 }
             }
             if !using_10bit_p010 {

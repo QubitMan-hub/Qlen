@@ -588,6 +588,45 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                 }),
             )
         }
+        ("POST", "/api/region/select") => match crate::region::select_screen_region() {
+            Ok(Some(reg)) => {
+                let mut updated = state.config.lock().clone();
+                updated.capture_target = qlen_core::CaptureTargetConfig::Region {
+                    monitor_id: reg.monitor_id.clone(),
+                    x: reg.x,
+                    y: reg.y,
+                    width: reg.width,
+                    height: reg.height,
+                };
+                if let Err(e) = save_config_atomic(&state.config_path, &updated) {
+                    return write_json_response(
+                        &mut stream,
+                        500,
+                        cors,
+                        &serde_json::json!({ "error": e.to_string() }),
+                    );
+                }
+                state.runtime.apply_updated_config(updated);
+                write_json_response(
+                    &mut stream,
+                    200,
+                    cors,
+                    &serde_json::json!({ "ok": true, "cancelled": false, "region": reg }),
+                )
+            }
+            Ok(None) => write_json_response(
+                &mut stream,
+                200,
+                cors,
+                &serde_json::json!({ "ok": true, "cancelled": true }),
+            ),
+            Err(e) => write_json_response(
+                &mut stream,
+                400,
+                cors,
+                &serde_json::json!({ "ok": false, "error": e }),
+            ),
+        },
         ("GET", "/api/diagnostics") => {
             let text = build_redacted_diagnostics_report(state);
             write_json_response(

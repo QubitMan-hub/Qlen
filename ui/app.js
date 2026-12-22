@@ -189,8 +189,28 @@
     }
 
     if (st.hotkeys) {
-      $('cfg-hotkeys-readout').textContent =
-        `${st.hotkeys.toggle_record} Rec · ${st.hotkeys.save_replay} Replay · ${st.hotkeys.add_bookmark} Mark`;
+      syncHotkeyButtons(st.hotkeys);
+    }
+  }
+
+  let listeningHotkeyBtn = null;
+
+  function syncHotkeyButtons(hk) {
+    if (!hk) return;
+    if ($('hk-record-btn') && listeningHotkeyBtn !== $('hk-record-btn')) {
+      $('hk-record-btn').textContent = hk.toggle_record || 'Alt+F9';
+    }
+    if ($('hk-replay-btn') && listeningHotkeyBtn !== $('hk-replay-btn')) {
+      $('hk-replay-btn').textContent = hk.save_replay || 'Alt+F10';
+    }
+    if ($('hk-bookmark-btn') && listeningHotkeyBtn !== $('hk-bookmark-btn')) {
+      $('hk-bookmark-btn').textContent = hk.add_bookmark || 'Alt+M';
+    }
+    if ($('record-toggle-btn')) {
+      $('record-toggle-btn').title = `Start or Stop Recording (${hk.toggle_record || 'Alt+F9'})`;
+    }
+    if ($('save-replay-btn')) {
+      $('save-replay-btn').title = `Save Instant Replay (${hk.save_replay || 'Alt+F10'})`;
     }
   }
 
@@ -210,12 +230,24 @@
     if (!t || !t.mode) return 'primary_monitor';
     if (t.mode === 'monitor' && t.id) return `monitor:${t.id}`;
     if (t.mode === 'window' && t.title_hint) return `window:${t.title_hint}`;
+    if (t.mode === 'region') return `region:${t.monitor_id || ''}:${t.x || 0}:${t.y || 0}:${t.width || 640}:${t.height || 360}`;
     return 'primary_monitor';
   }
 
   function selectValueToTarget(val) {
     if (val.startsWith('monitor:')) return { mode: 'monitor', id: val.slice('monitor:'.length) };
     if (val.startsWith('window:')) return { mode: 'window', title_hint: val.slice('window:'.length) };
+    if (val.startsWith('region:')) {
+      const parts = val.slice('region:'.length).split(':');
+      if (parts.length >= 5) {
+        const height = Number(parts.pop()) || 360;
+        const width = Number(parts.pop()) || 640;
+        const y = Number(parts.pop()) || 0;
+        const x = Number(parts.pop()) || 0;
+        const monitor_id = parts.join(':');
+        return { mode: 'region', monitor_id, x, y, width, height };
+      }
+    }
     return { mode: 'primary_monitor' };
   }
 
@@ -223,7 +255,8 @@
     if (!api.baseUrl) return;
     try {
       const data = await apiFetch('/api/targets');
-      const currentVal = state.config ? targetToSelectValue(state.config.capture_target) : 'primary_monitor';
+      const currentTarget = state.config ? state.config.capture_target : null;
+      const currentVal = targetToSelectValue(currentTarget);
       const selects = [$('capture-target-select'), $('cfg-target')];
       selects.forEach((sel) => {
         if (!sel) return;
@@ -232,6 +265,13 @@
         optPrimary.value = 'primary_monitor';
         optPrimary.textContent = 'Primary Display';
         sel.appendChild(optPrimary);
+
+        if (currentTarget && currentTarget.mode === 'region') {
+          const optReg = document.createElement('option');
+          optReg.value = currentVal;
+          optReg.textContent = `Region (${currentTarget.width}x${currentTarget.height})`;
+          sel.appendChild(optReg);
+        }
 
         (data.monitors || []).forEach((m) => {
           const opt = document.createElement('option');
@@ -250,8 +290,79 @@
         sel.value = currentVal;
         if (sel.value !== currentVal) sel.value = 'primary_monitor';
       });
+
+      // Populate per-app Comms track & Excluded app dropdowns from running processes.
+      const seenApps = new Set();
+      const appNames = [];
+      (data.windows || []).forEach((w) => {
+        const proc = (w.process_name || '').trim();
+        if (!proc) return;
+        const key = proc.toLowerCase();
+        if (!seenApps.has(key)) {
+          seenApps.add(key);
+          appNames.push(proc);
+        }
+      });
+      appNames.sort((a, b) => a.localeCompare(b));
+
+      const populateAppSelect = (el, noneLabel, savedVal) => {
+        if (!el) return;
+        el.innerHTML = '';
+        const noneOpt = document.createElement('option');
+        noneOpt.value = '';
+        noneOpt.textContent = noneLabel;
+        el.appendChild(noneOpt);
+        const cur = (savedVal || '').trim();
+        if (cur && !seenApps.has(cur.toLowerCase())) {
+          const savedOpt = document.createElement('option');
+          savedOpt.value = cur;
+          savedOpt.textContent = `${cur} (not running)`;
+          el.appendChild(savedOpt);
+        }
+        appNames.forEach((name) => {
+          const opt = document.createElement('option');
+          opt.value = name;
+          opt.textContent = name;
+          el.appendChild(opt);
+        });
+        el.value = cur;
+      };
+      const audioCfg = (state.config && state.config.audio) || {};
+      populateAppSelect($('cfg-comms-app'), 'None (Off)', audioCfg.comms_app_hint);
+      populateAppSelect($('cfg-exclude-app'), 'None (Capture all)', audioCfg.excluded_app_hint);
     } catch (_) {}
   }
+
+  async function pickScreenRegion() {
+    if (!api.baseUrl) return;
+    showToast('Drag on screen to pick capture region (Esc to cancel)...');
+    try {
+      const res = await apiFetch('/api/region/select', { method: 'POST' });
+      if (res.cancelled) {
+        showToast('Region selection cancelled.');
+        return;
+      }
+      if (res.region) {
+        if (state.config) {
+          state.config.capture_target = {
+            mode: 'region',
+            monitor_id: res.region.monitor_id,
+            x: res.region.x,
+            y: res.region.y,
+            width: res.region.width,
+            height: res.region.height
+          };
+        }
+        await loadTargets();
+        showToast(`Capture region set to ${res.region.width}x${res.region.height}.`);
+        pollLiveStatus();
+      }
+    } catch (err) {
+      showToast(`Region select failed: ${err.message}`, true);
+    }
+  }
+  if ($('select-region-btn')) $('select-region-btn').addEventListener('click', pickScreenRegion);
+  if ($('cfg-select-region-btn')) $('cfg-select-region-btn').addEventListener('click', pickScreenRegion);
 
   $('capture-target-select').addEventListener('change', (e) => {
     $('cfg-target').value = e.target.value;
@@ -912,8 +1023,62 @@
     }
   });
 
-  // Full pro player keyboard shortcuts (Shift+M = Mute, M = Bookmark, Arrows = Scrub)
+  // Full pro player keyboard shortcuts (and click-to-rebind hotkey capture in Settings)
+  function keyEventToCombo(e) {
+    const ignored = ['Control', 'Shift', 'Alt', 'Meta'];
+    if (ignored.includes(e.key)) return null;
+    let key = e.key;
+    if (key === ' ') key = 'Space';
+    else if (key.length === 1) key = key.toUpperCase();
+    else if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(key)) key = key.toUpperCase();
+    else if (key === 'Insert' || key === 'Delete' || key === 'Home' || key === 'End' || key === 'Pause' || key === 'PrintScreen') {
+      // Supported named keys
+    } else {
+      return null;
+    }
+    const parts = [];
+    if (e.ctrlKey) parts.push('Ctrl');
+    if (e.altKey) parts.push('Alt');
+    if (e.shiftKey) parts.push('Shift');
+    if (parts.length === 0 && !/^F\d+$/.test(key) && key !== 'PrintScreen' && key !== 'Pause') {
+      return null;
+    }
+    parts.push(key);
+    return parts.join('+');
+  }
+
+  document.querySelectorAll('[data-hotkey-field]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (listeningHotkeyBtn === btn) {
+        listeningHotkeyBtn = null;
+        if (state.config && state.config.hotkeys) syncHotkeyButtons(state.config.hotkeys);
+        return;
+      }
+      listeningHotkeyBtn = btn;
+      btn.textContent = 'Press keys...';
+    });
+  });
+
   document.addEventListener('keydown', (e) => {
+    if (listeningHotkeyBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        listeningHotkeyBtn = null;
+        if (state.config && state.config.hotkeys) syncHotkeyButtons(state.config.hotkeys);
+        return;
+      }
+      const combo = keyEventToCombo(e);
+      if (!combo) return;
+      const field = listeningHotkeyBtn.dataset.hotkeyField;
+      listeningHotkeyBtn = null;
+      if (state.config && state.config.hotkeys && field) {
+        state.config.hotkeys[field] = combo;
+        syncHotkeyButtons(state.config.hotkeys);
+        saveConfig();
+      }
+      return;
+    }
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
     if (e.key === 'Escape') { closePopovers(); return; }
     if (e.ctrlKey || e.altKey || e.metaKey) return;
@@ -970,6 +1135,7 @@
       $('rnnoise-quick-chk').checked = Boolean(cfg.audio && cfg.audio.clean_mic_rnnoise);
       $('cfg-mic-gate').checked = Boolean(cfg.audio && cfg.audio.mic_gate_enabled);
       $('cfg-xlr').checked = Boolean(cfg.audio && cfg.audio.xlr_auto_center);
+      if (cfg.hotkeys) syncHotkeyButtons(cfg.hotkeys);
       const tVal = targetToSelectValue(cfg.capture_target);
       $('capture-target-select').value = tVal;
       $('cfg-target').value = tVal;
@@ -1053,6 +1219,10 @@
       state.config.audio.clean_mic_rnnoise = $('cfg-rnnoise').checked;
       state.config.audio.mic_gate_enabled = $('cfg-mic-gate').checked;
       state.config.audio.xlr_auto_center = $('cfg-xlr').checked;
+      const commsVal = $('cfg-comms-app') ? $('cfg-comms-app').value.trim() : '';
+      const exclVal = $('cfg-exclude-app') ? $('cfg-exclude-app').value.trim() : '';
+      state.config.audio.comms_app_hint = commsVal ? commsVal : null;
+      state.config.audio.excluded_app_hint = exclVal ? exclVal : null;
     }
     try {
       await apiFetch('/api/config', {
@@ -1071,10 +1241,11 @@
   [
     'cfg-target', 'cfg-codec', 'cfg-fps', 'cfg-bitrate', 'cfg-hdr',
     'cfg-replay-enabled', 'cfg-replay-secs', 'cfg-hud', 'cfg-mic-mode',
+    'cfg-comms-app', 'cfg-exclude-app',
     'cfg-rnnoise', 'cfg-mic-gate', 'cfg-xlr', 'cfg-output-dir',
     'cfg-retention-gb', 'cfg-autostart'
   ].forEach((id) => {
-    $(id).addEventListener('change', saveConfig);
+    if ($(id)) $(id).addEventListener('change', saveConfig);
   });
   $('rnnoise-quick-chk').addEventListener('change', (e) => {
     $('cfg-rnnoise').checked = e.target.checked;

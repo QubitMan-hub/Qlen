@@ -1,5 +1,8 @@
+pub mod gif_enc;
 pub mod share;
 pub mod trim;
+#[cfg(target_os = "windows")]
+pub mod win_transcode;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

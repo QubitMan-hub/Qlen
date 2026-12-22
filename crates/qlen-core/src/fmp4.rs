@@ -3,9 +3,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use crate::codec::{AudioCodec, AudioTrackConfig, VideoCodec, VideoTrackConfig};
+use crate::codec::{AudioCodec, AudioTrackConfig, ColorSpace, VideoCodec, VideoTrackConfig};
 use crate::error::{CoreError, CoreResult};
-use crate::mp4::{build_audio_sample_entry, split_annex_b_nals};
+use crate::mp4::{build_audio_sample_entry, build_colr_box, split_annex_b_nals};
 use crate::packet::{BitstreamFormat, EncodedPacket, MediaKind};
 
 const TIMESCALE: u32 = 90_000;
@@ -1061,12 +1061,36 @@ fn build_sample_entry(cfg: &VideoTrackConfig) -> Vec<u8> {
                 avcc.extend_from_slice(pps);
             }
             p.extend_from_slice(&wrap_box(b"avcC", &avcc));
+            p.extend_from_slice(&build_colr_box(cfg.color_space));
             wrap_box(b"avc1", &p)
         }
         VideoCodec::Hevc => {
+            let is_10bit = cfg.color_space == ColorSpace::Hdr10PqRec2020;
+            let profile_idc: u8 = if is_10bit { 0x02 } else { 0x01 };
+            let bit_depth_byte: u8 = if is_10bit { 0xFA } else { 0xF8 };
             let mut hvcc = vec![
-                1, 0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 120, 0xF0,
-                0x00, 0xFC, 0xFD, 0xF8, 0xF8, 0x00, 0x00, 0x0F,
+                1,
+                profile_idc,
+                0x60,
+                0x00,
+                0x00,
+                0x00,
+                0x90,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                120,
+                0xF0,
+                0x00,
+                0xFC,
+                0xFD,
+                bit_depth_byte,
+                bit_depth_byte,
+                0x00,
+                0x00,
+                0x0F,
             ];
             let arrays = [
                 !cfg.vps.is_empty(),
@@ -1089,14 +1113,18 @@ fn build_sample_entry(cfg: &VideoTrackConfig) -> Vec<u8> {
                 }
             }
             p.extend_from_slice(&wrap_box(b"hvcC", &hvcc));
+            p.extend_from_slice(&build_colr_box(cfg.color_space));
             wrap_box(b"hvc1", &p)
         }
         VideoCodec::Av1 => {
-            let av1c = cfg
-                .av1_config
-                .clone()
-                .unwrap_or_else(|| vec![0x81, 0x08, 0x0C, 0x00]);
+            let default_av1c = if cfg.color_space == ColorSpace::Hdr10PqRec2020 {
+                vec![0x81, 0x08, 0x4C, 0x00]
+            } else {
+                vec![0x81, 0x08, 0x0C, 0x00]
+            };
+            let av1c = cfg.av1_config.clone().unwrap_or(default_av1c);
             p.extend_from_slice(&wrap_box(b"av1C", &av1c));
+            p.extend_from_slice(&build_colr_box(cfg.color_space));
             wrap_box(b"av01", &p)
         }
     }

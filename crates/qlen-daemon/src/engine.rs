@@ -548,36 +548,55 @@ fn capture_engine_worker(
     let silence_frames_per_tick =
         ((u64::from(TARGET_SAMPLE_RATE) / u64::from(fps)).max(160)) as usize;
 
-    // Start multi-track audio pipelines (System/Game loopback + optional Mic).
+    // Start multi-track audio pipelines:
+    // - Track 1: Game/System audio (with optional Windows 11 app exclusion, e.g. exclude Spotify)
+    // - Track 2 (optional): Dedicated Comms/App track (e.g. Discord) via per-process loopback
+    // - Track 3 (or 2): Microphone (AutoSafe / Specific)
     let mut audio_tracks: Vec<AudioTrackPipeline> = Vec::new();
     let audio_bitrate_bps = cfg.audio.bitrate_kbps.clamp(96, 320) * 1_000;
+    let mut next_audio_track_id: u8 = 1;
 
     if cfg.audio.capture_system_mix || cfg.audio.capture_game_track {
-        let primary_src = if let Some(pid) = target_pid.filter(|_| cfg.audio.capture_game_track) {
-            AudioSourceSpec::ProcessLoopback {
-                pid,
-                include_tree: true,
-            }
-        } else {
-            AudioSourceSpec::SystemLoopback
-        };
+        let excluded_pid = cfg
+            .audio
+            .excluded_app_hint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|hint| resolve_app_pid(&*cap_backend, hint));
+
+        let (primary_src, track_label) =
+            if let Some(pid) = target_pid.filter(|_| cfg.audio.capture_game_track) {
+                (
+                    AudioSourceSpec::ProcessLoopback {
+                        pid,
+                        include_tree: true,
+                    },
+                    "Game Audio".to_string(),
+                )
+            } else if let Some((pid, app_name)) = excluded_pid {
+                (
+                    AudioSourceSpec::ProcessLoopback {
+                        pid,
+                        include_tree: false,
+                    },
+                    format!("System Audio (excl. {app_name})"),
+                )
+            } else {
+                (AudioSourceSpec::SystemLoopback, "System Audio".to_string())
+            };
         let a_stream = aud_backend
             .start_capture(primary_src, false, false, false)
             .or_else(|_| {
                 aud_backend.start_capture(AudioSourceSpec::SystemLoopback, false, false, false)
             });
         if let Ok(st) = a_stream {
-            let track_label = if target_pid.is_some() {
-                "Game Audio"
-            } else {
-                "System Audio"
-            };
             if let Ok(enc) = aud_backend.create_aac_encoder(
-                1,
-                track_label,
+                next_audio_track_id,
+                &track_label,
                 TARGET_SAMPLE_RATE,
                 audio_bitrate_bps,
             ) {
+                next_audio_track_id = next_audio_track_id.saturating_add(1);
                 audio_tracks.push(AudioTrackPipeline {
                     stream: st,
                     encoder: enc,
@@ -586,6 +605,48 @@ fn capture_engine_worker(
                     pts_cursor_us: shared_monotonic_us(),
                     silence_frame_buf: vec![0.0f32; silence_frames_per_tick * 2],
                 });
+            }
+        }
+    }
+
+    // Optional Track 2: dedicated per-app Comms track (e.g. Discord / TeamSpeak).
+    if cfg.audio.capture_comms_track {
+        if let Some(hint) = cfg
+            .audio
+            .comms_app_hint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            if let Some((comms_pid, app_name)) = resolve_app_pid(&*cap_backend, hint) {
+                if target_pid != Some(comms_pid) {
+                    if let Ok(st) = aud_backend.start_capture(
+                        AudioSourceSpec::ProcessLoopback {
+                            pid: comms_pid,
+                            include_tree: true,
+                        },
+                        false,
+                        false,
+                        false,
+                    ) {
+                        let comms_label = format!("Comms: {app_name}");
+                        if let Ok(enc) = aud_backend.create_aac_encoder(
+                            next_audio_track_id,
+                            &comms_label,
+                            TARGET_SAMPLE_RATE,
+                            audio_bitrate_bps,
+                        ) {
+                            next_audio_track_id = next_audio_track_id.saturating_add(1);
+                            audio_tracks.push(AudioTrackPipeline {
+                                stream: st,
+                                encoder: enc,
+                                limiter: SoftKneeLimiter::default(),
+                                apply_limiter: cfg.audio.mix_limiter_enabled,
+                                pts_cursor_us: shared_monotonic_us(),
+                                silence_frame_buf: vec![0.0f32; silence_frames_per_tick * 2],
+                            });
+                        }
+                    }
+                }
             }
         }
     }
@@ -620,7 +681,7 @@ fn capture_engine_worker(
             cfg.audio.clean_mic_rnnoise,
         ) {
             if let Ok(enc) = aud_backend.create_aac_encoder(
-                2,
+                next_audio_track_id,
                 "Microphone",
                 TARGET_SAMPLE_RATE,
                 audio_bitrate_bps,
@@ -1326,6 +1387,32 @@ fn capture_engine_worker(
         t.stream.stop();
     }
     stream.stop();
+}
+
+fn resolve_app_pid(
+    cap_backend: &dyn qlen_capture::CaptureBackend,
+    hint: &str,
+) -> Option<(u32, String)> {
+    let hint_lower = hint.trim().to_ascii_lowercase();
+    if hint_lower.is_empty() {
+        return None;
+    }
+    let windows = cap_backend.enumerate_windows().ok()?;
+    windows
+        .into_iter()
+        .find(|w| {
+            w.pid != 0
+                && (w.process_name.to_ascii_lowercase().contains(&hint_lower)
+                    || w.title.to_ascii_lowercase().contains(&hint_lower))
+        })
+        .map(|w| {
+            let label = if !w.process_name.is_empty() {
+                w.process_name
+            } else {
+                w.title
+            };
+            (w.pid, label)
+        })
 }
 
 fn resolve_capture_target(
