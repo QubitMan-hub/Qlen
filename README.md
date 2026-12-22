@@ -13,7 +13,7 @@ Got tired of screen recorders turning my PC into a space heater, chewing through
 ## Highlights
 
 - **3.9 MB single executable, zero bloat:** Pure Rust. No Electron, no background browser, no forced accounts, no ads, no watermarks, no telemetry. Close the viewer window and UI RAM drops straight back to **0 MB**.
-- **True zero-copy GPU capture:** Keeps frames on your GPU from capture straight into hardware encoding (NVENC, Intel Quick Sync, AMD AMF on Windows) at about **3% CPU** for 1080p60 with audio. When a game maxes out your GPU, frames wait their turn instead of getting dropped.
+- **True zero-copy GPU capture:** Keeps frames on your GPU from capture straight into hardware encoding (NVENC, Intel Quick Sync, AMD AMF on Windows) at about **3% CPU** for 1080p60 with audio. Even when a game maxes out your GPU, 60 fps recordings come out without gaps.
 - **Sharp and true to your screen:** Bitrate follows your resolution, frame rate and codec, spends data on motion instead of still screens, and colors match exact BT.709 or BT.2020 values and are tagged in every file.
 - **In-RAM replay buffer + crash-safe recording:** Keeps your rolling replay buffer in RAM (**0 bytes** of SSD wear while gaming) and writes long recordings as fragmented MP4 with automatic in-place repair if your PC crashes or loses power.
 - **Clean, separated audio:** Captures system/game audio and mic on synced 48 kHz AAC tracks with Bluetooth A2DP protection, XLR auto-centering, adaptive noise gate, and optional pure-Rust `nnnoiseless` (RNNoise) mic cleanup.
