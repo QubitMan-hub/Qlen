@@ -37,7 +37,9 @@
       { Authorization: `Bearer ${api.token}` },
       options.headers || {}
     );
-    const res = await fetch(`${api.baseUrl}${path}`, Object.assign({}, options, { headers }));
+    const res = await fetch(`${api.baseUrl}${path}`, Object.assign({}, options, { headers })).catch(() => {
+      throw new Error('Qlen is no longer running. Close this window and open Qlen again.');
+    });
     if (!res.ok) {
       let msg = `HTTP ${res.status}`;
       try {
@@ -63,6 +65,7 @@
 
   function formatTime(secs, tenths = true) {
     if (!Number.isFinite(secs) || secs < 0) secs = 0;
+    secs = Math.round(secs * 10) / 10;
     const m = Math.floor(secs / 60);
     const s = secs % 60;
     if (tenths) {
@@ -127,7 +130,7 @@
     }
   }
 
-  // Strict media & WebAudio teardown on clip switch/delete (ZergVOD Lesson #23)
+  // Strict media & WebAudio teardown on clip switch/delete
   function releaseActiveMedia() {
     video.pause();
     video.removeAttribute('src');
@@ -242,12 +245,12 @@
   async function pollLiveStatus() {
     if (!api.baseUrl) return;
     try {
-      const prev = state.liveStatus ? state.liveStatus.state : null;
+      const prev = state.liveStatus;
       const st = await apiFetch('/api/status');
       applyLiveStatus(st);
-      if (prev === 'recording' && st.state !== 'recording') {
-        loadLibrary();
-      }
+      if (st.show_settings) switchView('settings');
+      // Clips saved with a hotkey while you play show up on their own.
+      if (prev && prev.library_changed_ms !== st.library_changed_ms) loadLibrary();
     } catch (_) {}
   }
 
@@ -356,7 +359,8 @@
   }
 
   async function pickScreenRegion() {
-    if (!api.baseUrl) return;
+    if (!api.baseUrl || state.pickingRegion) return;
+    state.pickingRegion = true;
     showToast('Drag on screen to pick capture region (Esc to cancel)...');
     try {
       const res = await apiFetch('/api/region/select', { method: 'POST' });
@@ -371,6 +375,8 @@
       }
     } catch (err) {
       showToast(`Region select failed: ${err.message}`, true);
+    } finally {
+      state.pickingRegion = false;
     }
   }
   if ($('select-region-btn')) $('select-region-btn').addEventListener('click', pickScreenRegion);
@@ -391,7 +397,7 @@
         showToast(`Saved ${res.data.file_name}.`);
         await loadLibrary();
       } else {
-        showToast(res.message || 'Recording started.');
+        showToast('Recording started.');
       }
     } catch (err) {
       showToast(`Record failed: ${err.message}`, true);
@@ -422,6 +428,7 @@
     if (!api.baseUrl) return;
     try {
       const data = await apiFetch('/api/clips');
+      const changed = JSON.stringify(data.clips) !== JSON.stringify(state.clips);
       state.clips = data.clips || [];
       const used = data.total_bytes || 0;
       const budget = (data.retention_max_gb || 50) * 1024 ** 3;
@@ -433,7 +440,7 @@
       usage.title = used > budget
         ? 'The library is over its budget. Delete clips you no longer need.'
         : 'Library size and budget. Nothing is deleted automatically.';
-      renderLibrary();
+      if (changed || !state.thumbObserver) renderLibrary();
     } catch (err) {
       showToast(`Failed to load library: ${err.message}`, true);
     }
@@ -728,6 +735,10 @@
     }
   }
 
+  document.addEventListener('fullscreenchange', () => {
+    if (window.ipc) window.ipc.postMessage(document.fullscreenElement ? 'fullscreen' : 'window');
+  });
+
   $('play-btn').addEventListener('click', togglePlay);
   $('fs-btn').addEventListener('click', toggleFullscreen);
   $('speed-btn').addEventListener('click', () => {
@@ -949,7 +960,8 @@
   });
 
   function revealFile(clip) {
-    postJson('/api/reveal', { file_name: clip.file_name }).catch(() => {});
+    postJson('/api/reveal', { file_name: clip.file_name })
+      .catch((err) => showToast(`Could not open the folder: ${err.message}`, true));
   }
   $('reveal-btn').addEventListener('click', () => {
     if (state.currentClip) revealFile(state.currentClip);
@@ -1224,17 +1236,30 @@
     return sendConfig(CONTROLS[id]($(id)), wasArmed && !KEEPS_BUFFER.includes(id));
   }
 
-  async function sendConfig(change, restartsReplay = false) {
+  // One change at a time. Each one reads the settings and writes them back, so two at once would
+  // undo each other.
+  let configQueue = Promise.resolve();
+  let configsWaiting = 0;
+  function sendConfig(change, restartsReplay) {
+    configsWaiting += 1;
+    configQueue = configQueue.then(() => applyConfig(change, restartsReplay));
+    return configQueue;
+  }
+
+  async function applyConfig(change, restartsReplay = false) {
+    configsWaiting -= 1;
     if (!state.config || !api.baseUrl) return;
     try {
       const cfg = await apiFetch('/api/config');
       const next = { ...cfg, ...change, audio: { ...cfg.audio, ...change.audio } };
-      showConfig(await postJson('/api/config', next));
+      state.config = await postJson('/api/config', next);
       showToast(restartsReplay ? 'Settings applied. The replay buffer starts again.' : 'Settings applied.');
     } catch (err) {
-      showConfig(state.config);
       showToast(`Not saved: ${err.message}`, true);
     }
+    // The controls already show the changes that still wait.
+    if (configsWaiting > 0) return;
+    showConfig(state.config);
     loadTargets();
     pollLiveStatus();
     loadLibrary();

@@ -3,13 +3,10 @@ pub mod monitors;
 pub mod wgc;
 pub mod windows;
 
-use ::windows::Win32::Foundation::HWND;
 use ::windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
-use ::windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
 
 use crate::{
-    CaptureBackend, CaptureError, CaptureResult, CaptureSessionConfig, CaptureStream, MonitorInfo,
-    WindowInfo,
+    CaptureBackend, CaptureResult, CaptureSessionConfig, CaptureStream, MonitorInfo, WindowInfo,
 };
 
 /// Optional source crop rectangle in pixels (for screen region capture).
@@ -56,14 +53,5 @@ impl CaptureBackend for WinCaptureBackend {
     fn start(&self, config: CaptureSessionConfig) -> CaptureResult<Box<dyn CaptureStream>> {
         let stream = wgc::WgcCaptureStream::start(config)?;
         Ok(Box::new(stream))
-    }
-}
-
-/// Excludes an on-screen HUD HWND from screen capture (ZergVOD Lesson #6).
-pub fn exclude_hwnd_from_capture(hwnd_raw: isize) -> CaptureResult<()> {
-    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-    unsafe {
-        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
-            .map_err(|e| CaptureError::InitFailed(format!("SetWindowDisplayAffinity failed: {e}")))
     }
 }

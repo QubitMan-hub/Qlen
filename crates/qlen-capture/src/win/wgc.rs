@@ -160,7 +160,7 @@ impl WgcCaptureStream {
             )));
         }
 
-        // Lesson #7: Capture HDR monitors in 16-bit linear scRGB so highlights survive to tone-mapping.
+        // Capture HDR monitors in 16-bit linear scRGB so highlights survive to tone-mapping.
         let (wgc_format, pixel_format, color_space) = if is_hdr {
             (
                 DirectXPixelFormat::R16G16B16A16Float,

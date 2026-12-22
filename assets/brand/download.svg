@@ -27,7 +27,7 @@
 
   <!-- Center: Crisp Title & Subline -->
   <text x="110" y="51" fill="#F4F4F5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="30" font-weight="700" letter-spacing="-0.8">Download Qlen</text>
-  <text x="111" y="78" fill="#A1A1AA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15" font-weight="400">Windows 10/11  &#183;  3.5 MB Single .exe  &#183;  Zero Setup</text>
+  <text x="111" y="78" fill="#A1A1AA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15" font-weight="400">Windows 10/11  &#183;  3.9 MB Single .exe  &#183;  Zero Setup</text>
 
   <!-- Right: Signal Vermilion Download Pill -->
   <g transform="translate(468, 30)">

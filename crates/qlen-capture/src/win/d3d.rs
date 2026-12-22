@@ -25,10 +25,6 @@ pub struct SharedD3d11 {
     pub winrt_device: IDirect3DDevice,
 }
 
-pub fn create_shared_d3d11_device() -> CaptureResult<SharedD3d11> {
-    create_shared_d3d11_device_for_monitor(None)
-}
-
 /// Creates a shared D3D11 device bound to the DXGI adapter driving `target_monitor` when available
 /// (fixing dual-GPU Optimus laptops and multi-GPU desktops), and falls back cleanly on VMs / RDP /
 /// basic display drivers that lack `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`.

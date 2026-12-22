@@ -54,7 +54,7 @@ impl Default for CaptureDspOptions {
     }
 }
 
-/// Hardened Windows WASAPI capture stream implementing ZergVOD Lessons #9-#17:
+/// Hardened Windows WASAPI capture stream:
 /// - Native mix-format capture + phase-continuous resampler (no AUTOCONVERTPCM static)
 /// - Exact speaker-mask downmix (2.1..7.1.4 Atmos)
 /// - 4-tier init with fresh `IAudioClient` re-activation (event -> polling -> role fallback)
@@ -335,9 +335,9 @@ fn capture_thread_main(
 
                 let _ = unsafe { active.capture.ReleaseBuffer(num_frames) };
 
-                // 1. Exact speaker-mask stereo downmix (Lesson #10)
+                // 1. Exact speaker-mask stereo downmix
                 downmixer.downmix(&f32_scratch, &mut stereo_scratch);
-                // 2. Phase-continuous resampler to 48 kHz across audio AND silence (Lesson #9)
+                // 2. Phase-continuous resampler to 48 kHz across audio AND silence
                 resampler.process(&stereo_scratch, &mut resampled_scratch);
 
                 // 3. Microphone DSP chain: XLR auto-center -> Adaptive MicGate -> optional nnnoiseless
@@ -464,8 +464,7 @@ fn top_process(found: &[(u32, u32)]) -> Option<u32> {
         .map(|&(pid, _)| pid)
 }
 
-/// 4-tier WASAPI initializer that ALWAYS activates a fresh `IAudioClient` before every retry
-/// (ZergVOD Lesson #14).
+/// 4-tier WASAPI initializer that ALWAYS activates a fresh `IAudioClient` before every retry.
 fn open_wasapi_4tier(source: &AudioSourceSpec) -> AudioResult<ActiveClient> {
     if let AudioSourceSpec::ProcessLoopback { pid, include_tree } = *source {
         return open_process_loopback_client(pid, include_tree);
@@ -647,8 +646,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ProcessLoopbackHandler_Im
     }
 }
 
-/// Opens a Windows 10 2004+/11 per-app process loopback stream via `ActivateAudioInterfaceAsync`
-/// (Stage 2 #6 + ZergVOD Lesson #15).
+/// Opens a Windows 10 2004+/11 per-app process loopback stream via `ActivateAudioInterfaceAsync`.
 fn open_process_loopback_client(pid: u32, include_tree: bool) -> AudioResult<ActiveClient> {
     unsafe {
         let done_ev = Arc::new(OwnedEventHandle(

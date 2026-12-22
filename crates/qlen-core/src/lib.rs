@@ -10,7 +10,7 @@ pub mod sidecar;
 pub mod state;
 pub mod updater;
 
-pub use clock::{shared_monotonic_us, FakeClock, MonotonicClock, SystemMonotonicClock};
+pub use clock::shared_monotonic_us;
 pub use codec::{
     AudioCodec, AudioTrackConfig, ColorSpace, HdrMode, PixelFormat, VideoCodec, VideoTrackConfig,
 };
@@ -37,7 +37,7 @@ pub use updater::{
     atomic_swap_binary_with_rollback, can_in_place_swap_asset, check_github_release,
     cleanup_stale_old_binary, download_verify_and_apply_update, evaluate_release,
     expected_asset_name, is_newer_version, lookup_sha256_in_manifest, parse_semver,
-    resolve_macos_dmg_staging_dir, resolve_update_swap_target, sha256_file_hex, sha256_hex,
-    verify_sha256_file, AppliedUpdateReport, GitHubRelease, ReleaseAsset, Sha256,
-    UpdateCheckReport, UpdateError, UpdateResult, DEFAULT_GITHUB_REPO, SHA256SUMS_ASSET_NAME,
+    resolve_macos_dmg_staging_dir, resolve_update_swap_target, sha256_file_hex, verify_sha256_file,
+    AppliedUpdateReport, GitHubRelease, ReleaseAsset, Sha256, UpdateCheckReport, UpdateError,
+    UpdateResult, DEFAULT_GITHUB_REPO, SHA256SUMS_ASSET_NAME,
 };

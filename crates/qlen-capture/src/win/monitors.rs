@@ -20,7 +20,7 @@ pub struct ResolvedMonitor {
     pub info: MonitorInfo,
 }
 
-/// Enumerates all attached displays with refresh rates and DXGI HDR detection (Lesson #7).
+/// Enumerates all attached displays with refresh rates and DXGI HDR detection.
 pub fn enumerate_monitors_with_handles() -> CaptureResult<Vec<ResolvedMonitor>> {
     let hdr_by_device = query_dxgi_hdr_map();
     let mut raw: Vec<(HMONITOR, MONITORINFOEXW)> = Vec::new();

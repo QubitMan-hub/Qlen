@@ -12,7 +12,7 @@ const TIMESCALE: u32 = 90_000;
 const MAX_MOOV_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_MOOF_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Summary of an in-place fMP4 crash recovery repair (Stage 1 #1).
+/// Summary of an in-place fMP4 crash recovery repair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fmp4RepairReport {
     pub was_modified: bool,
@@ -120,6 +120,10 @@ impl Fmp4Writer {
                         return Ok(());
                     }
                     self.first_pts_us = Some(packet.pts_us);
+                    // The encoder returns a picture later than the sound of the same moment.
+                    for track in self.audio_tracks.values_mut() {
+                        track.pending.retain(|p| p.plays_after(packet.pts_us));
+                    }
                 }
 
                 // Flush completed GOP whenever a new IDR keyframe arrives.
@@ -130,11 +134,10 @@ impl Fmp4Writer {
                 Ok(())
             }
             MediaKind::Audio => {
-                let Some(first_pts) = self.first_pts_us else {
-                    return Ok(());
-                };
-                // Drop audio packets strictly predating the first video keyframe by more than 1 frame.
-                if packet.pts_us + 25_000 < first_pts {
+                if self
+                    .first_pts_us
+                    .is_some_and(|start| !packet.plays_after(start))
+                {
                     return Ok(());
                 }
                 if let Some(track) = self.audio_tracks.get_mut(&packet.track_id) {
@@ -1170,6 +1173,39 @@ mod tests {
         assert!(inspected.fast_start);
         assert!(inspected.movie_duration_ms >= 2990);
         assert_eq!(inspected.track_count, 2);
+    }
+
+    #[test]
+    fn sound_that_arrives_before_the_first_picture_is_kept() {
+        let dir = tempdir().expect("tempdir");
+        let mut writer = Fmp4Writer::create_with_audio(
+            &dir.path().join("late_video.mp4"),
+            VideoTrackConfig::new_h264(1920, 1080, 60, 1),
+            vec![AudioTrackConfig::new_aac(1, "System Audio", 48_000, 2)],
+        )
+        .expect("writer");
+        let packet = |media, pts_us| EncodedPacket {
+            track_id: u8::from(media == MediaKind::Audio),
+            media,
+            pts_us,
+            dts_us: pts_us,
+            duration_us: 21_333,
+            is_keyframe: true,
+            format: BitstreamFormat::Raw,
+            data: Bytes::from_static(&[1, 2, 3, 4]),
+        };
+        // The encoder is 60 ms late, the sound is not.
+        for i in 0..6 {
+            writer
+                .push_packet(packet(MediaKind::Audio, i * 21_333))
+                .expect("sound");
+        }
+        writer
+            .push_packet(packet(MediaKind::Video, 50_000))
+            .expect("picture");
+        let kept = &writer.audio_tracks[&1].pending;
+        assert_eq!(kept.len(), 4);
+        assert_eq!(kept[0].pts_us, 42_666);
     }
 
     #[test]

@@ -20,7 +20,7 @@ use qlen_capture::{
 use qlen_core::{
     shared_monotonic_us, sidecar_path_for_clip, write_fast_start_mp4_to_path,
     ActiveSessionRegistry, AppConfig, AudioTrackConfig, CaptureModeKind, CaptureTargetConfig,
-    ClipSidecar, EncodedPacket, EncodedPacketRing, Fmp4Writer, MarkerKind, MicInputMode,
+    ClipSidecar, EncodedPacket, EncodedPacketRing, Fmp4Writer, MarkerKind, MediaKind, MicInputMode,
     RecorderState, TimelineMarker, VideoCodec, VideoTrackConfig,
 };
 use qlen_encode::{default_backend as default_encode_backend, VideoEncoderConfig};
@@ -694,11 +694,14 @@ struct ActiveRecordingSession {
     started_at: Instant,
     markers: Vec<TimelineMarker>,
     last_hud_tick_sec: u64,
+    /// Set when the user stops: time of the last frame that belongs to the file.
+    stopping: Option<(i64, SaveReply)>,
 }
 
 /// Where encoded packets go: always the replay ring, plus the file while recording.
 struct PacketSink {
     ring: EncodedPacketRing,
+    last_video_pts_us: i64,
     rec: Option<ActiveRecordingSession>,
     /// First write error of the current recording.
     write_error: Option<String>,
@@ -707,6 +710,9 @@ struct PacketSink {
 impl PacketSink {
     fn push(&mut self, packets: Vec<EncodedPacket>) {
         for p in packets {
+            if p.media == MediaKind::Video {
+                self.last_video_pts_us = p.pts_us;
+            }
             if let Some(rec) = self.rec.as_mut().filter(|_| self.write_error.is_none()) {
                 self.write_error = rec.file.push(p.clone()).err();
             }
@@ -1088,6 +1094,30 @@ fn app_loopback_spec(_app: &str, pid: Option<u32>, include: bool) -> Option<Audi
     })
 }
 
+/// Whether the encoder is fast enough to make up for a stall.
+struct Pace {
+    frame_period: Duration,
+    /// Recent average.
+    encode_time: Duration,
+}
+
+impl Pace {
+    fn add(&mut self, encode_time: Duration) {
+        // One long stall says little about the speed, so it counts as two frames at most.
+        self.encode_time = (self.encode_time * 7 + encode_time.min(self.frame_period * 2)) / 8;
+    }
+
+    /// After a stall up to half a second is filled with repeated frames, so the video has no hole.
+    /// An encoder that is always too slow would only fall behind the sound. It skips frames.
+    fn max_frames_behind(&self) -> u32 {
+        if self.encode_time * 4 < self.frame_period * 3 {
+            (500 / self.frame_period.as_millis().max(1)) as u32
+        } else {
+            4
+        }
+    }
+}
+
 /// Time of a frame, without the drift that adding up a rounded frame length gives.
 fn frame_pts_us(frame_idx: u64, fps: u32) -> i64 {
     (frame_idx * 1_000_000 / u64::from(fps)) as i64
@@ -1147,7 +1177,6 @@ fn run_capture_session(
             return SessionEnd::Failed(format!("No picture from the screen: {err}"));
         }
     };
-    let base_pts_us = shared_monotonic_us();
     latest_frame.pts_us = 0;
 
     // Falls back to H.264 if the GPU has no HEVC/AV1 encoder, or its driver fails on first use.
@@ -1202,6 +1231,7 @@ fn run_capture_session(
                 track_names.len(),
             ),
         ),
+        last_video_pts_us: 0,
         rec: None,
         write_error: None,
     };
@@ -1237,7 +1267,13 @@ fn run_capture_session(
         u64::from(fps) * u64::from(cfg.keyframe_interval_secs.clamp(1, 5));
     let mut frame_idx: u64 = 1;
     let mut last_video_pts_us: i64 = 0;
+    // Starting an encoder can take over a second. That time is not part of the video.
+    let base_pts_us = shared_monotonic_us();
     let mut next_tick = Instant::now() + frame_period;
+    let mut pace = Pace {
+        frame_period,
+        encode_time: Duration::ZERO,
+    };
     let mut force_next_keyframe = false;
     let mut replay_markers: Vec<(i64, TimelineMarker)> = Vec::new();
     let mut last_stats_sync = Instant::now();
@@ -1296,6 +1332,7 @@ fn run_capture_session(
                                 started_at: Instant::now(),
                                 markers: Vec::new(),
                                 last_hud_tick_sec: 0,
+                                stopping: None,
                             });
                             ctx.update_status(|st| {
                                 st.state = RecorderState::Recording;
@@ -1312,30 +1349,13 @@ fn run_capture_session(
                         }
                     }
                 }
-                EngineCommand::StopRecording { reply } => {
-                    if sink.rec.is_none() {
+                EngineCommand::StopRecording { reply } => match &mut sink.rec {
+                    // The encoder still holds the last few frames. The file is closed below.
+                    Some(rec) => rec.stopping = Some((last_video_pts_us, reply)),
+                    None => {
                         let _ = reply.send(Err("no active recording".into()));
-                        continue;
                     }
-                    // Drain any queued encoder tail packets into the recording before finalizing,
-                    // advancing PTS by one frame so the final frame never duplicates the prior DTS.
-                    last_video_pts_us = last_video_pts_us.saturating_add(frame_period_us);
-                    latest_frame.pts_us = last_video_pts_us;
-                    if let Ok(tail) = encoder.encode(&latest_frame, false) {
-                        sink.push(tail);
-                    }
-                    let Some(rec) = sink.rec.take() else {
-                        continue;
-                    };
-                    ctx.update_status(|st| {
-                        st.state = RecorderState::Buffering;
-                        st.elapsed_secs = 0;
-                        st.active_output_path = None;
-                        st.markers_in_session = 0;
-                        st.last_error = None;
-                    });
-                    rec.file.finish(encoder.track_config(), rec.markers, reply);
-                }
+                },
                 EngineCommand::SaveReplay {
                     duration_secs,
                     out_path,
@@ -1469,9 +1489,6 @@ fn run_capture_session(
             continue;
         }
         next_tick += frame_period;
-        if next_tick + frame_period * 4 < now {
-            next_tick = now + frame_period;
-        }
 
         // 3. Encode zero-copy GPU frame on strictly monotonic CFR-locked timestamps
         // (avoids Windows 1-15ms thread::sleep wakeup jitter AND prevents wall-clock re-anchors
@@ -1482,8 +1499,10 @@ fn run_capture_session(
             // The PC slept. Start fresh instead of filling hours with silence and a frozen frame.
             break SessionEnd::Failed("Capture was paused while the PC was asleep".into());
         }
-        let mut rel_pts_us = if wall_pts_us > nominal_pts_us + frame_period_us * 4 {
+        let max_behind_us = frame_period_us * i64::from(pace.max_frames_behind());
+        let mut rel_pts_us = if wall_pts_us > nominal_pts_us + max_behind_us {
             // The PC could not keep up. Skip ahead, but stay on whole frames.
+            next_tick = now + frame_period;
             frame_idx = (wall_pts_us as u64 * u64::from(fps) / 1_000_000).max(frame_idx);
             frame_pts_us(frame_idx, fps)
         } else {
@@ -1498,12 +1517,17 @@ fn run_capture_session(
         force_next_keyframe = false;
         frame_idx = frame_idx.saturating_add(1);
 
-        match encoder.encode(&latest_frame, force_kf) {
+        let encode_started = Instant::now();
+        let encoded = encoder.encode(&latest_frame, force_kf);
+        pace.add(encode_started.elapsed());
+        match encoded {
             Ok(packets) => {
                 consecutive_encode_errs = 0;
                 sink.push(packets);
             }
             Err(err) => {
+                // A recording starts at the next keyframe, so a lost one is asked for again.
+                force_next_keyframe |= force_kf;
                 consecutive_encode_errs += 1;
                 if consecutive_encode_errs == 1 {
                     warn!(error = %err, "Video encode error");
@@ -1518,6 +1542,23 @@ fn run_capture_session(
         // 4. Drain multi-track audio, encode exact-tick AAC-LC, feed fMP4 + RAM ring.
         audio.pump(base_pts_us, rel_pts_us, &mut sink);
 
+        let last_out = sink.last_video_pts_us;
+        let all_out = |r: &mut ActiveRecordingSession| {
+            r.stopping.as_ref().is_some_and(|(end, _)| last_out >= *end)
+        };
+        if let Some(rec) = sink.rec.take_if(all_out) {
+            ctx.update_status(|st| {
+                st.state = RecorderState::Buffering;
+                st.elapsed_secs = 0;
+                st.active_output_path = None;
+                st.markers_in_session = 0;
+                st.last_error = None;
+            });
+            if let Some((_, reply)) = rec.stopping {
+                rec.file.finish(encoder.track_config(), rec.markers, reply);
+            }
+        }
+
         // If disk became full (ENOSPC) or inaccessible mid-recording, cleanly finalize all
         // prior intact GOPs, stop the recording, and notify Tray/HUD/UI immediately.
         if let Some(io_err) = sink.write_error.take() {
@@ -1527,7 +1568,10 @@ fn run_capture_session(
                     error = %io_err,
                     "Disk write failed mid-recording; finalizing intact footage and stopping cleanly"
                 );
-                let (reply, _) = mpsc::sync_channel(1);
+                let reply = match rec.stopping {
+                    Some((_, reply)) => reply,
+                    None => mpsc::sync_channel(1).0,
+                };
                 rec.file.finish(encoder.track_config(), rec.markers, reply);
                 let reason = format!("Recording stopped (disk full or I/O error): {io_err}");
                 if !cfg.instant_replay_enabled {
@@ -1590,9 +1634,13 @@ fn run_capture_session(
         if let Some(rec) = sink.rec.take() {
             let (reply, finished) = mpsc::sync_channel(1);
             rec.file.finish(encoder.track_config(), rec.markers, reply);
-            match finished.recv() {
+            let result = finished.recv();
+            match &result {
                 Ok(Ok(_)) => saved = true,
                 err => warn!(error = ?err, "Could not finish the recording"),
+            }
+            if let (Some((_, stop_reply)), Ok(result)) = (rec.stopping, result) {
+                let _ = stop_reply.send(result);
             }
         }
     } else {
@@ -2063,6 +2111,24 @@ mod tests {
             (path.as_path(), 1_000)
         );
         assert!(sidecar_path_for_clip(&path).exists());
+    }
+
+    #[test]
+    fn a_stall_is_filled_but_a_slow_encoder_skips() {
+        let mut pace = Pace {
+            frame_period: Duration::from_micros(16_666),
+            encode_time: Duration::ZERO,
+        };
+        let mut after = |millis: u64, times| {
+            for _ in 0..times {
+                pace.add(Duration::from_millis(millis));
+            }
+            pace.max_frames_behind()
+        };
+        assert_eq!(after(3, 60), 31);
+        assert_eq!(after(400, 1), 31, "one long stall");
+        assert_eq!(after(18, 60), 4, "too slow for 60 fps");
+        assert_eq!(after(3, 60), 31, "fast again");
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -39,7 +40,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Variant::VARIANT;
 use windows_core::GUID;
 
-use super::gpu_convert::{CpuNv12Converter, GpuNv12Converter};
+use super::gpu_convert::{CpuNv12Converter, GpuNv12Converter, NV12_POOL_SIZE};
 use super::probe::{
     clamp_encoder_dimensions, codec_to_mf_subtype, detect_vendor, ensure_mf_started,
     enumerate_hw_activates, enumerate_sw_activates, friendly_name,
@@ -75,6 +76,9 @@ struct ActiveMftPipeline {
     input_stream_id: u32,
     output_stream_id: u32,
     last_output_pts_us: Option<i64>,
+    /// Times of the frames that went in and did not come out yet.
+    in_flight: VecDeque<i64>,
+    max_in_flight: usize,
 }
 
 /// Zero-copy Windows Media Foundation Hardware MFT encoder (Intel QSV / NVIDIA NVENC / AMD AMF)
@@ -523,7 +527,7 @@ impl WinMfVideoEncoder {
             }
         }
 
-        // Configure ICodecAPI for crisp low-latency zero-B-frame encoding with regular IDR keyframes.
+        // No B-frames, so packets come out in display order, and regular IDR keyframes.
         let codec_api = transform.cast::<ICodecAPI>().ok();
         if let Some(api) = &codec_api {
             let gop_frames = (self.config.fps_num.max(1) / self.config.fps_den.max(1))
@@ -557,9 +561,12 @@ impl WinMfVideoEncoder {
             }
             set_codec_u32(api, &CODECAPI_AVEncMPVGOPSize, gop_frames);
             set_codec_u32(api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-            set_codec_bool(api, &CODECAPI_AVLowLatencyMode, true);
-            // NVIDIA NVENC & AMD AMF MFTs often honor AVEncCommonLowLatency in addition to AVLowLatencyMode.
-            set_codec_bool(api, &CODECAPI_AVEncCommonLowLatency, true);
+            // Low latency lets a hardware encoder hold only one frame. Whenever a game keeps the GPU
+            // busy, the capture then waits for it and drops frames.
+            if !use_hardware_d3d {
+                set_codec_bool(api, &CODECAPI_AVLowLatencyMode, true);
+                set_codec_bool(api, &CODECAPI_AVEncCommonLowLatency, true);
+            }
         }
 
         // Extract optional sequence header (SPS/PPS) if encoder already exposes it on output type.
@@ -594,11 +601,10 @@ impl WinMfVideoEncoder {
             let converter = GpuNv12Converter::new(
                 gpu.device.clone(),
                 gpu.context.clone(),
-                src_w,
-                src_h,
-                out_w,
-                out_h,
+                (src_w, src_h),
+                (out_w, out_h),
                 using_10bit_p010,
+                NV12_POOL_SIZE,
             )?;
             Nv12InputPath::ZeroCopyGpu {
                 _dxgi_manager: dxgi_manager,
@@ -645,6 +651,8 @@ impl WinMfVideoEncoder {
             input_stream_id,
             output_stream_id,
             last_output_pts_us: None,
+            in_flight: VecDeque::new(),
+            max_in_flight: NV12_POOL_SIZE - 1,
         })
     }
 }
@@ -698,6 +706,75 @@ impl VideoEncoder for WinMfVideoEncoder {
             .as_mut()
             .ok_or_else(|| EncodeError::EncodeFailed("pipeline uninitialized".into()))?;
 
+        let mut emitted = Vec::new();
+        let codec = self.config.codec;
+        let default_dur_us = (self.default_frame_duration_hns / 10).max(1) as u32;
+
+        if pipe.is_async {
+            // Wait up to 150 ms for the MFT to request input (non-blocking poll prevents TDR deadlocks).
+            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+            // A picture must not be drawn over while the encoder still reads it.
+            while pipe.pending_need_inputs == 0 || pipe.in_flight.len() >= pipe.max_in_flight {
+                let ev_opt = {
+                    let ev_gen = pipe.event_gen.as_ref().ok_or_else(|| {
+                        EncodeError::EncodeFailed("missing event generator".into())
+                    })?;
+                    unsafe {
+                        ev_gen
+                            .GetEvent(windows::Win32::Media::MediaFoundation::MF_EVENT_FLAG_NO_WAIT)
+                    }
+                };
+                match ev_opt {
+                    Ok(ev) => {
+                        let ev_type = unsafe { ev.GetType().map_err(mf_err("Event::GetType"))? };
+                        if ev_type == METransformNeedInput.0 as u32 {
+                            pipe.pending_need_inputs += 1;
+                        } else if ev_type == METransformHaveOutput.0 as u32 {
+                            if let Some(pkt) = pull_mft_output(
+                                pipe,
+                                codec,
+                                default_dur_us,
+                                &mut self.track_config,
+                            )? {
+                                emitted.push(pkt);
+                            }
+                        } else if ev_type == MEError.0 as u32 {
+                            let status = unsafe { ev.GetStatus().err() };
+                            return Err(EncodeError::EncodeFailed(format!(
+                                "Async MFT signaled MEError (GPU TDR / encoder fault): {status:?}"
+                            )));
+                        }
+                    }
+                    Err(_) => {
+                        if std::time::Instant::now() >= wait_deadline {
+                            if pipe.pending_need_inputs > 0 && pipe.last_output_pts_us.is_none() {
+                                // This encoder returns nothing before it has more frames.
+                                pipe.max_in_flight += 4;
+                                if let Nv12InputPath::ZeroCopyGpu { converter, .. } =
+                                    &mut pipe.input_path
+                                {
+                                    converter.replace_pool(
+                                        pipe.max_in_flight + 1,
+                                        pipe.using_10bit_p010,
+                                    )?;
+                                }
+                                break;
+                            }
+                            // This frame is dropped. The caller restarts an encoder that stays
+                            // stuck.
+                            if emitted.is_empty() {
+                                return Err(EncodeError::EncodeFailed(
+                                    "the encoder made no progress for 150 ms".into(),
+                                ));
+                            }
+                            return Ok(emitted);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            }
+        }
+
         // 1. Convert BGRA8 / HDR RGBA16F -> NV12/P010 and build IMFSample (GPU zero-copy or SW staging).
         let effective_hdr_mode =
             if self.config.hdr_mode == HdrMode::PreserveHdr10 && !pipe.using_10bit_p010 {
@@ -739,61 +816,9 @@ impl VideoEncoder for WinMfVideoEncoder {
             }
         };
 
-        let mut emitted = Vec::new();
-        let codec = self.config.codec;
-        let default_dur_us = (self.default_frame_duration_hns / 10).max(1) as u32;
-
         // 3. Pump Async or Sync MFT cleanly.
         if pipe.is_async {
-            // Wait up to 150 ms for the MFT to request input (non-blocking poll prevents TDR deadlocks).
-            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
-            while pipe.pending_need_inputs == 0 {
-                let ev_opt = {
-                    let ev_gen = pipe.event_gen.as_ref().ok_or_else(|| {
-                        EncodeError::EncodeFailed("missing event generator".into())
-                    })?;
-                    unsafe {
-                        ev_gen
-                            .GetEvent(windows::Win32::Media::MediaFoundation::MF_EVENT_FLAG_NO_WAIT)
-                    }
-                };
-                match ev_opt {
-                    Ok(ev) => {
-                        let ev_type = unsafe { ev.GetType().map_err(mf_err("Event::GetType"))? };
-                        if ev_type == METransformNeedInput.0 as u32 {
-                            pipe.pending_need_inputs += 1;
-                        } else if ev_type == METransformHaveOutput.0 as u32 {
-                            if let Some(pkt) = pull_mft_output(
-                                pipe,
-                                codec,
-                                default_dur_us,
-                                &mut self.track_config,
-                            )? {
-                                emitted.push(pkt);
-                            }
-                        } else if ev_type == MEError.0 as u32 {
-                            let status = unsafe { ev.GetStatus().err() };
-                            return Err(EncodeError::EncodeFailed(format!(
-                                "Async MFT signaled MEError (GPU TDR / encoder fault): {status:?}"
-                            )));
-                        }
-                    }
-                    Err(_) => {
-                        if std::time::Instant::now() >= wait_deadline {
-                            if emitted.is_empty() {
-                                // The caller drops this frame, and restarts the encoder if it
-                                // stays stuck.
-                                return Err(EncodeError::EncodeFailed(
-                                    "the encoder took no input for 150 ms".into(),
-                                ));
-                            }
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                }
-            }
-
+            pipe.in_flight.push_back(frame.pts_us);
             if force_keyframe || self.frames_submitted == 0 {
                 if let Some(api) = &pipe.codec_api {
                     set_codec_u32(api, &CODECAPI_AVEncVideoForceKeyFrame, 1);
@@ -1251,8 +1276,11 @@ fn pull_mft_output(
         _ => raw_pts_us,
     };
     pipe.last_output_pts_us = Some(pts_us);
+    while pipe.in_flight.front().is_some_and(|&t| t <= pts_us) {
+        pipe.in_flight.pop_front();
+    }
 
-    // Lesson #1: Explicit keyframe flag directly from MF hardware encoder + IDR NAL verification.
+    // Explicit keyframe flag directly from MF hardware encoder + IDR NAL verification.
     let clean_point = unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) } != 0;
     let is_keyframe = clean_point || bitstream_contains_idr(codec, &data_vec);
     let format = match codec {

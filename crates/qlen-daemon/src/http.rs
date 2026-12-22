@@ -445,11 +445,19 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
         ("GET", "/api/status") => {
             let st = state.runtime.live_status();
             let cfg = state.config.lock().clone();
+            // Saving, deleting or renaming a file changes this time.
+            let clips_dir = state.runtime.clips_dir.lock().clone();
+            let library_changed_ms = std::fs::metadata(clips_dir)
+                .and_then(|dir| dir.modified())
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|time| time.as_millis() as u64);
             write_json_response(
                 &mut stream,
                 200,
                 cors,
                 &serde_json::json!({
+                    "library_changed_ms": library_changed_ms,
                     "state": st.state,
                     "elapsed_secs": st.elapsed_secs,
                     "ring_buffered_secs": st.ring_buffered_secs,
@@ -464,6 +472,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                     "capture_target": cfg.capture_target,
                     "hotkeys": cfg.hotkeys,
                     "hotkey_conflicts": *state.runtime.hotkey_conflicts.lock(),
+                    "show_settings": state.runtime.show_settings.swap(false, Ordering::Relaxed),
                 }),
             )
         }

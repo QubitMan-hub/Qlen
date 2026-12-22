@@ -12,8 +12,8 @@ use std::time::Instant;
 use parking_lot::Mutex;
 use qlen_core::{
     check_github_release, cleanup_stale_old_binary, default_clips_dir, default_config_path,
-    download_verify_and_apply_update, load_or_init_config, repair_fmp4_in_place, AppConfig,
-    RecorderState, DEFAULT_GITHUB_REPO,
+    download_verify_and_apply_update, load_or_init_config, repair_fmp4_in_place, RecorderState,
+    DEFAULT_GITHUB_REPO,
 };
 use qlen_export::{plan_export, ExportPlan, ExportPreset};
 #[cfg(target_os = "linux")]
@@ -40,15 +40,6 @@ use crate::ipc::{
     IpcCommand, IpcServer,
 };
 use crate::selftest::{run_probe, run_selftest_core, run_selftest_live};
-
-/// How the tray daemon launches the on-demand OS WebView UI window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UiLaunchStrategy {
-    /// Unified single-binary mode: spawns `std::env::current_exe()` with `--ui` or `--settings`.
-    SelfExeFlag,
-    /// Multi-binary developer mode: spawns sibling `qlen-ui-shell`.
-    SiblingShellBinary,
-}
 
 /// How much of the bookmark hotkey to claim. Alt+M is a common shortcut in other programs, so it is
 /// only taken while it can do something.
@@ -273,8 +264,9 @@ fn show_daemon_fatal_error(title: &str, message: &str) {
     }
 }
 
-/// Waits up to 5 seconds for `old_pid` to terminate after an atomic self-update before deleting
-/// `.old` or acquiring global hotkeys / single-instance mutex.
+/// Waits up to 15 seconds for `old_pid` to terminate after an atomic self-update before deleting
+/// `.old` or acquiring global hotkeys / single-instance mutex. A long recording may still have to
+/// be finished, and giving up too early would leave no Qlen running.
 pub fn wait_for_pid_exit(old_pid: u32) {
     if old_pid == 0 || old_pid == std::process::id() {
         return;
@@ -287,14 +279,14 @@ pub fn wait_for_pid_exit(old_pid: u32) {
         };
         unsafe {
             if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, old_pid) {
-                let _ = WaitForSingleObject(handle, 5000);
+                let _ = WaitForSingleObject(handle, 15_000);
                 let _ = CloseHandle(handle);
             }
         }
     }
     #[cfg(unix)]
     {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             let alive = unsafe { libc::kill(old_pid as libc::pid_t, 0) } == 0;
             if !alive {
@@ -495,13 +487,39 @@ pub fn focus_existing_ui_window() -> bool {
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetForegroundWindow, ShowWindow, SW_RESTORE,
+            IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
         };
         if let Some(hwnd) = existing_ui_window() {
             unsafe {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+                // Only for a minimized window: it would shrink a maximized one.
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
                 let _ = SetForegroundWindow(hwnd);
             }
+            return true;
+        }
+    }
+    false
+}
+
+/// Closes the open Qlen window and returns `true` if there was one. A window only works with the
+/// daemon that opened it: after an update or a restart, every button in it would fail.
+fn close_ui_window() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+        };
+        if let Some(hwnd) = existing_ui_window() {
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            // Only one window process may run, so the next one has to wait for this one.
+            wait_for_pid_exit(pid);
             return true;
         }
     }
@@ -793,14 +811,17 @@ pub fn set_desktop_shortcut(enabled: bool) -> Result<Option<PathBuf>, String> {
 
 /// Starts the headless native tray daemon (`0.000%` idle CPU, `<10 MB` private RAM, zero WebView
 /// initialization inside the daemon process).
-pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) -> ExitCode {
+pub fn run_daemon_serve(open_ui_on_launch: bool) -> ExitCode {
     let Some(_singleton) = SingleInstanceGuard::try_acquire() else {
         // Another Qlen daemon is already running: focus or open the UI window cleanly and exit.
         if !focus_existing_ui_window() {
-            spawn_ui_on_demand(ui_strategy, false);
+            spawn_ui_on_demand(false);
         }
         return ExitCode::SUCCESS;
     };
+
+    // Left over from a daemon that was updated or crashed. It is replaced by a working one below.
+    let open_ui_on_launch = close_ui_window() || open_ui_on_launch;
 
     if let Ok(exe) = env::current_exe() {
         cleanup_stale_old_binary(&exe);
@@ -898,8 +919,13 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
                 TrayAction::DropBookmark => {
                     run_user_action(&rt_tray, &hud_tray, HotkeyAction::AddBookmark);
                 }
-                TrayAction::OpenLibrary | TrayAction::OpenSettings => {
-                    spawn_ui_on_demand(ui_strategy, matches!(action, TrayAction::OpenSettings));
+                TrayAction::OpenLibrary => spawn_ui_on_demand(false),
+                TrayAction::OpenSettings => {
+                    if focus_existing_ui_window() {
+                        rt_tray.show_settings.store(true, Ordering::Relaxed);
+                    } else {
+                        spawn_ui_on_demand(true);
+                    }
                 }
                 TrayAction::Quit => {
                     let _ = rt_tray.handle_command(IpcCommand::Shutdown);
@@ -996,7 +1022,7 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
     // First-launch / manual launch clarity: open the clean UI window immediately unless started
     // with `--background` (e.g. OS login autostart).
     if open_ui_on_launch {
-        spawn_ui_on_demand(ui_strategy, false);
+        spawn_ui_on_demand(false);
     }
 
     info!(
@@ -1033,7 +1059,9 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
 
     #[cfg(not(target_os = "macos"))]
     {
-        if let Err(err) = server.run_until_shutdown() {
+        let served = server.run_until_shutdown();
+        close_ui_window();
+        if let Err(err) = served {
             eprintln!("IPC server terminated with error: {err}");
             return ExitCode::FAILURE;
         }
@@ -1041,48 +1069,17 @@ pub fn run_daemon_serve(ui_strategy: UiLaunchStrategy, open_ui_on_launch: bool) 
     }
 }
 
-pub fn spawn_ui_on_demand(strategy: UiLaunchStrategy, open_settings: bool) {
+fn spawn_ui_on_demand(open_settings: bool) {
     if focus_existing_ui_window() {
         return;
     }
     let Ok(exe) = env::current_exe() else {
         return;
     };
-
-    let (target_exe, flag) = match strategy {
-        UiLaunchStrategy::SelfExeFlag => (exe, if open_settings { "--settings" } else { "--ui" }),
-        UiLaunchStrategy::SiblingShellBinary => {
-            let bin_name = if cfg!(target_os = "windows") {
-                "qlen-ui-shell.exe"
-            } else {
-                "qlen-ui-shell"
-            };
-            (
-                exe.with_file_name(bin_name),
-                if open_settings { "--settings" } else { "" },
-            )
-        }
-    };
-
-    let mut cmd = Command::new(&target_exe);
-    if !flag.is_empty() {
-        cmd.arg(flag);
+    let flag = if open_settings { "--settings" } else { "--ui" };
+    if let Err(err) = Command::new(&exe).arg(flag).spawn() {
+        warn!(path = %exe.display(), error = %err, "Failed to open the Qlen window");
     }
-    if let Err(err) = cmd.spawn() {
-        warn!(path = %target_exe.display(), error = %err, "Failed to spawn on-demand Qlen UI");
-    }
-}
-
-pub fn run_daemon_status_summary() -> ExitCode {
-    let cfg = AppConfig::default();
-    info!(
-        os = std::env::consts::OS,
-        arch = std::env::consts::ARCH,
-        codec = cfg.video_codec.as_str(),
-        instant_replay = cfg.instant_replay_enabled,
-        "Qlen daemon ready"
-    );
-    ExitCode::SUCCESS
 }
 
 /// Executes first-class Qlen CLI subcommands (`probe`, `status`, `record`, `clip`, `mark`,

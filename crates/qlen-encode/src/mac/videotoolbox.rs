@@ -234,7 +234,7 @@ struct VtCallbackState {
 }
 
 /// Probes genuinely available Apple VideoToolbox **hardware-accelerated** encoders
-/// (`RequireHardwareAcceleratedVideoEncoder = true`) for H.264, HEVC 10-bit, and AV1 (M3/M4).
+/// (`RequireHardwareAcceleratedVideoEncoder = true`) for H.264, HEVC 10-bit, and AV1.
 pub fn probe_videotoolbox_encoders() -> EncodeResult<Vec<EncoderCapability>> {
     let mut caps = Vec::new();
     let hw_spec = create_hw_required_encoder_spec();
@@ -750,7 +750,7 @@ extern "C" fn vt_output_callback(
         return;
     }
 
-    // Lesson #1: Explicit encoder keyframe detection via kCMSampleAttachmentKey_NotSync.
+    // Explicit encoder keyframe detection via kCMSampleAttachmentKey_NotSync.
     let mut is_keyframe = true;
     let attachments = unsafe { CMSampleBufferGetSampleAttachmentsArray(sample_buffer, false) };
     if !attachments.is_null() && unsafe { CFArrayGetCount(attachments) } > 0 {

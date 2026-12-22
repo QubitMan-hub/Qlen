@@ -77,7 +77,7 @@ extern "C" {
 }
 
 /// Enumerates CoreAudio input & output devices with native sample rates, channel counts,
-/// and hardware Bluetooth transport detection (ZergVOD Lesson #16).
+/// and hardware Bluetooth transport detection.
 pub fn list_coreaudio_devices() -> AudioResult<Vec<AudioDeviceInfo>> {
     let default_in = get_default_device(K_AUDIO_HARDWARE_PROP_DEFAULT_INPUT);
     let default_out = get_default_device(K_AUDIO_HARDWARE_PROP_DEFAULT_OUTPUT);

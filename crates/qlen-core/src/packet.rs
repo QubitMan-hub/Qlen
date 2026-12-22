@@ -21,7 +21,7 @@ pub enum BitstreamFormat {
 
 /// A single compressed video or audio access unit emitted directly by an encoder.
 ///
-/// ZergVOD Lesson #1: `is_keyframe` is tagged explicitly by the encoder (never guessed
+/// `is_keyframe` is tagged explicitly by the encoder (never guessed
 /// from container cadence or wall-clock intervals) so every replay clip begins on byte 0
 /// of an IDR keyframe.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,5 +49,14 @@ impl EncodedPacket {
 
     pub fn is_video_keyframe(&self) -> bool {
         self.media == MediaKind::Video && self.is_keyframe
+    }
+
+    /// Whether this belongs in a file whose first picture is at `start_us`. Sound cannot be cut at
+    /// that exact point, so the file starts with the packet that is closest to it.
+    pub(crate) fn plays_after(&self, start_us: i64) -> bool {
+        match self.media {
+            MediaKind::Video => self.pts_us >= start_us,
+            MediaKind::Audio => self.pts_us + i64::from(self.duration_us / 2) >= start_us,
+        }
     }
 }

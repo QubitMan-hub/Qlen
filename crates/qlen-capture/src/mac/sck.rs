@@ -32,7 +32,6 @@ type QlenSckErrorCallback = extern "C" fn(ctx: *mut c_void, err_utf8: *const c_c
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
-    fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
 }
 
@@ -88,7 +87,7 @@ pub struct MacGpuFrame {
     pub height: u32,
 }
 
-// SAFETY: `CVPixelBufferRef` is reference-counted via CoreFoundation (`CFRetain`/`CFRelease`)
+// SAFETY: `CVPixelBufferRef` is reference-counted via CoreFoundation (`CFRelease` on drop)
 // and passed read-only to `VTCompressionSessionEncodeFrame`.
 unsafe impl Send for MacGpuFrame {}
 unsafe impl Sync for MacGpuFrame {}
@@ -108,10 +107,6 @@ impl MacGpuFrame {
 
     pub fn pixel_buffer_raw(&self) -> *mut c_void {
         self.pixel_buffer
-    }
-
-    pub fn retained_raw(&self) -> *mut c_void {
-        unsafe { CFRetain(self.pixel_buffer.cast()) as *mut c_void }
     }
 }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds a clean 1-download Qlen.dmg containing Qlen.app (Concept D icon, Info.plist, permissions).
+# Builds a clean 1-download Qlen.dmg containing Qlen.app (icon, Info.plist, permissions).
 # Usage: ./packaging/macos/build_dmg.sh <path-to-Qlen-binary> <version> <arch> <output-dir>
 
 BIN_PATH="${1:?missing Qlen binary path}"
@@ -24,7 +24,7 @@ chmod +x "$APP_DIR/Contents/MacOS/Qlen"
 
 sed "s/__QLEN_VERSION__/${VERSION}/g" "$REPO_ROOT/packaging/macos/Info.plist" > "$APP_DIR/Contents/Info.plist"
 
-# Assemble macOS multi-resolution .icns from Concept D PNG masters.
+# Assemble macOS multi-resolution .icns from PNG masters.
 PNG_DIR="$REPO_ROOT/assets/icons/png"
 cp "$PNG_DIR/qlen-16.png"  "$ICONSET_DIR/icon_16x16.png"
 cp "$PNG_DIR/qlen-32.png"  "$ICONSET_DIR/icon_16x16@2x.png"

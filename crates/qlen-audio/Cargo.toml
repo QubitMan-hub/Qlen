@@ -16,7 +16,6 @@ qlen-core.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bytes.workspace = true
-libc = "0.2"
 libloading = "0.8"
 parking_lot.workspace = true
 tracing.workspace = true

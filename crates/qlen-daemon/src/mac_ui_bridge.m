@@ -213,7 +213,7 @@ void qlen_mac_ui_init(
             [win setIgnoresMouseEvents:YES];
             [win setLevel:NSFloatingWindowLevel];
             [win setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary)];
-            // Lesson #6: Hardware exclude HUD window from screen capture!
+            // Hardware exclude HUD window from screen capture!
             [win setSharingType:NSWindowSharingNone];
             ctrl.hudExcluded = ([win sharingType] == NSWindowSharingNone);
 

@@ -125,7 +125,7 @@ pub struct PlannedRegistration {
     pub is_primary: bool,
 }
 
-/// Plans hotkey registrations following ZergVOD Lesson #18:
+/// Plans hotkey registrations:
 /// 1. Register all primary hotkeys first.
 /// 2. Add `+Shift`, `+Ctrl`, and `+Ctrl+Shift` combat-modifier tolerance variants ONLY when
 ///    they do not collide with any primary hotkey or previously planned variant.

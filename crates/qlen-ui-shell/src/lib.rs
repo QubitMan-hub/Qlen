@@ -1,5 +1,5 @@
 //! Shared native OS WebView window shell (`tao` + `wry`) used by both the unified portable
-//! `Qlen` binary (`--ui` / `--settings`) and the standalone `qlen-ui-shell` dev binary.
+//! `Qlen` binary (`--ui` / `--settings`).
 
 use std::fs;
 use std::io::{Read, Write};
@@ -18,8 +18,8 @@ use qlen_daemon::runner::{
 };
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoop};
-use tao::window::{Icon, WindowBuilder};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::window::{Fullscreen, Icon, WindowBuilder};
 use wry::{WebContext, WebViewBuilder};
 
 /// Launches the on-demand native OS WebView window and terminates completely on close (`0 MB` UI RAM).
@@ -63,14 +63,16 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
 
     let app_url = format!("http://127.0.0.1:{http_port}/?token={token}&view={initial_view}");
 
-    let event_loop = EventLoop::new();
+    // Carries whether the player wants the whole screen.
+    let event_loop = EventLoopBuilder::<bool>::with_user_event().build();
+    let fullscreen = event_loop.create_proxy();
     let mut wb = WindowBuilder::new()
         .with_title("Qlen")
         .with_inner_size(LogicalSize::new(1180.0, 760.0))
         .with_min_inner_size(LogicalSize::new(780.0, 520.0))
         .with_visible(false); // Keep hidden until dark titlebar & #0B0C10 WebView are ready (zero flash).
 
-    if let Some(icon) = build_concept_d_window_icon() {
+    if let Some(icon) = build_window_icon() {
         wb = wb.with_window_icon(Some(icon));
     }
 
@@ -102,12 +104,26 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
     let _ = fs::create_dir_all(&webview_data_dir);
     let mut web_context = WebContext::new(Some(webview_data_dir));
 
-    let webview_res = WebViewBuilder::with_web_context(&mut web_context)
+    let builder = WebViewBuilder::with_web_context(&mut web_context)
         .with_background_color((11, 12, 16, 255)) // #0B0C10 Obsidian
         .with_devtools(cfg!(debug_assertions))
         .with_drag_drop_handler(|_| true) // Prevent accidental file-drop navigation hijack.
-        .with_url(&app_url)
-        .build(&window);
+        .with_ipc_handler(move |message| {
+            let _ = fullscreen.send_event(message.body() == "fullscreen");
+        })
+        .with_url(&app_url);
+    #[cfg(not(target_os = "linux"))]
+    let webview_res = builder.build(&window);
+    // A plain window handle only works on X11, the GTK container also works on Wayland.
+    #[cfg(target_os = "linux")]
+    let webview_res = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        match window.default_vbox() {
+            Some(container) => builder.build_gtk(container),
+            None => builder.build(&window),
+        }
+    };
 
     let _webview = match webview_res {
         Ok(wv) => wv,
@@ -126,6 +142,10 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
+        // On its own, a WebView only fills its window. macOS does this part itself.
+        if let (Event::UserEvent(on), false) = (&event, cfg!(target_os = "macos")) {
+            window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+        }
         if let Event::WindowEvent {
             event: WindowEvent::CloseRequested,
             ..
@@ -226,8 +246,8 @@ fn show_fatal_error(title: &str, message: &str) {
     }
 }
 
-/// Renders a crisp 32x32 RGBA Concept D Split Aperture Q window icon with zero external image crates.
-fn build_concept_d_window_icon() -> Option<Icon> {
+/// Renders a crisp 32x32 RGBA Split Aperture Q window icon with zero external image crates.
+fn build_window_icon() -> Option<Icon> {
     const SIZE: usize = 32;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
     let cx = 15.5f32;
@@ -312,6 +332,6 @@ mod tests {
         assert!(html.contains(":focus-visible"));
         assert!(html.contains("prefers-reduced-motion"));
         assert!(html.contains("tabular-nums"));
-        assert!(build_concept_d_window_icon().is_some());
+        assert!(build_window_icon().is_some());
     }
 }

@@ -83,7 +83,7 @@ extern "C" {
 }
 
 /// Enumerates attached macOS displays via CoreGraphics with physical Retina pixel resolution,
-/// refresh rate, and HDR/EDR color-space detection (ZergVOD Lesson #7).
+/// refresh rate, and HDR/EDR color-space detection.
 pub fn enumerate_macos_monitors() -> CaptureResult<Vec<MonitorInfo>> {
     let main_id = unsafe { CGMainDisplayID() };
     let mut ids = [0u32; 16];

@@ -38,7 +38,7 @@ pub enum PixelFormat {
     Rgb10A2Unorm,
 }
 
-/// Source color space detected from compositor/swapchain metadata (Lesson #7).
+/// Source color space detected from compositor/swapchain metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ColorSpace {
     #[default]
@@ -53,7 +53,7 @@ impl ColorSpace {
     }
 }
 
-/// How HDR displays are encoded (Lesson #7: tone-map to SDR by default so Discord/YouTube look right).
+/// How HDR displays are encoded (tone-map to SDR by default so Discord/YouTube look right).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum HdrMode {

@@ -8,7 +8,7 @@ use tracing::warn;
 use crate::codec::{HdrMode, VideoCodec};
 use crate::error::CoreResult;
 
-/// Current configuration schema version (Lesson #21: corrupt configs reset directly to this).
+/// Current configuration schema version (corrupt configs reset directly to this).
 pub const CURRENT_CONFIG_VERSION: u32 = 2;
 /// The default of version 1, for every screen size and frame rate.
 const OLD_DEFAULT_VIDEO_KBPS: u32 = 16_000;
@@ -47,7 +47,7 @@ pub enum MicInputMode {
     AutoSafe,
     /// Capture a specific named/ID device.
     Specific(String),
-    /// Disable microphone capture completely (Lesson #16: preserves Bluetooth A2DP Hi-Fi).
+    /// Disable microphone capture completely (preserves Bluetooth A2DP Hi-Fi).
     None,
 }
 
@@ -63,7 +63,7 @@ pub struct AudioConfig {
     pub excluded_app_hint: Option<String>,
     pub mic_mode: MicInputMode,
     pub mic_gate_enabled: bool,
-    /// Optional 1-click pure-Rust RNNoise (`nnnoiseless`) mic cleanup (Stage 2 #7; false = strict bypass).
+    /// Optional 1-click pure-Rust RNNoise (`nnnoiseless`) mic cleanup (false = strict bypass).
     pub clean_mic_rnnoise: bool,
     pub mix_limiter_enabled: bool,
     pub xlr_auto_center: bool,
@@ -115,7 +115,7 @@ impl Default for HotkeyConfig {
 #[serde(default)]
 pub struct AppConfig {
     pub version: u32,
-    /// Lesson #19: Instant Replay is ON by default (0% CPU when idle/no target active).
+    /// Instant Replay is ON by default (0% CPU when idle/no target active).
     pub instant_replay_enabled: bool,
     pub replay_duration_secs: u32,
     /// Upper limit. The buffer only takes what the replay length and quality need.
@@ -271,7 +271,7 @@ impl ConfigLoadOutcome {
 }
 
 /// Loads `AppConfig` atomically, resetting corrupt files cleanly to `CURRENT_CONFIG_VERSION`
-/// without executing legacy migrations (ZergVOD Lesson #21).
+/// without executing legacy migrations.
 pub fn load_or_init_config(path: &Path) -> CoreResult<ConfigLoadOutcome> {
     if !path.exists() {
         let cfg = AppConfig::default();
@@ -353,7 +353,7 @@ pub fn sanitize_config(cfg: &mut AppConfig) {
     cfg.keyframe_interval_secs = cfg.keyframe_interval_secs.clamp(1, 5);
 }
 
-/// Writes any JSON payload atomically via `<file>.tmp` + `sync_all()` + rename (Lesson #21).
+/// Writes any JSON payload atomically via `<file>.tmp` + `sync_all()` + rename.
 pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> CoreResult<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {

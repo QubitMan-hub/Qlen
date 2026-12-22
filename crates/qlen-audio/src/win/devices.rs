@@ -13,7 +13,7 @@ use windows::Win32::System::Com::{
 };
 
 use crate::dsp::classify_speaker_layout;
-use crate::{AudioDeviceInfo, AudioError, AudioResult, SpeakerLayout};
+use crate::{AudioDeviceInfo, AudioError, AudioResult};
 
 pub fn ensure_com_mta() {
     unsafe {
@@ -173,7 +173,7 @@ pub fn looks_like_bluetooth(name: &str) -> bool {
 }
 
 /// Checks whether the active default playback & mic devices belong to the same Bluetooth headset
-/// (ZergVOD Lesson #16: warns user so they can pick `Microphone: None` to preserve A2DP Hi-Fi).
+/// (warns user so they can pick `Microphone: None` to preserve A2DP Hi-Fi).
 pub fn detect_same_bluetooth_headset(devices: &[AudioDeviceInfo]) -> Option<String> {
     let def_out = devices
         .iter()
@@ -201,19 +201,4 @@ pub fn detect_same_bluetooth_headset(devices: &[AudioDeviceInfo]) -> Option<Stri
         ));
     }
     None
-}
-
-/// Returns human-readable layout label for UI diagnostics ("Test audio").
-pub fn format_layout_label(layout: SpeakerLayout) -> &'static str {
-    match layout {
-        SpeakerLayout::Mono => "Mono",
-        SpeakerLayout::Stereo => "Stereo",
-        SpeakerLayout::Surround21 => "2.1",
-        SpeakerLayout::Quad => "Quad",
-        SpeakerLayout::Surround51 => "5.1",
-        SpeakerLayout::Surround51Side => "5.1 Side",
-        SpeakerLayout::Surround71 => "7.1",
-        SpeakerLayout::Atmos714 => "7.1.4 Atmos",
-        SpeakerLayout::Unknown(_) => "Multi-Ch",
-    }
 }

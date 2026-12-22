@@ -467,7 +467,7 @@ pub mod mac {
         }
     }
 
-    /// Native macOS `NSStatusItem` menu bar icon + `NSMenu` using Concept D Split Aperture Q icons.
+    /// Native macOS `NSStatusItem` menu bar icon + `NSMenu` using Split Aperture Q icons.
     pub struct NativeTray;
 
     impl NativeTray {
@@ -614,7 +614,7 @@ pub mod linux {
         #[zbus(property)]
         fn icon_pixmap(&self) -> Vec<SniPixmap> {
             let visual = self.state.lock().visual;
-            vec![(32, 32, render_concept_d_argb32(visual))]
+            vec![(32, 32, render_icon_argb32(visual))]
         }
 
         #[zbus(property)]
@@ -787,7 +787,7 @@ pub mod linux {
     }
 
     /// Zero-GTK Linux system tray implemented directly over D-Bus (`org.kde.StatusNotifierItem`
-    /// + `com.canonical.dbusmenu`) with Concept D Split Aperture Q Idle/Armed/Recording icons.
+    /// + `com.canonical.dbusmenu`) with Split Aperture Q Idle/Armed/Recording icons.
     pub struct NativeTray {
         state: Arc<Mutex<LinuxTrayState>>,
         notify: Arc<Condvar>,
@@ -933,7 +933,7 @@ pub mod linux {
     }
 
     /// Renders a 32x32 ARGB32 (big-endian per SNI spec) Split Aperture Q icon with semantic tail color.
-    fn render_concept_d_argb32(state: TrayVisualState) -> Vec<u8> {
+    fn render_icon_argb32(state: TrayVisualState) -> Vec<u8> {
         let size = 32usize;
         let mut argb = vec![0u8; size * size * 4];
         let (tr, tg, tb) = match state {

@@ -38,7 +38,7 @@ fn ll_state() -> &'static Mutex<Option<LlHookState>> {
     LL_HOOK_STATE.get_or_init(|| Mutex::new(None))
 }
 
-/// Windows global hotkey service implementing ZergVOD Lesson #18:
+/// Windows global hotkey service:
 /// - Registers all primary hotkeys first, then non-colliding `+Shift`/`+Ctrl` combat variants.
 /// - If another app (such as NVIDIA ShadowPlay on `Alt+F10`) owns a hotkey (`err 1409`), installs
 ///   a read-only pass-through `WH_KEYBOARD_LL` observer that NEVER blocks keys and dispatches
@@ -161,13 +161,13 @@ fn hotkey_thread_main(
                 );
             }
             Err(err) => {
-                warn!(
-                    action = ?reg.action,
-                    combo = %format_combo(&reg.combo),
-                    error = %err,
-                    "RegisterHotKey conflicted (e.g. ShadowPlay owns binding); enabling read-only LL observer"
-                );
                 if reg.is_primary {
+                    warn!(
+                        action = ?reg.action,
+                        combo = %format_combo(&reg.combo),
+                        error = %err,
+                        "Another program owns this shortcut; watching the keyboard instead"
+                    );
                     conflicts.push(reg.action);
                 }
                 fallback_entries.push(FallbackEntry {

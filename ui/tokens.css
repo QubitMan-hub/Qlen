@@ -1,6 +1,4 @@
-/* Qlen Design System Tokens (Obsidian / Snow / Vermilion)
- * Authoritative palette for qlen-ui-shell, overlay HUD, and web/docs surfaces.
- */
+/* Qlen design tokens (Obsidian / Snow / Vermilion), described in docs/DESIGN.md. */
 
 :root {
   color-scheme: dark;
@@ -25,15 +23,11 @@
 
   /* Brand & Semantic Accents */
   --qlen-accent: #FF3B30;           /* Vermilion Signal Red (Record, primary CTA, active trim) */
-  --qlen-accent-hover: #FF5147;
-  --qlen-accent-soft: rgba(255, 59, 48, 0.14);
-  --qlen-accent-ring: rgba(255, 59, 48, 0.40);
 
   --qlen-status-armed: #F59E0B;     /* Warm Amber (Replay buffer armed / ready) */
   --qlen-status-armed-soft: rgba(245, 158, 11, 0.14);
 
   --qlen-status-saved: #22C55E;     /* Calm Emerald (Clip saved / copied to clipboard) */
-  --qlen-status-saved-soft: rgba(34, 197, 94, 0.14);
 
   --qlen-status-idle: #A1A1AA;
 
@@ -44,15 +38,11 @@
   /* Radii (Swiss / Hardware Precision) */
   --qlen-radius-sm: 6px;
   --qlen-radius-md: 10px;
-  --qlen-radius-lg: 14px;
-  --qlen-radius-pill: 9999px;
 
   /* Shadows */
   --qlen-shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--qlen-border-default);
-  --qlen-shadow-hud: 0 8px 24px rgba(0, 0, 0, 0.65), inset 0 1px 0 var(--qlen-rim-top);
 
   /* Motion */
   --qlen-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --qlen-dur-fast: 120ms;
-  --qlen-dur-med: 200ms;
 }

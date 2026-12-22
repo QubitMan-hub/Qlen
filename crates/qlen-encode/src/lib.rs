@@ -78,7 +78,7 @@ pub trait VideoEncoder: Send {
         frame: &CapturedFrame,
         force_keyframe: bool,
     ) -> EncodeResult<Vec<EncodedPacket>>;
-    /// Drains all queued frames cleanly before session stop (ZergVOD Lesson #2).
+    /// Drains all queued frames cleanly before session stop.
     fn flush(&mut self) -> EncodeResult<Vec<EncodedPacket>>;
 }
 
@@ -89,7 +89,7 @@ pub trait EncodeBackend: Send + Sync {
 }
 
 /// Runs a zero-copy GPU probe with one automatic retry so transient startup compositor/driver
-/// glitches never permanently downgrade a user to CPU encoding (ZergVOD Lesson #5).
+/// glitches never permanently downgrade a user to CPU encoding.
 pub fn probe_with_single_retry<F>(mut probe_fn: F) -> EncodeResult<Vec<EncoderCapability>>
 where
     F: FnMut() -> EncodeResult<Vec<EncoderCapability>>,

@@ -4,16 +4,16 @@
 
 <p align="center">
   <a href="https://github.com/QubitMan-hub/Qlen/releases/latest/download/Qlen.exe"><img src="assets/brand/download.svg" alt="Download Qlen for Windows 10/11" height="72"></a><br>
-  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/Qlen/releases/latest">v0.2.1</a></b> &middot; Windows 10/11 (x64) &middot; ~3.9 MB single .exe &middot; <a href="https://github.com/QubitMan-hub/Qlen/releases">macOS (.dmg) &amp; Linux (.AppImage) previews</a></sub><br>
+  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/Qlen/releases/latest">v0.2.2</a></b> &middot; Windows 10/11 (x64) &middot; ~3.9 MB single .exe &middot; <a href="https://github.com/QubitMan-hub/Qlen/releases">macOS (.dmg) &amp; Linux (.AppImage) previews</a></sub><br>
   <sub><a href="https://github.com/QubitMan-hub/Qlen/actions/workflows/ci.yml">3-OS CI Passing</a> &middot; <a href="LICENSE">GPL-3.0</a> &middot; Dropping a &#9733; Star on the repo helps a ton!</sub>
 </p>
 
-Got tired of screen recorders turning my PC into a space heater, chewing through my SSD, or forcing an account login just to save a 30-second clip, so I built **Qlen**. With Instant Replay off it sits in your tray at **0% CPU** and **~3 MB private RAM**. With replay armed it uses **2 to 3% CPU**, writes nothing to your SSD, and **Alt+F10** pulls the last 2 minutes straight out of RAM.
+Got tired of screen recorders turning my PC into a space heater, chewing through my SSD, or forcing an account login just to save a 30-second clip, so I built **Qlen**. With Instant Replay off it sits in your tray at **0% CPU** and **~3 MB private RAM**. With replay armed it uses about **3% CPU** (4 to 5% while a real game runs), writes nothing to your SSD, and **Alt+F10** pulls the last 2 minutes straight out of RAM.
 
 ## Highlights
 
 - **3.9 MB single executable, zero bloat:** Pure Rust. No Electron, no background browser, no forced accounts, no ads, no watermarks, no telemetry. Close the viewer window and UI RAM drops straight back to **0 MB**.
-- **True zero-copy GPU capture:** Keeps frames on your GPU from capture straight into hardware encoding (NVENC, Intel Quick Sync, AMD AMF on Windows) at **2 to 3% CPU** for 1080p60 with audio.
+- **True zero-copy GPU capture:** Keeps frames on your GPU from capture straight into hardware encoding (NVENC, Intel Quick Sync, AMD AMF on Windows) at about **3% CPU** for 1080p60 with audio. When a game maxes out your GPU, frames wait their turn instead of getting dropped.
 - **Sharp and true to your screen:** Bitrate follows your resolution, frame rate and codec, spends data on motion instead of still screens, and colors match exact BT.709 or BT.2020 values and are tagged in every file.
 - **In-RAM replay buffer + crash-safe recording:** Keeps your rolling replay buffer in RAM (**0 bytes** of SSD wear while gaming) and writes long recordings as fragmented MP4 with automatic in-place repair if your PC crashes or loses power.
 - **Clean, separated audio:** Captures system/game audio and mic on synced 48 kHz AAC tracks with Bluetooth A2DP protection, XLR auto-centering, adaptive noise gate, and optional pure-Rust `nnnoiseless` (RNNoise) mic cleanup.
@@ -31,11 +31,12 @@ Got tired of screen recorders turning my PC into a space heater, chewing through
 | Metric | Qlen |
 | :--- | :--- |
 | **In the tray, replay off** | `0.00%` CPU, `~3 MB` private RAM |
-| **Replay armed, screen in motion** | `2 to 3%` CPU with 3 audio tracks, `~1.3%` without audio (HEVC `~3.3%`, 120 fps `~4%`) |
+| **Replay armed, on the desktop** | `2 to 3%` CPU with 3 audio tracks, `~1.3%` without audio (HEVC `~3.3%`, 120 fps `~4%`) |
+| **Replay armed, in a real game** | `4 to 5%` CPU, measured over a one-hour session |
 | **RAM while replay is armed** | `~200 MB` for graphics driver and encoder, plus the clip itself: up to `~300 MB` for 2 minutes of fast motion, far less on a calm screen |
 | **UI window when closed** | `0 MB` RAM (on-demand OS WebView exits cleanly) |
 | **SSD writes while replay-armed** | `0 bytes` (RAM ring buffer) |
-| **Instant Replay save time** | `~43 ms` (direct fast-start MP4 mux) |
+| **Instant Replay save time** | `~30 ms` for 10 seconds, `~0.5 s` for a full 2 minutes of fast gameplay (300 MB) |
 | **Discord 10 MB export** | `~5 s` for a 15-second clip |
 | **Binary size** | `~3.9 MB` single `Qlen.exe` |
 
@@ -58,6 +59,14 @@ Run the live hardware probe or core selftest:
 ```bash
 cargo run --release --bin Qlen -- probe
 cargo run --release --bin Qlen -- selftest
+```
+
+Pull requests are welcome. Please run these first, CI checks the same on Windows, macOS and Linux:
+
+```bash
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
 ```
 
 </details>

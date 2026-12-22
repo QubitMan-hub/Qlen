@@ -424,7 +424,7 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
         };
     let save_ms = save_start.elapsed().as_secs_f64() * 1000.0;
 
-    // 2. Write versioned `.qlen.json` sidecar with a sample Alt+M marker (Stage 1 #2).
+    // 2. Write versioned `.qlen.json` sidecar with a sample Alt+M marker.
     let sidecar_path = sidecar_path_for_clip(&out_path);
     let now_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -455,7 +455,7 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // 3. Also verify real encoded packets through crash-safe fMP4 + in-place repair (Stage 1 #1).
+    // 3. Also verify real encoded packets through crash-safe fMP4 + in-place repair.
     let fmp4_path = env::temp_dir().join("qlen_m1_live_fmp4.mp4");
     let fmp4_ok = (|| -> Result<u64, String> {
         let mut fw =

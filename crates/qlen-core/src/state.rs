@@ -17,7 +17,7 @@ pub enum RecorderState {
     Recording,
     /// Flushing replay ring snapshot to MP4 (<100 ms).
     SavingReplay,
-    /// Draining encoder queue + atomic tail snapshot before closing session (Lesson #2).
+    /// Draining encoder queue + atomic tail snapshot before closing session.
     Stopping,
     /// Recoverable error state (e.g., capture target lost).
     Error,
@@ -89,8 +89,7 @@ impl Default for StateMachine {
     }
 }
 
-/// Tracks active recording directories so startup crash-recovery never touches a live session
-/// (ZergVOD Lesson #4).
+/// Tracks active recording directories so startup crash-recovery never touches a live session.
 #[derive(Debug, Default)]
 pub struct ActiveSessionRegistry {
     /// One entry per session: the last one may still be closing its file when the next starts.
@@ -113,10 +112,6 @@ impl ActiveSessionRegistry {
 
     pub fn is_active(&self, dir: &Path) -> bool {
         self.active_dirs.lock().iter().any(|d| d == dir)
-    }
-
-    pub fn active_count(&self) -> usize {
-        self.active_dirs.lock().len()
     }
 }
 
@@ -161,9 +156,7 @@ mod tests {
         {
             let _guard = reg.register(dir.clone());
             assert!(reg.is_active(&dir));
-            assert_eq!(reg.active_count(), 1);
         }
         assert!(!reg.is_active(&dir));
-        assert_eq!(reg.active_count(), 0);
     }
 }

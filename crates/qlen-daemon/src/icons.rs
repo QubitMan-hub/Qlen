@@ -1,4 +1,4 @@
-/// Embedded Split Aperture Q (Concept D) tray icons for dark and light OS taskbars (~3.5 KB total).
+/// Embedded Split Aperture Q tray icons for dark and light OS taskbars (~3.5 KB total).
 pub const TRAY_IDLE_DARK_PNG: &[u8] =
     include_bytes!("../../../assets/icons/png/qlen-tray-idle-32.png");
 pub const TRAY_ARMED_DARK_PNG: &[u8] =

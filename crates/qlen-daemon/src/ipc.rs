@@ -4,13 +4,12 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use qlen_core::{
     atomic_write_json, default_clips_dir, default_local_data_dir, repair_fmp4_in_place,
-    ActiveSessionRegistry, AppConfig, MarkerKind, MonotonicClock, RecorderState, StateMachine,
-    SystemMonotonicClock, TimelineMarker,
+    ActiveSessionRegistry, AppConfig, MarkerKind, RecorderState, StateMachine, TimelineMarker,
 };
 use qlen_export::{plan_export, ExportPlan, ExportPreset};
 use qlen_hotkey::HotkeyAction;
@@ -103,7 +102,7 @@ type HotkeyReloadHook = Arc<dyn Fn(bool) + Send + Sync>;
 pub struct DaemonRuntime {
     pub config: Arc<Mutex<AppConfig>>,
     pub clips_dir: Mutex<PathBuf>,
-    pub clock: SystemMonotonicClock,
+    started: Instant,
     pub active_sessions: Arc<ActiveSessionRegistry>,
     engine: Option<Arc<LiveCaptureEngine>>,
     state_machine: Mutex<StateMachine>,
@@ -115,6 +114,8 @@ pub struct DaemonRuntime {
     hotkey_reload_hook: Mutex<Option<HotkeyReloadHook>>,
     /// Actions whose hotkey another app uses too.
     pub hotkey_conflicts: Mutex<Vec<HotkeyAction>>,
+    /// Set by the tray when the window is already open. The window asks every second.
+    pub show_settings: AtomicBool,
 }
 
 impl DaemonRuntime {
@@ -124,7 +125,7 @@ impl DaemonRuntime {
         Self {
             config: Arc::new(Mutex::new(config)),
             clips_dir: Mutex::new(clips_dir),
-            clock: SystemMonotonicClock::new(),
+            started: Instant::now(),
             active_sessions: Arc::new(ActiveSessionRegistry::new()),
             engine: None,
             state_machine: Mutex::new(StateMachine::new()),
@@ -135,7 +136,12 @@ impl DaemonRuntime {
             wake_port: AtomicU16::new(0),
             hotkey_reload_hook: Mutex::new(None),
             hotkey_conflicts: Mutex::new(Vec::new()),
+            show_settings: AtomicBool::new(false),
         }
+    }
+
+    fn uptime_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
     }
 
     /// Creates a production live runtime sharing `config` with `LoopbackHttpServer` and wired
@@ -146,7 +152,7 @@ impl DaemonRuntime {
         Self {
             config,
             clips_dir: Mutex::new(clips_dir),
-            clock: SystemMonotonicClock::new(),
+            started: Instant::now(),
             active_sessions,
             engine: Some(engine),
             state_machine: Mutex::new(StateMachine::new()),
@@ -157,6 +163,7 @@ impl DaemonRuntime {
             wake_port: AtomicU16::new(0),
             hotkey_reload_hook: Mutex::new(None),
             hotkey_conflicts: Mutex::new(Vec::new()),
+            show_settings: AtomicBool::new(false),
         }
     }
 
@@ -229,7 +236,7 @@ impl DaemonRuntime {
                 elapsed_secs: self
                     .session_start_ms
                     .lock()
-                    .map(|s| self.clock.now_ms().saturating_sub(s) / 1_000)
+                    .map(|s| self.uptime_ms().saturating_sub(s) / 1_000)
                     .unwrap_or(0),
                 markers_in_session: self.markers.lock().len(),
                 ..Default::default()
@@ -281,7 +288,7 @@ impl DaemonRuntime {
                     "daemon online",
                     Some(serde_json::json!({
                         "state": st.state,
-                        "uptime_ms": self.clock.now_ms(),
+                        "uptime_ms": self.uptime_ms(),
                         "elapsed_secs": st.elapsed_secs,
                         "ring_buffered_secs": st.ring_buffered_secs,
                         "ring_ram_bytes": st.ring_ram_bytes,
@@ -317,7 +324,7 @@ impl DaemonRuntime {
                         Err(err) => IpcResponse::err(err),
                     };
                 }
-                let now_ms = self.clock.now_ms();
+                let now_ms = self.uptime_ms();
                 let t_ms = self
                     .session_start_ms
                     .lock()
@@ -434,7 +441,7 @@ impl DaemonRuntime {
         }
         match sm.transition(RecorderState::Recording) {
             Ok(_) => {
-                *self.session_start_ms.lock() = Some(self.clock.now_ms());
+                *self.session_start_ms.lock() = Some(self.uptime_ms());
                 self.markers.lock().clear();
                 IpcResponse::ok(
                     "recording started",

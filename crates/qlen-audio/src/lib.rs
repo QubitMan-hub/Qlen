@@ -41,7 +41,7 @@ pub enum AudioTrackRole {
     Microphone,
 }
 
-/// Speaker channel layout parsed from OS channel masks (Lesson #10: 2.1..7.1.4 Atmos).
+/// Speaker channel layout parsed from OS channel masks (2.1..7.1.4 Atmos).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SpeakerLayout {
     Mono,
@@ -207,58 +207,5 @@ pub fn default_backend() -> Box<dyn AudioBackend> {
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         Box::new(StubAudioBackend)
-    }
-}
-
-/// Detects whether a 2-channel microphone frame shows classic single-input XLR interface skew
-/// (>20 dB difference between Left and Right channels, ZergVOD Lesson #11).
-pub fn detect_xlr_single_channel(interleaved_stereo: &[f32]) -> Option<usize> {
-    if interleaved_stereo.len() < 4 {
-        return None;
-    }
-    let mut sum_sq_l = 0.0f64;
-    let mut sum_sq_r = 0.0f64;
-    let mut frames = 0usize;
-    for pair in interleaved_stereo.as_chunks::<2>().0 {
-        let l = f64::from(pair[0]);
-        let r = f64::from(pair[1]);
-        sum_sq_l += l * l;
-        sum_sq_r += r * r;
-        frames += 1;
-    }
-    if frames == 0 {
-        return None;
-    }
-    let rms_l = (sum_sq_l / frames as f64).sqrt();
-    let rms_r = (sum_sq_r / frames as f64).sqrt();
-    const ACTIVE_FLOOR: f64 = 1e-4;
-    const RATIO_20DB: f64 = 10.0;
-
-    if rms_l > ACTIVE_FLOOR && rms_l > rms_r * RATIO_20DB {
-        Some(0)
-    } else if rms_r > ACTIVE_FLOOR && rms_r > rms_l * RATIO_20DB {
-        Some(1)
-    } else {
-        None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detects_left_only_xlr_mic_and_preserves_true_stereo() {
-        let mut left_only = Vec::new();
-        let mut stereo = Vec::new();
-        for i in 0..256 {
-            let s = ((i as f32) * 0.1).sin() * 0.3;
-            left_only.push(s);
-            left_only.push(0.0005);
-            stereo.push(s);
-            stereo.push(s * 0.8);
-        }
-        assert_eq!(detect_xlr_single_channel(&left_only), Some(0));
-        assert_eq!(detect_xlr_single_channel(&stereo), None);
     }
 }

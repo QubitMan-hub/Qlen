@@ -1,4 +1,4 @@
-//! Capture-excluded floating recording/replay HUD pill (DESIGN.md Section 4B + ZergVOD Lesson #6).
+//! Capture-excluded floating recording/replay HUD pill (DESIGN.md Section 4B).
 //!
 //! Renders a minimal 28px obsidian pill (`#171A21`) with a 1px rim border, tabular monospace timer,
 //! and semantic status dot (`#FF3B30` recording, `#F59E0B` replay armed, `#22C55E` saved toast),
@@ -7,14 +7,8 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HudMode {
     Hidden,
-    #[allow(dead_code)]
-    Armed,
-    Recording {
-        elapsed_secs: u64,
-    },
-    SavedToast {
-        message: String,
-    },
+    Recording { elapsed_secs: u64 },
+    SavedToast { message: String },
 }
 
 #[cfg(target_os = "windows")]
@@ -106,7 +100,6 @@ pub mod win {
     fn dot_and_label(mode: HudMode) -> (COLORREF, String) {
         match mode {
             HudMode::Hidden => (ARMED_AMBER, String::new()),
-            HudMode::Armed => (ARMED_AMBER, "ARMED".to_string()),
             HudMode::Recording { elapsed_secs } => {
                 let m = elapsed_secs / 60;
                 let s = elapsed_secs % 60;
@@ -300,7 +293,7 @@ pub mod win {
                 return;
             };
 
-            // Lesson #6: Exclude HUD pill from all screen captures immediately.
+            // Exclude HUD pill from all screen captures immediately.
             if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() {
                 excluded.store(true, Ordering::SeqCst);
             } else {
@@ -496,7 +489,6 @@ pub mod mac {
         pub fn set_mode(&self, mode: HudMode) {
             match mode {
                 HudMode::Hidden => unsafe { qlen_mac_hud_update(0, 0, ptr::null()) },
-                HudMode::Armed => unsafe { qlen_mac_hud_update(1, 0, ptr::null()) },
                 HudMode::Recording { elapsed_secs } => unsafe {
                     qlen_mac_hud_update(2, elapsed_secs, ptr::null())
                 },

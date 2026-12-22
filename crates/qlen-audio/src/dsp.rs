@@ -7,7 +7,7 @@ use crate::SpeakerLayout;
 /// Target internal processing sample rate across Qlen's entire audio graph (48 kHz stereo).
 pub const TARGET_SAMPLE_RATE: u32 = 48_000;
 
-/// Standard Windows `WAVEFORMATEXTENSIBLE.dwChannelMask` speaker bit positions (Lesson #10).
+/// Standard Windows `WAVEFORMATEXTENSIBLE.dwChannelMask` speaker bit positions.
 pub const SPEAKER_FRONT_LEFT: u32 = 0x1;
 pub const SPEAKER_FRONT_RIGHT: u32 = 0x2;
 pub const SPEAKER_FRONT_CENTER: u32 = 0x4;
@@ -49,7 +49,7 @@ pub fn classify_speaker_layout(channels: u16, channel_mask: u32) -> SpeakerLayou
     }
 }
 
-/// Exact speaker-mask symmetric stereo downmixer (ZergVOD Lesson #10).
+/// Exact speaker-mask symmetric stereo downmixer.
 ///
 /// Parses `dwChannelMask` (Windows) / OS layout bitmask so 2.1, Quad, 5.1, 5.1 Side, 7.1,
 /// and 7.1.4 Dolby Atmos/Spatial Audio downmix symmetrically with zero LFE imbalance.
@@ -192,7 +192,7 @@ fn speaker_bit_stereo_weight(flag: u32) -> (f32, f32) {
 }
 
 /// Phase-continuous stereo resampler supporting 8 kHz to 384 kHz -> 48 kHz across audio AND
-/// silent packets (ZergVOD Lesson #9: eliminates `AUTOCONVERTPCM` static on 44.1/96/192 kHz DACs).
+/// silent packets (eliminates `AUTOCONVERTPCM` static on 44.1/96/192 kHz DACs).
 #[derive(Debug, Clone)]
 pub struct PhaseContinuousResampler {
     in_rate: u32,
@@ -217,10 +217,6 @@ impl PhaseContinuousResampler {
             prev_r: 0.0,
             has_prev: false,
         }
-    }
-
-    pub fn is_passthrough(&self) -> bool {
-        self.in_rate == self.out_rate
     }
 
     /// Resamples interleaved stereo `[L, R, ...]` continuously, preserving fractional phase across calls.
@@ -277,7 +273,7 @@ impl PhaseContinuousResampler {
     }
 }
 
-/// Stateful 2-channel XLR single-input auto-centerer (ZergVOD Lesson #11).
+/// Stateful 2-channel XLR single-input auto-centerer.
 ///
 /// Smoothly detects interfaces (Focusrite Scarlett, Behringer, Audient, GoXLR) where Input 1 (L)
 /// or Input 2 (R) is active and the other channel is >20 dB quieter, centering to mono while
@@ -355,7 +351,7 @@ impl XlrAutoCenter {
     }
 }
 
-/// 80 ms burst jitter-tolerant timeline synchronizer (ZergVOD Lesson #12).
+/// 80 ms burst jitter-tolerant timeline synchronizer.
 ///
 /// USB 1 ms SOF jitter, Bluetooth A2DP/HFP batching, and virtual audio drivers (Sonar, VoiceMeeter)
 /// burst 40-80 ms packets. This stays strictly contiguous within +/-80 ms during active audio and
@@ -462,7 +458,7 @@ impl HighPass80Hz {
     }
 }
 
-/// Adaptive soft microphone noise gate (ZergVOD Lesson #17).
+/// Adaptive soft microphone noise gate.
 ///
 /// Learns steady analog preamp hiss (even loud -30 dBFS hiss) over rolling 0.5s minimum windows,
 /// attenuating smoothly to -34 dB idle, 5 ms attack to exact 1.0 unity gain, and 440 ms hold.
@@ -509,7 +505,8 @@ impl AdaptiveMicGate {
         }
     }
 
-    pub fn current_gain(&self) -> f32 {
+    #[cfg(test)]
+    fn current_gain(&self) -> f32 {
         self.gain
     }
 
@@ -589,7 +586,7 @@ impl AdaptiveMicGate {
     }
 }
 
-/// Optional pure-Rust RNNoise (`nnnoiseless`) clean-mic processor (Stage 2 #7).
+/// Optional pure-Rust RNNoise (`nnnoiseless`) clean-mic processor.
 ///
 /// Strictly bypasses audio bit-for-bit untouched when disabled so studio mics never degrade.
 /// Operates on 48 kHz mono/stereo frames in 480-sample (10 ms) blocks with <1% CPU.
@@ -614,14 +611,6 @@ impl CleanMicDenoiser {
             out_l: VecDeque::with_capacity(960),
             out_r: VecDeque::with_capacity(960),
         }
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
     }
 
     /// Processes interleaved 48 kHz stereo `f32` samples in place. When disabled, returns immediately
@@ -678,7 +667,7 @@ impl CleanMicDenoiser {
 }
 
 /// Transparent soft-knee peak limiter above -1.3 dBFS (`~0.861` linear) for the composite Mix track
-/// (ZergVOD Lesson #17: loud game + boosted mic peaks never digitally clip).
+/// (loud game + boosted mic peaks never digitally clip).
 #[derive(Debug, Clone, Copy)]
 pub struct SoftKneeLimiter {
     threshold: f32,
@@ -782,6 +771,27 @@ mod tests {
     }
 
     #[test]
+    fn a_mic_on_one_channel_is_centered_and_a_stereo_mic_is_not() {
+        let voice = |right: f32| -> Vec<f32> {
+            (0..256)
+                .flat_map(|i| {
+                    let s = (i as f32 * 0.1).sin() * 0.3;
+                    [s, s * right]
+                })
+                .collect()
+        };
+        let mut center = XlrAutoCenter::new(true);
+        let mut left_only = voice(0.001);
+        center.process_in_place(&mut left_only);
+        assert_eq!(left_only, voice(1.0));
+
+        let mut center = XlrAutoCenter::new(true);
+        let mut stereo = voice(0.8);
+        center.process_in_place(&mut stereo);
+        assert_eq!(stereo, voice(0.8));
+    }
+
+    #[test]
     fn burst_jitter_tracker_stays_contiguous_within_80ms_and_resyncs_large_gaps() {
         let mut jt = BurstJitterTracker::new(48_000);
         let p0 = jt.align_pts_us(1_000_000, 480, false); // 10 ms packet
@@ -854,7 +864,7 @@ mod tests {
         dn.process_in_place(&mut bypassed);
         assert_eq!(bypassed, orig, "disabled denoiser must be bit-exact bypass");
 
-        dn.set_enabled(true);
+        let mut dn = CleanMicDenoiser::new(true);
         let mut processed = vec![0.0f32; 480 * 2];
         for (i, pair) in processed.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let s = (i as f32 * 0.05).sin() * 0.2;

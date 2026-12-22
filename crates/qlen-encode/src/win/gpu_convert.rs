@@ -65,7 +65,7 @@ fn fit_rect(src_w: u32, src_h: u32, out_w: u32, out_h: u32) -> RECT {
 }
 
 /// Embedded HLSL shader for GPU-only HDR (linear scRGB 80-nit=1.0) -> SDR Rec.709 ACES tone-mapping
-/// (ZergVOD Lesson #7: prevents washed-out/blown-out clips on OLED HDR monitors with 0% CPU cost).
+/// (prevents washed-out/blown-out clips on OLED HDR monitors with 0% CPU cost).
 const HDR_TONEMAP_HLSL: &str = r#"
 Texture2D<float4> srcTex : register(t0);
 SamplerState linSamp : register(s0);
@@ -385,6 +385,9 @@ struct HdrShaderPass {
     is_pq: bool,
 }
 
+/// Pictures that can wait in the encoder, plus the one being drawn.
+pub const NV12_POOL_SIZE: usize = 8;
+
 /// 100% GPU-resident converter: WGC `BGRA8`/`RGBA16F` -> hardware `NV12` VRAM textures for MF MFT.
 pub struct GpuNv12Converter {
     device: ID3D11Device,
@@ -410,11 +413,10 @@ impl GpuNv12Converter {
     pub fn new(
         device: ID3D11Device,
         context: ID3D11DeviceContext,
-        src_width: u32,
-        src_height: u32,
-        out_width: u32,
-        out_height: u32,
+        (src_width, src_height): (u32, u32),
+        (out_width, out_height): (u32, u32),
         ten_bit_p010: bool,
+        pool_size: usize,
     ) -> EncodeResult<Self> {
         let out_width = out_width & !1; // NV12/P010 require even dimensions
         let out_height = out_height & !1;
@@ -454,10 +456,7 @@ impl GpuNv12Converter {
                 .map_err(|e| EncodeError::InitFailed(format!("CreateVideoProcessor failed: {e}")))?
         };
 
-        // 8 VRAM NV12 surfaces: generous headroom so async NVENC/AMF/QSV MFTs never read an
-        // in-flight texture being overwritten by the next frame.
-        const NV12_POOL_SIZE: usize = 8;
-        let mut nv12_pool = Vec::with_capacity(NV12_POOL_SIZE);
+        let mut nv12_pool = Vec::with_capacity(pool_size);
         let nv12_desc = D3D11_TEXTURE2D_DESC {
             Width: out_width,
             Height: out_height,
@@ -479,7 +478,7 @@ impl GpuNv12Converter {
         };
         vpov_desc.Anonymous.Texture2D.MipSlice = 0;
 
-        for _ in 0..NV12_POOL_SIZE {
+        for _ in 0..pool_size {
             let mut tex: Option<ID3D11Texture2D> = None;
             unsafe {
                 device
@@ -523,6 +522,19 @@ impl GpuNv12Converter {
             hdr_pass: None,
             shaders,
         })
+    }
+
+    /// Continues with new textures. The encoder keeps the old ones alive for as long as it reads them.
+    pub fn replace_pool(&mut self, pool_size: usize, ten_bit_p010: bool) -> EncodeResult<()> {
+        *self = Self::new(
+            self.device.clone(),
+            self.context.clone(),
+            self.last_src_dims,
+            (self.out_width, self.out_height),
+            ten_bit_p010,
+            pool_size,
+        )?;
+        Ok(())
     }
 
     /// Converts a GPU-resident WGC texture (SDR BGRA8 or HDR RGBA16F) into an NV12 GPU texture
@@ -1377,7 +1389,7 @@ mod tests {
             }
         };
         let Ok(mut conv) =
-            GpuNv12Converter::new(dev.clone(), ctx.clone(), 256, 256, 512, 256, false)
+            GpuNv12Converter::new(dev.clone(), ctx.clone(), (256, 256), (512, 256), false, 2)
         else {
             return;
         };
@@ -1398,7 +1410,7 @@ mod tests {
         assert_near(yuv(&bytes, pitch, 256, 256, 128), RED_709, 3);
 
         let Ok(mut conv) =
-            GpuNv12Converter::new(dev.clone(), ctx.clone(), 256, 256, 256, 256, true)
+            GpuNv12Converter::new(dev.clone(), ctx.clone(), (256, 256), (256, 256), true, 2)
         else {
             return;
         };

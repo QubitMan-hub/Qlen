@@ -10,7 +10,7 @@ pub struct ReplaySnapshot {
     pub packets: Vec<EncodedPacket>,
     /// Original PTS (microseconds) of the starting video keyframe before rebasing.
     pub origin_pts_us: i64,
-    /// Actual PTS span covered by the video track in microseconds (Lesson #3: exact PTS duration).
+    /// Actual PTS span covered by the video track in microseconds (exact PTS duration).
     pub video_duration_us: u64,
     /// Total encoded payload bytes in the snapshot.
     pub total_bytes: usize,
@@ -31,10 +31,8 @@ pub struct RingStats {
 ///
 /// Guarantees:
 /// - **Zero SSD wear while buffering** (everything stays in bounded RAM).
-/// - **Keyframe-exact boundaries (Lesson #1):** Every `snapshot_replay` begins on byte 0
+/// - **Keyframe-exact boundaries:** Every `snapshot_replay` begins on byte 0
 ///   of an encoder-tagged video IDR keyframe (`is_keyframe == true`).
-/// - **Atomic tail snapshot + drain (Lesson #2):** `drain_from_first_keyframe` returns all
-///   buffered packets atomically after encoder flush so trailing frames are never dropped.
 #[derive(Debug)]
 pub struct EncodedPacketRing {
     packets: VecDeque<EncodedPacket>,
@@ -172,16 +170,9 @@ impl EncodedPacketRing {
             .ok_or(CoreError::NoKeyframeInRing)?;
         let origin_pts_us = self.packets[start_idx].pts_us;
 
-        Ok(build_rebased_snapshot(
-            self.packets.iter().skip(start_idx),
-            origin_pts_us,
-        ))
-    }
-
-    pub fn drain_from_first_keyframe(&mut self) -> CoreResult<ReplaySnapshot> {
-        let snap = self.snapshot_replay(None)?;
-        self.clear();
-        Ok(snap)
+        // Not only what is stored after the keyframe: the encoder returns a picture later than the
+        // sound of the same moment.
+        Ok(build_rebased_snapshot(&self.packets, origin_pts_us))
     }
 
     pub fn clear(&mut self) {
@@ -191,20 +182,20 @@ impl EncodedPacketRing {
     }
 }
 
-fn build_rebased_snapshot<'a>(
-    iter: impl Iterator<Item = &'a EncodedPacket>,
+fn build_rebased_snapshot(
+    buffered: &VecDeque<EncodedPacket>,
     origin_pts_us: i64,
 ) -> ReplaySnapshot {
     let mut packets = Vec::new();
     let mut total_bytes = 0usize;
     let mut max_video_end_us: u64 = 0;
 
-    for pkt in iter {
-        if pkt.pts_us < origin_pts_us {
+    for pkt in buffered {
+        if !pkt.plays_after(origin_pts_us) {
             continue;
         }
-        let rebased_pts = pkt.pts_us.saturating_sub(origin_pts_us);
-        let rebased_dts = pkt.dts_us.saturating_sub(origin_pts_us);
+        let rebased_pts = pkt.pts_us.saturating_sub(origin_pts_us).max(0);
+        let rebased_dts = pkt.dts_us.saturating_sub(origin_pts_us).max(0);
         let mut cloned = pkt.clone();
         cloned.pts_us = rebased_pts;
         cloned.dts_us = rebased_dts;
@@ -257,6 +248,26 @@ mod tests {
             format: BitstreamFormat::Raw,
             data: Bytes::from(vec![0xCD; size]),
         }
+    }
+
+    #[test]
+    fn a_clip_keeps_the_sound_that_was_stored_before_its_keyframe() {
+        // The encoder is 60 ms late, the sound is not.
+        let mut ring = EncodedPacketRing::with_limits(10_000_000, 1024 * 1024);
+        for pts_ms in [0, 21, 43, 64, 85, 107] {
+            ring.push(make_audio(pts_ms, 16));
+        }
+        ring.push(make_video(50, true, 16));
+        ring.push(make_video(67, false, 16));
+        let sound: Vec<i64> = ring
+            .snapshot_replay(None)
+            .expect("snapshot")
+            .packets
+            .iter()
+            .filter(|p| p.media == MediaKind::Audio)
+            .map(|p| p.pts_us)
+            .collect();
+        assert_eq!(sound, [0, 14_000, 35_000, 57_000]);
     }
 
     #[test]

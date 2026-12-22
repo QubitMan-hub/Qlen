@@ -66,7 +66,7 @@ impl ExportJob {
     }
 }
 
-/// 1-click export target presets (Lesson #26: Lossless-first + Discord 10/50 MB + YouTube).
+/// 1-click export target presets (Lossless-first + Discord 10/50 MB + YouTube).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportPreset {
@@ -103,7 +103,7 @@ pub enum ExportPlan {
 /// Below this total bitrate a video is no longer watchable.
 const MIN_TOTAL_KBPS: f64 = 250.0;
 
-/// Plans optimal lossless-first or target-size hardware transcode settings (Lesson #26).
+/// Plans optimal lossless-first or target-size hardware transcode settings.
 pub fn plan_export(
     preset: ExportPreset,
     source_bytes: u64,

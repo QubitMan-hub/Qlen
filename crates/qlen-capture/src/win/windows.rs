@@ -17,7 +17,7 @@ use windows_core::BOOL;
 
 use crate::{CaptureError, CaptureResult, WindowInfo};
 
-/// Known Windows 10/11 ghost, shell, and UAC/IME helper window classes to ignore (Lesson #8).
+/// Known Windows 10/11 ghost, shell, and UAC/IME helper window classes to ignore.
 const IGNORED_CLASSES: &[&str] = &[
     "Progman",
     "WorkerW",
@@ -31,7 +31,7 @@ const IGNORED_CLASSES: &[&str] = &[
     "EdgeUiInputTopWndClass",
 ];
 
-/// Enumerates real visible, non-cloaked, non-iconic top-level windows (ZergVOD Lesson #8).
+/// Enumerates real visible, non-cloaked, non-iconic top-level windows.
 pub fn enumerate_real_windows() -> CaptureResult<Vec<WindowInfo>> {
     let mut results: Vec<WindowInfo> = Vec::new();
 

@@ -23,7 +23,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use qlen_core::cleanup_stale_old_binary;
-use qlen_daemon::runner::{run_cli_command, run_daemon_serve, wait_for_pid_exit, UiLaunchStrategy};
+use qlen_daemon::runner::{run_cli_command, run_daemon_serve, wait_for_pid_exit};
 use qlen_ui_shell::{assemble_embedded_html, assert_ui_invariants, run_ui_window};
 use tracing_subscriber::EnvFilter;
 
@@ -53,12 +53,12 @@ fn main() -> ExitCode {
         // Default interactive launch: start single-instance daemon + open clean UI window immediately.
         None => {
             init_logging();
-            run_daemon_serve(UiLaunchStrategy::SelfExeFlag, true)
+            run_daemon_serve(true)
         }
         // Background tray launch (Windows autostart / explicit headless daemon): zero window spawned.
         Some("--background") | Some("serve") => {
             init_logging();
-            run_daemon_serve(UiLaunchStrategy::SelfExeFlag, false)
+            run_daemon_serve(false)
         }
         // On-demand native OS WebView window (spawned by tray menu, exits to 0 MB on close).
         Some("--ui") => run_ui_window("library"),

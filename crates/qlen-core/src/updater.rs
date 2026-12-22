@@ -379,7 +379,8 @@ impl Sha256 {
 }
 
 /// Computes lowercase hex SHA-256 digest of a byte slice.
-pub fn sha256_hex(data: &[u8]) -> String {
+#[cfg(test)]
+fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
     h.finalize_hex()

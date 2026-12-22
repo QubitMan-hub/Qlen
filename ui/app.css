@@ -490,6 +490,8 @@ button {
   max-width: 420px;
 }
 
+/* The viewer has its buttons in that corner. */
+body:has(#view-viewer:not(.hidden)) .toast { bottom: 138px; }
 .toast.is-error { border-color: rgba(255, 59, 48, 0.55); }
 .toast-icon-ok { color: var(--qlen-status-saved); }
 .toast-icon-err { color: var(--qlen-accent); }
@@ -680,7 +682,7 @@ button {
   justify-content: center;
 }
 
-/* Hover-expand volume control (ZergVOD Lesson #24) */
+/* Hover-expand volume control */
 .volume-wrap {
   display: inline-flex;
   align-items: center;
@@ -928,7 +930,7 @@ input[type="checkbox"].q-switch:checked::after {
   background: var(--qlen-bg-canvas);
 }
 
-.q-select, .q-number, .q-text {
+.q-select, .q-text {
   height: 30px;
   padding: 0 10px;
   border-radius: var(--qlen-radius-sm);

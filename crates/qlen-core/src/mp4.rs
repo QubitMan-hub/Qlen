@@ -32,25 +32,31 @@ pub struct Mp4Inspection {
     pub video_sample_count: u32,
 }
 
+/// Finds the next `00 00 01` or `00 00 00 01` at or after `pos`: its position and length.
+fn find_start_code(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
+    // Looks for the `01`. Any byte above 1 rules out the next two positions as well, so most of
+    // the data is skipped.
+    let mut i = pos + 2;
+    while let Some(&byte) = buf.get(i) {
+        match byte {
+            0 => i += 1,
+            1 if buf[i - 1] == 0 && buf[i - 2] == 0 => {
+                return Some(if i >= pos + 3 && buf[i - 3] == 0 {
+                    (i - 3, 4)
+                } else {
+                    (i - 2, 3)
+                });
+            }
+            _ => i += 3,
+        }
+    }
+    None
+}
+
 /// Splits an Annex-B byte stream into raw NAL slices (without `00 00 01` / `00 00 00 01` start codes).
 pub fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     let mut nals = Vec::new();
     let len = data.len();
-
-    let find_start_code = |buf: &[u8], mut pos: usize| -> Option<(usize, usize)> {
-        while pos + 2 < buf.len() {
-            if buf[pos] == 0 && buf[pos + 1] == 0 {
-                if buf[pos + 2] == 1 {
-                    return Some((pos, 3));
-                }
-                if pos + 3 < buf.len() && buf[pos + 2] == 0 && buf[pos + 3] == 1 {
-                    return Some((pos, 4));
-                }
-            }
-            pos += 1;
-        }
-        None
-    };
 
     if let Some((start, sc_len)) = find_start_code(data, 0) {
         let mut i = start + sc_len;
@@ -74,77 +80,87 @@ pub fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     nals
 }
 
-/// Extracts SPS/PPS (H.264) or VPS/SPS/PPS (HEVC) parameter sets from an Annex-B access unit
-/// and converts the remaining slice NALs to 4-byte length-prefixed MP4 sample format.
-fn normalize_video_sample(
-    packet: &EncodedPacket,
+/// The parts of one MP4 video sample, without copying them. Access unit delimiters are left out, and
+/// parameter sets fill the lists that are still empty.
+fn video_sample_nals<'a>(
+    packet: &'a EncodedPacket,
     codec: VideoCodec,
     sps_out: &mut Vec<Vec<u8>>,
     pps_out: &mut Vec<Vec<u8>>,
     vps_out: &mut Vec<Vec<u8>>,
-) -> Vec<u8> {
-    match (codec, packet.format) {
-        (VideoCodec::Av1, _) | (_, BitstreamFormat::Raw) => packet.data.to_vec(),
-        (_, BitstreamFormat::LengthPrefixed4) => packet.data.to_vec(),
-        (VideoCodec::H264, BitstreamFormat::AnnexB) => {
-            let mut out = Vec::with_capacity(packet.data.len() + 16);
-            for nal in split_annex_b_nals(&packet.data) {
-                if nal.is_empty() {
-                    continue;
-                }
-                let nal_type = nal[0] & 0x1F;
-                if nal_type == 7 && sps_out.is_empty() {
-                    sps_out.push(nal.to_vec());
-                } else if nal_type == 8 && pps_out.is_empty() {
-                    pps_out.push(nal.to_vec());
-                }
-                // Include non-AUD NALs (skip AUD=9 if redundant, keep parameter sets or slices cleanly).
-                if nal_type == 9 {
-                    continue;
-                }
-                let len = u32::try_from(nal.len()).unwrap_or(u32::MAX);
-                out.extend_from_slice(&len.to_be_bytes());
-                out.extend_from_slice(nal);
+) -> SampleData<'a> {
+    if codec == VideoCodec::Av1 || packet.format != BitstreamFormat::AnnexB {
+        return SampleData::Ready(&packet.data);
+    }
+    let mut nals = split_annex_b_nals(&packet.data);
+    nals.retain(|nal| {
+        let (list, delimiter) = if codec == VideoCodec::Hevc {
+            if nal.len() < 2 {
+                return false;
             }
-            out
+            let nal_type = (nal[0] >> 1) & 0x3F;
+            let list = match nal_type {
+                32 => Some(&mut *vps_out),
+                33 => Some(&mut *sps_out),
+                34 => Some(&mut *pps_out),
+                _ => None,
+            };
+            (list, nal_type == 35)
+        } else {
+            let nal_type = nal[0] & 0x1F;
+            let list = match nal_type {
+                7 => Some(&mut *sps_out),
+                8 => Some(&mut *pps_out),
+                _ => None,
+            };
+            (list, nal_type == 9)
+        };
+        if let Some(list) = list.filter(|l| l.is_empty()) {
+            list.push(nal.to_vec());
         }
-        (VideoCodec::Hevc, BitstreamFormat::AnnexB) => {
-            let mut out = Vec::with_capacity(packet.data.len() + 16);
-            for nal in split_annex_b_nals(&packet.data) {
-                if nal.len() < 2 {
-                    continue;
-                }
-                let nal_type = (nal[0] >> 1) & 0x3F;
-                if nal_type == 32 && vps_out.is_empty() {
-                    vps_out.push(nal.to_vec());
-                } else if nal_type == 33 && sps_out.is_empty() {
-                    sps_out.push(nal.to_vec());
-                } else if nal_type == 34 && pps_out.is_empty() {
-                    pps_out.push(nal.to_vec());
-                }
-                if nal_type == 35 {
-                    continue;
-                }
-                let len = u32::try_from(nal.len()).unwrap_or(u32::MAX);
-                out.extend_from_slice(&len.to_be_bytes());
-                out.extend_from_slice(nal);
-            }
-            out
+        !delimiter
+    });
+    SampleData::Nals(nals)
+}
+
+/// Borrowed from the packets, so saving a clip does not need its size in memory a second time.
+enum SampleData<'a> {
+    /// Written as it is.
+    Ready(&'a [u8]),
+    /// Each unit is written behind its 4-byte length.
+    Nals(Vec<&'a [u8]>),
+}
+
+impl SampleData<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Ready(data) => data.len(),
+            Self::Nals(nals) => nals.iter().map(|nal| 4 + nal.len()).sum(),
+        }
+    }
+
+    fn write_to(&self, writer: &mut impl Write) -> std::io::Result<()> {
+        match self {
+            Self::Ready(data) => writer.write_all(data),
+            Self::Nals(nals) => nals.iter().try_for_each(|nal| {
+                writer.write_all(&u32::try_from(nal.len()).unwrap_or(u32::MAX).to_be_bytes())?;
+                writer.write_all(nal)
+            }),
         }
     }
 }
 
-struct PreparedSample {
-    data: Vec<u8>,
+struct PreparedSample<'a> {
+    data: SampleData<'a>,
     duration_ticks: u32,
     cts_offset_ticks: i32,
     is_keyframe: bool,
     mdat_offset: u64,
 }
 
-struct PreparedAudioTrack {
+struct PreparedAudioTrack<'a> {
     config: AudioTrackConfig,
-    samples: Vec<PreparedSample>,
+    samples: Vec<PreparedSample<'a>>,
     total_ticks: u64,
 }
 
@@ -216,14 +232,14 @@ pub fn write_fast_start_mp4<W: Write>(
     let mut video_total_ticks = 0u64;
 
     for (idx, pkt) in raw_video.iter().enumerate() {
-        let payload = normalize_video_sample(
+        let payload = video_sample_nals(
             pkt,
             effective_video.codec,
             &mut effective_video.sps,
             &mut effective_video.pps,
             &mut effective_video.vps,
         );
-        if payload.is_empty() {
+        if payload.len() == 0 {
             continue;
         }
         let dur_us = if idx + 1 < raw_video.len() {
@@ -313,7 +329,7 @@ pub fn write_fast_start_mp4<W: Write>(
             };
             total_ticks = total_ticks.saturating_add(u64::from(dur_ticks));
             samples.push(PreparedSample {
-                data: pkt.data.to_vec(),
+                data: SampleData::Ready(&pkt.data),
                 duration_ticks: dur_ticks,
                 cts_offset_ticks: 0,
                 is_keyframe: true,
@@ -380,11 +396,11 @@ pub fn write_fast_start_mp4<W: Write>(
     writer.write_all(&mdat_total_size.to_be_bytes())?;
 
     for s in &video_samples {
-        writer.write_all(&s.data)?;
+        s.data.write_to(writer)?;
     }
     for track in &prepared_audio {
         for s in &track.samples {
-            writer.write_all(&s.data)?;
+            s.data.write_to(writer)?;
         }
     }
 
@@ -1072,6 +1088,26 @@ mod tests {
     use super::*;
     use crate::ring::EncodedPacketRing;
     use bytes::Bytes;
+
+    #[test]
+    fn start_codes_are_found_at_every_position() {
+        // Every byte string of length 9 made of 0, 1 and 2, against the obvious search.
+        for n in 0..3usize.pow(9) {
+            let data: Vec<u8> = (0..9).map(|d| (n / 3usize.pow(d) % 3) as u8).collect();
+            for pos in 0..3 {
+                let expected = (pos..data.len()).find_map(|p| {
+                    if data[p..].starts_with(&[0, 0, 1]) {
+                        Some((p, 3))
+                    } else if data[p..].starts_with(&[0, 0, 0, 1]) {
+                        Some((p, 4))
+                    } else {
+                        None
+                    }
+                });
+                assert_eq!(find_start_code(&data, pos), expected, "{data:?} from {pos}");
+            }
+        }
+    }
 
     #[test]
     fn hevc_header_states_the_profile_and_level_of_the_stream() {
