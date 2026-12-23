@@ -21,7 +21,7 @@ fn main() {
         res.set_manifest(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.2.2.0" processorArchitecture="*" name="Qlen" type="win32"/>
+  <assemblyIdentity version="0.2.3.0" processorArchitecture="*" name="Qlen" type="win32"/>
   <description>Qlen Zero-Copy Screen &amp; Game Recorder</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
