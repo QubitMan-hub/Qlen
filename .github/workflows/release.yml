@@ -130,11 +130,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The oldest Ubuntu here, so the files also run on older systems.
           - arch: x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-22.04
             appimagetool_sha256: "46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1"
           - arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
             appimagetool_sha256: "04f45ea45b5aa07bb2b071aed9dbf7a5185d3953b11b47358c1311f11ea94a96"
     runs-on: ${{ matrix.runner }}
     steps:
@@ -145,6 +146,8 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev desktop-file-utils
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.runner }}
       - name: Determine release version
         id: ver
         run: |

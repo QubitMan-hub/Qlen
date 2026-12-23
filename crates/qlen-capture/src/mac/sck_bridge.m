@@ -390,8 +390,10 @@ void *qlen_sck_start(
             if (is_hdr) {
                 cfg.colorSpaceName = kCGColorSpaceITUR_2100_PQ;
                 cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
-                if (@available(macOS 15.0, *)) {
-                    cfg.captureDynamicRange = SCCaptureDynamicRangeHDRCanonicalDisplay;
+                // New in macOS 15. `@available` needs a compiler library that Rust does not link.
+                if ([cfg respondsToSelector:NSSelectorFromString(@"setCaptureDynamicRange:")]) {
+                    // SCCaptureDynamicRangeHDRCanonicalDisplay
+                    [cfg setValue:@2 forKey:@"captureDynamicRange"];
                 }
             } else {
                 cfg.colorSpaceName = kCGColorSpaceSRGB;
