@@ -18,7 +18,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        # GitHub sometimes has no free arm64 Mac (macos-latest) and then cancels the job.
+        os: [windows-latest, macos-26-intel, ubuntu-latest]
 
     steps:
       - name: Checkout repository
@@ -59,8 +60,8 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           chmod +x packaging/macos/build_dmg.sh
-          ./packaging/macos/build_dmg.sh target/debug/Qlen 0.1.0 arm64 /tmp/qlen-ci-dist
-          test -s /tmp/qlen-ci-dist/Qlen-0.1.0-macos-arm64.dmg
+          ./packaging/macos/build_dmg.sh target/debug/Qlen 0.1.0 x86_64 /tmp/qlen-ci-dist
+          test -s /tmp/qlen-ci-dist/Qlen-0.1.0-macos-x86_64.dmg
 
       - name: Validate Linux Qlen.AppDir and FreeDesktop entry
         if: runner.os == 'Linux'
