@@ -295,6 +295,9 @@ pub fn load_or_init_config(path: &Path) -> CoreResult<ConfigLoadOutcome> {
                 if cfg.video_bitrate_kbps == OLD_DEFAULT_VIDEO_KBPS {
                     cfg.video_bitrate_kbps = 0;
                 }
+                if cfg.replay_max_ram_mb == OLD_DEFAULT_REPLAY_MAX_RAM_MB {
+                    cfg.replay_max_ram_mb = DEFAULT_REPLAY_MAX_RAM_MB;
+                }
                 cfg.version = CURRENT_CONFIG_VERSION;
             }
             sanitize_config(&mut cfg);
@@ -341,9 +344,6 @@ impl AppConfig {
 
 /// Brings every value into the range the recorder supports. For configs from disk and from the UI.
 pub fn sanitize_config(cfg: &mut AppConfig) {
-    if cfg.replay_max_ram_mb == OLD_DEFAULT_REPLAY_MAX_RAM_MB {
-        cfg.replay_max_ram_mb = DEFAULT_REPLAY_MAX_RAM_MB;
-    }
     cfg.fps = cfg.fps.clamp(15, 240);
     cfg.replay_duration_secs = cfg.replay_duration_secs.clamp(5, 600);
     cfg.replay_max_ram_mb = cfg.replay_max_ram_mb.clamp(32, 2048);
@@ -494,11 +494,12 @@ mod tests {
             "the old default becomes automatic"
         );
 
-        // A bitrate the user chose stays, also when it equals the old default in a new config.
+        // A value the user chose stays, also when it equals the old default in a new config.
         let chosen = load(r#"{"version":1,"video_bitrate_kbps":25000}"#);
         assert_eq!(chosen.video_bitrate_kbps, 25_000);
-        let new = load(r#"{"version":2,"video_bitrate_kbps":16000}"#);
+        let new = load(r#"{"version":2,"video_bitrate_kbps":16000,"replay_max_ram_mb":160}"#);
         assert_eq!(new.video_bitrate_kbps, 16_000);
+        assert_eq!(new.replay_max_ram_mb, 160);
     }
 
     #[test]

@@ -818,7 +818,6 @@ impl VideoEncoder for WinMfVideoEncoder {
 
         // 3. Pump Async or Sync MFT cleanly.
         if pipe.is_async {
-            pipe.in_flight.push_back(frame.pts_us);
             if force_keyframe || self.frames_submitted == 0 {
                 if let Some(api) = &pipe.codec_api {
                     set_codec_u32(api, &CODECAPI_AVEncVideoForceKeyFrame, 1);
@@ -832,6 +831,7 @@ impl VideoEncoder for WinMfVideoEncoder {
                 };
                 match in_res {
                     Ok(()) => {
+                        pipe.in_flight.push_back(frame.pts_us);
                         pipe.pending_need_inputs -= 1;
                         self.frames_submitted += 1;
                     }
@@ -848,6 +848,7 @@ impl VideoEncoder for WinMfVideoEncoder {
                         }
                         .is_ok()
                         {
+                            pipe.in_flight.push_back(frame.pts_us);
                             pipe.pending_need_inputs -= 1;
                             self.frames_submitted += 1;
                         }
