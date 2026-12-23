@@ -86,9 +86,10 @@ pub fn enumerate_linux_windows() -> CaptureResult<Vec<WindowInfo>> {
             u32::from(AtomEnum::STRING),
         )
         .unwrap_or_default();
+        // Two names. The second is the app: Firefox says "Navigator", then "firefox".
         let process_name = class_raw
             .split('\0')
-            .find(|s| !s.is_empty())
+            .rfind(|s| !s.is_empty())
             .unwrap_or("")
             .to_string();
 

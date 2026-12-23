@@ -17,9 +17,6 @@ pub enum HotkeyError {
 
     #[error("hotkey registration conflict (owned by another app)")]
     Conflict,
-
-    #[error("hotkey backend not yet implemented on this platform ({0})")]
-    UnsupportedPlatform(&'static str),
 }
 
 pub type HotkeyResult<T> = Result<T, HotkeyError>;

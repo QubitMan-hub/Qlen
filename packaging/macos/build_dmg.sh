@@ -35,11 +35,7 @@ cp "$PNG_DIR/qlen-256.png" "$ICONSET_DIR/icon_128x128@2x.png"
 cp "$PNG_DIR/qlen-256.png" "$ICONSET_DIR/icon_256x256.png"
 cp "$PNG_DIR/qlen-512.png" "$ICONSET_DIR/icon_256x256@2x.png"
 cp "$PNG_DIR/qlen-512.png" "$ICONSET_DIR/icon_512x512.png"
-if [ -f "$PNG_DIR/qlen-1024.png" ]; then
-  cp "$PNG_DIR/qlen-1024.png" "$ICONSET_DIR/icon_512x512@2x.png"
-else
-  sips -z 1024 1024 "$PNG_DIR/qlen-512.png" --out "$ICONSET_DIR/icon_512x512@2x.png" >/dev/null
-fi
+sips -z 1024 1024 "$PNG_DIR/qlen-512.png" --out "$ICONSET_DIR/icon_512x512@2x.png" >/dev/null
 iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/Qlen.icns"
 
 # Ad-hoc sign by default (or use APPLE_SIGNING_IDENTITY for Developer ID).

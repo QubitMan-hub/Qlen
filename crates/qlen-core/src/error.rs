@@ -18,9 +18,6 @@ pub enum CoreError {
     #[error("replay buffer has no video keyframe available to save")]
     NoKeyframeInRing,
 
-    #[error("invalid media packet or codec configuration: {0}")]
-    InvalidMedia(String),
-
     #[error("MP4 muxer error: {0}")]
     Mux(String),
 }

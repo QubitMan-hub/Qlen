@@ -74,7 +74,6 @@ type FnAacEncEncode = unsafe extern "C" fn(
 type FnAacEncInfo = unsafe extern "C" fn(*mut c_void, *mut FdkInfoStruct) -> c_int;
 
 struct FdkBackend {
-    _lib: Library,
     handle: *mut c_void,
     close_fn: FnAacEncClose,
     encode_fn: FnAacEncEncode,
@@ -94,6 +93,8 @@ impl FdkBackend {
             let set_param: FnAacEncoderSetParam = *lib.get(b"aacEncoder_SetParam\0").ok()?;
             let encode_fn: FnAacEncEncode = *lib.get(b"aacEncEncode\0").ok()?;
             let info_fn: FnAacEncInfo = *lib.get(b"aacEncInfo\0").ok()?;
+            // Codecs leave clean-up code that runs when a thread ends, so they stay loaded.
+            std::mem::forget(lib);
 
             let mut handle: *mut c_void = ptr::null_mut();
             if open_fn(&mut handle, 0, 2) != 0 || handle.is_null() {
@@ -124,7 +125,6 @@ impl FdkBackend {
             let max_out = (info.max_out_buf_bytes as usize).max(4096);
             Some((
                 Self {
-                    _lib: lib,
                     handle,
                     close_fn,
                     encode_fn,
@@ -194,10 +194,8 @@ impl Drop for FdkBackend {
 
 // Fallback runtime-loaded libavcodec native AAC-LC encoder (`aac` built into every Linux FFmpeg)
 const AV_SAMPLE_FMT_FLTP: c_int = 8;
-const AV_CH_LAYOUT_STEREO: u64 = 0x0000_0003;
 
-type FnAvUtilVersion = unsafe extern "C" fn() -> c_uint;
-type FnAvChannelLayoutDefault = unsafe extern "C" fn(*mut AvChannelLayout, c_int);
+type FnAvChannelLayoutDefault = unsafe extern "C" fn(*mut c_void, c_int);
 type FnAvFindEncoderByName = unsafe extern "C" fn(*const c_char) -> *const c_void;
 type FnAvAllocCtx = unsafe extern "C" fn(*const c_void) -> *mut c_void;
 type FnAvFreeCtx = unsafe extern "C" fn(*mut *mut c_void);
@@ -212,14 +210,20 @@ type FnAvFrameFree = unsafe extern "C" fn(*mut *mut c_void);
 type FnAvFrameGetBuf = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnAvFrameMakeWritable = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnAvOptSet = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, c_int) -> c_int;
+type FnAvOptFind = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_char,
+    *const c_char,
+    c_int,
+    c_int,
+) -> *const AvOptionPrefix;
 type FnAvOptSetInt = unsafe extern "C" fn(*mut c_void, *const c_char, i64, c_int) -> c_int;
 
 #[repr(C)]
-struct AvChannelLayout {
-    order: c_int,
-    nb_channels: c_int,
-    u_mask: u64,
-    opaque: *mut c_void,
+struct AvOptionPrefix {
+    name: *const c_char,
+    help: *const c_char,
+    offset: c_int,
 }
 
 #[repr(C)]
@@ -233,108 +237,35 @@ struct AvAudioFramePrefix {
     format: c_int,
 }
 
-/// Verified FFmpeg 5.1 / 6.0 (`libavutil` 57..=58) `AVFrame` layout up to `ch_layout`.
-#[repr(C)]
-struct AvFrameLayout58 {
-    data: [*mut u8; 8],
-    linesize: [c_int; 8],
-    extended_data: *mut *mut u8,
-    width: c_int,
-    height: c_int,
-    nb_samples: c_int,
-    format: c_int,
-    key_frame: c_int,
-    pict_type: c_int,
-    sample_aspect_ratio: [c_int; 2],
-    pts: i64,
-    pkt_dts: i64,
-    time_base: [c_int; 2],
-    coded_picture_number: c_int,
-    display_picture_number: c_int,
-    quality: c_int,
-    opaque: *mut c_void,
-    repeat_pict: c_int,
-    interlaced_frame: c_int,
-    top_field_first: c_int,
-    palette_has_changed: c_int,
-    reordered_opaque: i64,
-    sample_rate: c_int,
-    channel_layout: u64,
-    buf: [*mut c_void; 8],
-    extended_buf: *mut *mut c_void,
-    nb_extended_buf: c_int,
-    side_data: *mut *mut c_void,
-    nb_side_data: c_int,
-    flags: c_int,
-    color_range: c_int,
-    color_primaries: c_int,
-    color_trc: c_int,
-    colorspace: c_int,
-    chroma_location: c_int,
-    best_effort_timestamp: i64,
-    pkt_pos: i64,
-    pkt_duration: i64,
-    metadata: *mut c_void,
-    decode_error_flags: c_int,
-    channels: c_int,
-    pkt_size: c_int,
-    hw_frames_ctx: *mut c_void,
-    opaque_ref: *mut c_void,
-    crop_top: usize,
-    crop_bottom: usize,
-    crop_left: usize,
-    crop_right: usize,
-    private_ref: *mut c_void,
-    ch_layout: AvChannelLayout,
+/// Where FFmpeg keeps fields that have no setter, from the official headers.
+#[derive(Clone, Copy)]
+struct Places {
+    /// In `AVFrame`.
+    sample_rate: usize,
+    ch_layout: usize,
+    /// In `AVCodecContext`, counted from its sample rate.
+    sample_fmt: usize,
 }
 
-/// Verified FFmpeg 7.0 (`libavutil` 59) `AVFrame` layout up to `ch_layout`.
-#[repr(C)]
-struct AvFrameLayout59 {
-    data: [*mut u8; 8],
-    linesize: [c_int; 8],
-    extended_data: *mut *mut u8,
-    width: c_int,
-    height: c_int,
-    nb_samples: c_int,
-    format: c_int,
-    key_frame: c_int,
-    pict_type: c_int,
-    sample_aspect_ratio: [c_int; 2],
-    pts: i64,
-    pkt_dts: i64,
-    time_base: [c_int; 2],
-    quality: c_int,
-    opaque: *mut c_void,
-    repeat_pict: c_int,
-    interlaced_frame: c_int,
-    top_field_first: c_int,
-    palette_has_changed: c_int,
-    sample_rate: c_int,
-    buf: [*mut c_void; 8],
-    extended_buf: *mut *mut c_void,
-    nb_extended_buf: c_int,
-    side_data: *mut *mut c_void,
-    nb_side_data: c_int,
-    flags: c_int,
-    color_range: c_int,
-    color_primaries: c_int,
-    color_trc: c_int,
-    colorspace: c_int,
-    chroma_location: c_int,
-    best_effort_timestamp: i64,
-    pkt_pos: i64,
-    metadata: *mut c_void,
-    decode_error_flags: c_int,
-    pkt_size: c_int,
-    hw_frames_ctx: *mut c_void,
-    opaque_ref: *mut c_void,
-    crop_top: usize,
-    crop_bottom: usize,
-    crop_left: usize,
-    crop_right: usize,
-    private_ref: *mut c_void,
-    ch_layout: AvChannelLayout,
+/// libavcodec and the libavutil that belongs to it, from FFmpeg 8 down to 5.
+fn load_ffmpeg() -> Option<(Library, Library, Places)> {
+    [
+        (62, 180, 384, 4),
+        (61, 192, 408, 4),
+        (60, 208, 448, 8),
+        (59, 208, 448, 8),
+    ]
+    .into_iter()
+    .find_map(|(major, sample_rate, ch_layout, sample_fmt)| unsafe {
+        let avcodec = Library::new(format!("libavcodec.so.{major}")).ok()?;
+        let avutil = Library::new(format!("libavutil.so.{}", major - 2)).ok()?;
+        let places = Places {
+            sample_rate,
+            ch_layout,
+            sample_fmt,
+        };
+        Some((avcodec, avutil, places))
+    })
 }
 
 #[repr(C)]
@@ -347,8 +278,6 @@ struct AvAudioPacketPrefix {
 }
 
 struct AvAacBackend {
-    _avcodec: Library,
-    _avutil: Library,
     ctx: *mut c_void,
     frame: *mut c_void,
     pkt: *mut c_void,
@@ -363,22 +292,7 @@ struct AvAacBackend {
 
 impl AvAacBackend {
     fn try_open(sample_rate: u32, bitrate_bps: u32) -> Option<Self> {
-        let avcodec = unsafe {
-            Library::new("libavcodec.so.61")
-                .or_else(|_| Library::new("libavcodec.so.60"))
-                .or_else(|_| Library::new("libavcodec.so.59"))
-                .or_else(|_| Library::new("libavcodec.so.58"))
-                .or_else(|_| Library::new("libavcodec.so"))
-                .ok()?
-        };
-        let avutil = unsafe {
-            Library::new("libavutil.so.59")
-                .or_else(|_| Library::new("libavutil.so.58"))
-                .or_else(|_| Library::new("libavutil.so.57"))
-                .or_else(|_| Library::new("libavutil.so.56"))
-                .or_else(|_| Library::new("libavutil.so"))
-                .ok()?
-        };
+        let (avcodec, avutil, places) = load_ffmpeg()?;
         unsafe {
             let find: FnAvFindEncoderByName =
                 *avcodec.get(b"avcodec_find_encoder_by_name\0").ok()?;
@@ -397,13 +311,12 @@ impl AvAacBackend {
             let frame_make_writable: FnAvFrameMakeWritable =
                 *avutil.get(b"av_frame_make_writable\0").ok()?;
             let opt_set: FnAvOptSet = *avutil.get(b"av_opt_set\0").ok()?;
+            let opt_find: FnAvOptFind = *avutil.get(b"av_opt_find\0").ok()?;
             let opt_set_int: FnAvOptSetInt = *avutil.get(b"av_opt_set_int\0").ok()?;
-            let avutil_ver: FnAvUtilVersion = *avutil.get(b"avutil_version\0").ok()?;
-            let ch_layout_default: Option<FnAvChannelLayoutDefault> = avutil
-                .get::<FnAvChannelLayoutDefault>(b"av_channel_layout_default\0")
-                .ok()
-                .map(|s| *s);
-            let avutil_major = avutil_ver() >> 16;
+            let set_stereo: FnAvChannelLayoutDefault =
+                *avutil.get(b"av_channel_layout_default\0").ok()?;
+
+            std::mem::forget((avcodec, avutil));
 
             let cname = CString::new("aac").ok()?;
             let codec = find(cname.as_ptr());
@@ -427,7 +340,14 @@ impl AvAacBackend {
             set_i("b", i64::from(bitrate_bps.clamp(96_000, 320_000)));
             set_i("ar", i64::from(sample_rate));
             set_s("ch_layout", "stereo");
-            set_s("sample_fmt", "fltp");
+            let rate = opt_find(ctx, c"ar".as_ptr(), ptr::null(), 0, 0);
+            if !rate.is_null() {
+                let field = ctx.byte_add((*rate).offset as usize + places.sample_fmt);
+                // The default is "none". Anything else means that this is another field.
+                if *field.cast::<c_int>() == -1 {
+                    *field.cast::<c_int>() = AV_SAMPLE_FMT_FLTP;
+                }
+            }
             set_s("time_base", &format!("1/{sample_rate}"));
 
             if open2(ctx, codec, ptr::null_mut()) < 0 {
@@ -443,31 +363,11 @@ impl AvAacBackend {
                 free_ctx(&mut c);
                 return None;
             }
-            // NEVER call av_opt_set on AVFrame* (AVFrame has no AVClass* and would SIGSEGV!).
-            // Populate sample_rate and stereo ch_layout directly per verified libavutil major ABI.
-            if avutil_major >= 59 {
-                let fp = &mut *(frame.cast::<AvFrameLayout59>());
-                fp.nb_samples = AAC_FRAME_SAMPLES as c_int;
-                fp.format = AV_SAMPLE_FMT_FLTP;
-                fp.sample_rate = sample_rate as c_int;
-                if let Some(set_def) = ch_layout_default {
-                    set_def(&mut fp.ch_layout, 2);
-                } else {
-                    fp.ch_layout.order = 1; // AV_CHANNEL_ORDER_NATIVE
-                    fp.ch_layout.nb_channels = 2;
-                    fp.ch_layout.u_mask = AV_CH_LAYOUT_STEREO;
-                }
-            } else {
-                let fp = &mut *(frame.cast::<AvFrameLayout58>());
-                fp.nb_samples = AAC_FRAME_SAMPLES as c_int;
-                fp.format = AV_SAMPLE_FMT_FLTP;
-                fp.sample_rate = sample_rate as c_int;
-                fp.channel_layout = AV_CH_LAYOUT_STEREO;
-                fp.channels = 2;
-                if let Some(set_def) = ch_layout_default {
-                    set_def(&mut fp.ch_layout, 2);
-                }
-            }
+            let fp = &mut *(frame.cast::<AvAudioFramePrefix>());
+            fp.nb_samples = AAC_FRAME_SAMPLES as c_int;
+            fp.format = AV_SAMPLE_FMT_FLTP;
+            *frame.byte_add(places.sample_rate).cast::<c_int>() = sample_rate as c_int;
+            set_stereo(frame.byte_add(places.ch_layout), 2);
             if frame_get_buf(frame, 0) < 0 {
                 let mut f = frame;
                 let mut p = pkt;
@@ -479,8 +379,6 @@ impl AvAacBackend {
             }
 
             Some(Self {
-                _avcodec: avcodec,
-                _avutil: avutil,
                 ctx,
                 frame,
                 pkt,
@@ -677,5 +575,25 @@ impl AudioEncoder for LinuxAacEncoder {
             LinuxAacImpl::AvCodec(av) => av.encode_1024(&pad),
         };
         Ok(self.emit_raw_packets(payloads))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs with whatever codec library this computer has, and passes if it has none.
+    #[test]
+    fn a_tone_becomes_real_aac() {
+        let Ok(mut encoder) = LinuxAacEncoder::new(1, "Tone", 48_000, 192_000) else {
+            return;
+        };
+        let second: Vec<f32> = (0..48_000)
+            .flat_map(|i| [(i as f32 * 0.0576).sin() * 0.5; 2])
+            .collect();
+        let packets = encoder.encode_stereo_f32(&second, 0).unwrap();
+        assert!(packets.len() >= 40, "{} packets", packets.len());
+        let bytes: usize = packets.iter().map(|p| p.data.len()).sum();
+        assert!(bytes > 5_000, "{bytes} bytes");
     }
 }

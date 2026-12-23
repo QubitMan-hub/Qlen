@@ -2092,7 +2092,6 @@ name = "qlen-encode"
 version = "0.2.4"
 dependencies = [
  "bytes",
- "libc",
  "libloading",
  "qlen-capture",
  "qlen-core",
@@ -2115,13 +2114,13 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "windows 0.61.3",
- "windows-core 0.61.2",
 ]
 
 [[package]]
 name = "qlen-hotkey"
 version = "0.2.4"
 dependencies = [
+ "libc",
  "parking_lot",
  "serde",
  "thiserror 2.0.21",
@@ -2129,15 +2128,6 @@ dependencies = [
  "windows 0.61.3",
  "x11rb",
  "zbus",
-]
-
-[[package]]
-name = "qlen-kms-helper"
-version = "0.2.4"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
 ]
 
 [[package]]

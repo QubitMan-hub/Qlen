@@ -8,16 +8,16 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_REGISTER_TYPE_INFO, MF_VERSION,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoIncrementMTAUsage, CoTaskMemFree};
 
 use crate::{EncodeError, EncodeResult, EncoderCapability};
 
 static MF_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
-/// Initializes COM (MTA) and Media Foundation once per process cleanly.
+/// Starts COM (for all threads) and Media Foundation once per process.
 pub fn ensure_mf_started() -> EncodeResult<()> {
     let res = MF_INIT.get_or_init(|| unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = CoIncrementMTAUsage();
         MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup failed: {e}"))
     });
     match res {

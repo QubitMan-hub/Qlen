@@ -33,10 +33,11 @@ pub fn probe_mp4(path: &Path) -> ExportResult<ClipInfo> {
     let video = parsed
         .video
         .ok_or_else(|| ExportError::Failed("no supported video track".into()))?;
-    let end_us = video
-        .samples
-        .last()
-        .map_or(0, |s| s.pts_us + i64::from(s.duration_us));
+    let ends = video.samples.iter();
+    let end_us = ends
+        .map(|s| s.pts_us + i64::from(s.duration_us))
+        .max()
+        .unwrap_or(0);
     Ok(ClipInfo {
         duration_ms: (end_us / 1_000).max(0) as u64,
         width: video.config.width,
@@ -92,6 +93,12 @@ pub fn trim_clip(
         .unwrap_or("clip.mp4")
         .to_string();
     sc.duration_ms = report.duration_ms;
+    // A track without sound in this part, such as a microphone that was off, is not in the copy.
+    let kept = probe_mp4(output)?.audio_track_names;
+    if kept.len() != usize::from(sc.audio_tracks) {
+        sc.audio_tracks = kept.len().min(255) as u8;
+        sc.audio_track_names = kept;
+    }
     // The cut lands on a keyframe at or before the requested start, so markers follow that point.
     sc.markers
         .retain(|m| m.t_ms >= actual_start_ms && m.t_ms <= end_ms);
@@ -168,11 +175,18 @@ pub fn lossless_trim_mp4(
     }
 
     let origin_pts_us = video.samples[start_sample_idx].pts_us;
+    let origin_dts_us = video.samples[start_sample_idx].dts_us;
     let mut packets: Vec<EncodedPacket> = Vec::new();
 
+    // Pictures are stored in decode order, which is not the order they are shown in.
     for s in video.samples.iter().skip(start_sample_idx) {
-        if s.pts_us > end_us && !packets.is_empty() {
+        let rebased_dts = s.dts_us.saturating_sub(origin_dts_us);
+        if rebased_dts > end_us.saturating_sub(origin_pts_us) && !packets.is_empty() {
             break;
+        }
+        // Shown before the keyframe, so it needs pictures that are cut off.
+        if s.pts_us < origin_pts_us {
+            continue;
         }
         let end = s.offset.saturating_add(u64::from(s.size));
         if end > file_len {
@@ -186,12 +200,11 @@ pub fn lossless_trim_mp4(
         file.read_exact(&mut buf)
             .map_err(|e| ExportError::Failed(format!("read video sample: {e}")))?;
 
-        let rebased_pts = s.pts_us.saturating_sub(origin_pts_us);
         packets.push(EncodedPacket {
             track_id: 0,
             media: MediaKind::Video,
-            pts_us: rebased_pts,
-            dts_us: rebased_pts,
+            pts_us: s.pts_us.saturating_sub(origin_pts_us),
+            dts_us: rebased_dts,
             duration_us: s.duration_us,
             is_keyframe: s.is_keyframe,
             format: match video.config.codec {
@@ -256,6 +269,7 @@ pub fn lossless_trim_mp4(
 struct ParsedSample {
     offset: u64,
     size: u32,
+    dts_us: i64,
     pts_us: i64,
     duration_us: u32,
     is_keyframe: bool,
@@ -264,6 +278,9 @@ struct ParsedSample {
 struct ParsedVideoTrack {
     mp4_track_id: u32,
     timescale: u32,
+    start_ticks: i64,
+    /// Where the samples read so far end.
+    next_ticks: u64,
     config: VideoTrackConfig,
     samples: Vec<ParsedSample>,
 }
@@ -271,8 +288,18 @@ struct ParsedVideoTrack {
 struct ParsedAudioTrack {
     mp4_track_id: u32,
     timescale: u32,
+    start_ticks: i64,
+    /// Where the samples read so far end.
+    next_ticks: u64,
     config: AudioTrackConfig,
     samples: Vec<ParsedSample>,
+}
+
+/// More samples than this in one track (77 hours at 60 fps) means a corrupt file.
+const MAX_SAMPLES: usize = 1 << 24;
+
+fn ticks_to_us(ticks: i64, timescale: u32) -> i64 {
+    (i128::from(ticks) * 1_000_000).div_euclid(i128::from(timescale)) as i64
 }
 
 struct ParsedMp4 {
@@ -472,32 +499,27 @@ fn parse_traf_into_tracks(
         def_fl = u32::from_be_bytes([tfhd[cur], tfhd[cur + 1], tfhd[cur + 2], tfhd[cur + 3]]);
     }
 
-    let base_dts_ticks: u64 = find_child_box(traf, b"tfdt")
-        .and_then(|tfdt| {
-            if tfdt.len() >= 12 && tfdt[0] == 1 {
-                Some(u64::from_be_bytes([
-                    tfdt[4], tfdt[5], tfdt[6], tfdt[7], tfdt[8], tfdt[9], tfdt[10], tfdt[11],
-                ]))
-            } else if tfdt.len() >= 8 && tfdt[0] == 0 {
-                Some(u64::from(u32::from_be_bytes([
-                    tfdt[4], tfdt[5], tfdt[6], tfdt[7],
-                ])))
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0);
+    let tfdt = find_child_box(traf, b"tfdt").and_then(|tfdt| match tfdt.first()? {
+        1 => Some(u64::from_be_bytes(tfdt.get(4..12)?.try_into().ok()?)),
+        _ => Some(u64::from(u32::from_be_bytes(
+            tfdt.get(4..8)?.try_into().ok()?,
+        ))),
+    });
 
-    let (timescale, samples_out, is_video): (u32, &mut Vec<ParsedSample>, bool) =
+    let (timescale, start_ticks, next_ticks, samples_out, is_video) =
         if let Some(v) = video.filter(|v| v.mp4_track_id == track_id) {
-            (v.timescale, &mut v.samples, true)
+            let next = &mut v.next_ticks;
+            (v.timescale, v.start_ticks, next, &mut v.samples, true)
         } else if let Some(a) = audio.iter_mut().find(|a| a.mp4_track_id == track_id) {
-            (a.timescale, &mut a.samples, false)
+            let next = &mut a.next_ticks;
+            (a.timescale, a.start_ticks, next, &mut a.samples, false)
         } else {
             return Ok(());
         };
 
-    let mut dts_ticks = base_dts_ticks;
+    // Without a start time, or a place in the file, a part follows the one before it.
+    let mut dts_ticks = tfdt.unwrap_or(*next_ticks);
+    let mut file_offset = base_data_offset;
     let mut tpos = 0usize;
     while tpos + 8 <= traf.len() {
         let (fourcc, hdr_len, box_size) = read_box_hdr(traf, tpos)?;
@@ -507,13 +529,11 @@ fn parse_traf_into_tracks(
                 let flags = u32::from_be_bytes([0, trun[1], trun[2], trun[3]]);
                 let count = u32::from_be_bytes([trun[4], trun[5], trun[6], trun[7]]) as usize;
                 let mut c = 8usize;
-                let data_offset: i64 = if (flags & 0x000001) != 0 && c + 4 <= trun.len() {
+                if (flags & 0x000001) != 0 && c + 4 <= trun.len() {
                     let v = i32::from_be_bytes([trun[c], trun[c + 1], trun[c + 2], trun[c + 3]]);
                     c += 4;
-                    i64::from(v)
-                } else {
-                    0
-                };
+                    file_offset = base_data_offset.saturating_add_signed(i64::from(v));
+                }
                 let first_sample_flags = if (flags & 0x000004) != 0 && c + 4 <= trun.len() {
                     let v = u32::from_be_bytes([trun[c], trun[c + 1], trun[c + 2], trun[c + 3]]);
                     c += 4;
@@ -522,13 +542,7 @@ fn parse_traf_into_tracks(
                     None
                 };
 
-                let mut file_offset = if data_offset >= 0 {
-                    base_data_offset.saturating_add(data_offset as u64)
-                } else {
-                    base_data_offset.saturating_sub(data_offset.unsigned_abs())
-                };
-
-                for idx in 0..count {
+                for idx in 0..count.min(MAX_SAMPLES) {
                     let dur = if (flags & 0x000100) != 0 && c + 4 <= trun.len() {
                         let v =
                             u32::from_be_bytes([trun[c], trun[c + 1], trun[c + 2], trun[c + 3]]);
@@ -555,12 +569,16 @@ fn parse_traf_into_tracks(
                     } else {
                         def_fl
                     };
-                    if (flags & 0x000800) != 0 {
-                        c += 4; // composition time offset
-                    }
+                    let shown_later = if (flags & 0x000800) != 0 && c + 4 <= trun.len() {
+                        let v =
+                            i32::from_be_bytes([trun[c], trun[c + 1], trun[c + 2], trun[c + 3]]);
+                        c += 4;
+                        i64::from(v)
+                    } else {
+                        0
+                    };
 
-                    let pts_us =
-                        ((u128::from(dts_ticks) * 1_000_000u128) / u128::from(timescale)) as i64;
+                    let dts = (dts_ticks as i64).saturating_sub(start_ticks);
                     let duration_us = ((u128::from(dur) * 1_000_000u128
                         + u128::from(timescale) / 2)
                         / u128::from(timescale))
@@ -571,7 +589,8 @@ fn parse_traf_into_tracks(
                     samples_out.push(ParsedSample {
                         offset: file_offset,
                         size,
-                        pts_us,
+                        dts_us: ticks_to_us(dts, timescale),
+                        pts_us: ticks_to_us(dts.saturating_add(shown_later), timescale),
                         duration_us,
                         is_keyframe,
                     });
@@ -582,6 +601,7 @@ fn parse_traf_into_tracks(
         }
         tpos += box_size;
     }
+    *next_ticks = dts_ticks;
 
     Ok(())
 }
@@ -616,6 +636,10 @@ fn parse_single_trak(trak: &[u8]) -> ExportResult<Option<SingleTrak>> {
         .and_then(parse_hdlr)
         .unwrap_or((*b"unkn", String::new()));
 
+    let start_ticks = find_child_box(trak, b"edts")
+        .and_then(|edts| find_child_box(edts, b"elst"))
+        .map_or(0, parse_elst_start);
+
     let Some(minf) = find_child_box(mdia, b"minf") else {
         return Ok(None);
     };
@@ -631,9 +655,13 @@ fn parse_single_trak(trak: &[u8]) -> ExportResult<Option<SingleTrak>> {
         .unwrap_or_default();
 
     let mut samples = Vec::with_capacity(sample_sizes.len());
+    let mut cur_ticks = 0u64;
     if !sample_sizes.is_empty() {
         let sample_durations = find_child_box(stbl, b"stts")
-            .map(parse_stts)
+            .map(parse_runs)
+            .unwrap_or_default();
+        let shown_later = find_child_box(stbl, b"ctts")
+            .map(parse_runs)
             .unwrap_or_default();
         let sync_set: std::collections::HashSet<u32> = find_child_box(stbl, b"stss")
             .map(parse_stss)
@@ -658,10 +686,10 @@ fn parse_single_trak(trak: &[u8]) -> ExportResult<Option<SingleTrak>> {
             ));
         }
 
-        let mut cur_ticks = 0u64;
         for (idx, (&size, &offset)) in sample_sizes.iter().zip(&sample_offsets).enumerate() {
             let dur_ticks = sample_durations.get(idx).copied().unwrap_or(1500);
-            let pts_us = ((u128::from(cur_ticks) * 1_000_000u128) / u128::from(timescale)) as i64;
+            let dts = (cur_ticks as i64).saturating_sub(start_ticks);
+            let shown_later = shown_later.get(idx).map_or(0, |&v| i64::from(v as i32));
             let duration_us = ((u128::from(dur_ticks) * 1_000_000u128 + u128::from(timescale) / 2)
                 / u128::from(timescale))
             .max(1) as u32;
@@ -670,7 +698,8 @@ fn parse_single_trak(trak: &[u8]) -> ExportResult<Option<SingleTrak>> {
             samples.push(ParsedSample {
                 offset,
                 size,
-                pts_us,
+                dts_us: ticks_to_us(dts, timescale),
+                pts_us: ticks_to_us(dts.saturating_add(shown_later), timescale),
                 duration_us,
                 is_keyframe,
             });
@@ -682,6 +711,8 @@ fn parse_single_trak(trak: &[u8]) -> ExportResult<Option<SingleTrak>> {
         return Ok(Some(SingleTrak::Video(ParsedVideoTrack {
             mp4_track_id,
             timescale,
+            start_ticks,
+            next_ticks: cur_ticks,
             config: vcfg,
             samples,
         })));
@@ -696,6 +727,8 @@ fn parse_single_trak(trak: &[u8]) -> ExportResult<Option<SingleTrak>> {
         return Ok(Some(SingleTrak::Audio(ParsedAudioTrack {
             mp4_track_id,
             timescale,
+            start_ticks,
+            next_ticks: cur_ticks,
             config: acfg,
             samples,
         })));
@@ -836,8 +869,11 @@ fn parse_audio_stsd(stsd: &[u8], name: String, timescale: u32) -> ExportResult<A
         return Err(ExportError::Failed("truncated audio sample entry".into()));
     }
     let channels = u16::from_be_bytes([entry[16], entry[17]]).max(1);
-    let sample_rate =
-        (u32::from_be_bytes([entry[24], entry[25], entry[26], entry[27]]) >> 16).max(timescale);
+    // Rates above 65535 do not fit in the field and are left at 0.
+    let sample_rate = match u16::from_be_bytes([entry[24], entry[25]]) {
+        0 => timescale,
+        rate => u32::from(rate),
+    };
     let codec = if &fourcc == b"Opus" {
         AudioCodec::Opus
     } else {
@@ -845,7 +881,48 @@ fn parse_audio_stsd(stsd: &[u8], name: String, timescale: u32) -> ExportResult<A
     };
     let mut cfg = AudioTrackConfig::new_aac(1, name, sample_rate, channels);
     cfg.codec = codec;
+    if let Some(asc) = find_child_box(&entry[28..], b"esds").and_then(audio_specific_config) {
+        cfg.audio_specific_config = asc.to_vec();
+    }
     Ok(cfg)
+}
+
+/// The decoder setup inside an `esds` box. It alone knows the real channels of a 5.1 track.
+fn audio_specific_config(esds: &[u8]) -> Option<&[u8]> {
+    let mut rest = esds.get(4..)?;
+    loop {
+        let (&tag, mut body) = rest.split_first()?;
+        let mut len = 0usize;
+        // Lengths have 7 bits per byte, and the top bit says that more follow.
+        for _ in 0..4 {
+            let (&b, after) = body.split_first()?;
+            body = after;
+            len = (len << 7) | usize::from(b & 0x7F);
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        // Skip the fixed fields of the two outer parts to get to what they hold.
+        rest = match tag {
+            0x03 => {
+                let flags = *body.get(2)?;
+                let url = if flags & 0x40 != 0 {
+                    1 + usize::from(*body.get(3)?)
+                } else {
+                    0
+                };
+                let extra = usize::from(flags >> 7) * 2 + url + usize::from(flags >> 5 & 1) * 2;
+                body.get(3 + extra..)?
+            }
+            0x04 => body.get(13..)?,
+            0x05 => {
+                return body
+                    .get(..len)
+                    .filter(|asc| (2..=64).contains(&len) && !asc.is_empty())
+            }
+            _ => return None,
+        };
+    }
 }
 
 fn read_box_hdr(buf: &[u8], pos: usize) -> ExportResult<([u8; 4], usize, usize)> {
@@ -928,7 +1005,7 @@ fn parse_stsz(stsz: &[u8]) -> Vec<u32> {
     let uniform = u32::from_be_bytes([stsz[4], stsz[5], stsz[6], stsz[7]]);
     let count = u32::from_be_bytes([stsz[8], stsz[9], stsz[10], stsz[11]]) as usize;
     if uniform != 0 {
-        return vec![uniform; count];
+        return vec![uniform; count.min(MAX_SAMPLES)];
     }
     let mut out = Vec::with_capacity(count);
     let mut p = 12usize;
@@ -947,23 +1024,46 @@ fn parse_stsz(stsz: &[u8]) -> Vec<u32> {
     out
 }
 
-fn parse_stts(stts: &[u8]) -> Vec<u32> {
-    if stts.len() < 8 {
+/// Unpacks the `(count, value)` runs of `stts` (durations) and `ctts` (display delays).
+fn parse_runs(table: &[u8]) -> Vec<u32> {
+    if table.len() < 8 {
         return Vec::new();
     }
-    let count = u32::from_be_bytes([stts[4], stts[5], stts[6], stts[7]]) as usize;
+    let count = u32::from_be_bytes([table[4], table[5], table[6], table[7]]) as usize;
     let mut out = Vec::new();
     let mut p = 8usize;
     for _ in 0..count {
-        if p + 8 > stts.len() {
+        if p + 8 > table.len() {
             break;
         }
-        let n = u32::from_be_bytes([stts[p], stts[p + 1], stts[p + 2], stts[p + 3]]);
-        let d = u32::from_be_bytes([stts[p + 4], stts[p + 5], stts[p + 6], stts[p + 7]]);
+        let n = u32::from_be_bytes([table[p], table[p + 1], table[p + 2], table[p + 3]]);
+        let v = u32::from_be_bytes([table[p + 4], table[p + 5], table[p + 6], table[p + 7]]);
         p += 8;
-        out.extend(std::iter::repeat_n(d, n as usize));
+        out.extend(std::iter::repeat_n(v, n as usize).take(MAX_SAMPLES - out.len()));
     }
     out
+}
+
+/// Where playback starts inside the track, in its own ticks.
+/// shortcut: a track that starts late (an empty edit) counts as starting at once, until such clips
+/// turn up.
+fn parse_elst_start(elst: &[u8]) -> i64 {
+    let Some((head, entries)) = elst.split_at_checked(8) else {
+        return 0;
+    };
+    let starts = |p: &[u8]| match *p {
+        [_, _, _, _, a, b, c, d, _, _, _, _] => i64::from(i32::from_be_bytes([a, b, c, d])),
+        [_, _, _, _, _, _, _, _, a, b, c, d, e, f, g, h, _, _, _, _] => {
+            i64::from_be_bytes([a, b, c, d, e, f, g, h])
+        }
+        _ => 0,
+    };
+    let entry_len = if head[0] == 1 { 20 } else { 12 };
+    entries
+        .chunks_exact(entry_len)
+        .map(starts)
+        .find(|&start| start >= 0)
+        .unwrap_or(0)
 }
 
 fn parse_stss(stss: &[u8]) -> Vec<u32> {
@@ -1196,6 +1296,76 @@ mod tests {
         assert_eq!(info.track_count, 2);
     }
 
+    #[test]
+    fn a_fragment_part_without_time_or_place_follows_the_one_before() {
+        let boxed = |name: &[u8; 4], body: &[&[u8]]| {
+            let body = body.concat();
+            [&(body.len() as u32 + 8).to_be_bytes(), &name[..], &body].concat()
+        };
+        let words = |v: &[u32]| v.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>();
+        // Track 7, 10 ticks and 100 bytes per sample unless a run says otherwise.
+        let tfhd = boxed(b"tfhd", &[&words(&[0x02_0018, 7, 10, 100])]);
+        let placed = boxed(b"trun", &[&words(&[0x01, 2, 500])]);
+        let follows = boxed(b"trun", &[&words(&[0x00, 1])]);
+        let mut track = ParsedVideoTrack {
+            mp4_track_id: 7,
+            timescale: 1_000_000,
+            start_ticks: 0,
+            next_ticks: 40,
+            config: VideoTrackConfig::new_h264(1280, 720, 60, 1),
+            samples: Vec::new(),
+        };
+        let traf = [tfhd, placed, follows].concat();
+        parse_traf_into_tracks(1_000, &traf, &HashMap::new(), Some(&mut track), &mut [])
+            .expect("traf");
+        let got: Vec<_> = track.samples.iter().map(|s| (s.dts_us, s.offset)).collect();
+        assert_eq!(got, [(40, 1_500), (50, 1_600), (60, 1_700)]);
+        assert_eq!(track.next_ticks, 70);
+    }
+
+    #[test]
+    fn trim_keeps_the_real_channels_and_only_lists_tracks_with_sound() {
+        let dir = tempdir().expect("tempdir");
+        let (src, dst) = (dir.path().join("a.mp4"), dir.path().join("b.mp4"));
+        write_silent_clip(&src, 30, 120, ColorSpace::SdrRec709);
+        let (_, _, parsed) = open_and_parse(&src).expect("parse");
+        let video = parsed.video.expect("video").config;
+        // Many programs write 2 channels in the old field, whatever the track holds.
+        let mut game = AudioTrackConfig::new_aac(1, "Game", 48_000, 2);
+        game.audio_specific_config = vec![0x11, 0xB0];
+        let mic = AudioTrackConfig::new_aac(2, "Microphone", 48_000, 1);
+        let packet = |track_id: u8, us: i64| EncodedPacket {
+            track_id,
+            media: if track_id == 0 {
+                MediaKind::Video
+            } else {
+                MediaKind::Audio
+            },
+            pts_us: us,
+            dts_us: us,
+            duration_us: if track_id == 0 { 33_333 } else { 21_333 },
+            is_keyframe: track_id != 0 || us % 1_000_000 == 0,
+            format: if track_id == 0 {
+                BitstreamFormat::LengthPrefixed4
+            } else {
+                BitstreamFormat::Raw
+            },
+            data: Bytes::from_static(&[0, 0, 0, 1, 0x65]),
+        };
+        let mut packets: Vec<_> = (0..120).map(|i| packet(0, i * 100_000 / 3)).collect();
+        packets.extend((0..180).map(|i| packet(1, i * 21_333)));
+        packets.extend((0..40).map(|i| packet(2, i * 21_333)));
+        write_fast_start_mp4_to_path(&src, &video, &[game, mic], &packets).expect("clip");
+
+        let (_, sc) = trim_clip(&src, &dst, 2_000, 3_000).expect("trim");
+        assert_eq!(
+            (sc.audio_tracks, sc.audio_track_names),
+            (1, vec!["Game".into()])
+        );
+        let (_, _, parsed) = open_and_parse(&dst).expect("parse");
+        assert_eq!(parsed.audio[0].config.audio_specific_config, [0x11, 0xB0]);
+    }
+
     /// Writes `frames` H.264 frames with a keyframe every `fps` frames and no audio.
     fn write_silent_clip(path: &Path, fps: i64, frames: i64, color: ColorSpace) {
         let idr: &[u8] = &[
@@ -1233,6 +1403,54 @@ mod tests {
         assert_eq!(info.fps, 120);
         assert!((1_950..=2_050).contains(&info.duration_ms), "{info:?}");
         assert!(info.is_hdr);
+    }
+
+    #[test]
+    fn trim_keeps_the_order_of_pictures_that_are_stored_out_of_order() {
+        let dir = tempdir().expect("tempdir");
+        let (src, dst) = (dir.path().join("a.mp4"), dir.path().join("b.mp4"));
+        let idr: &[u8] = &[
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x29, 0xAC, 0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0xB0, 0, 0, 0,
+            1, 0x65, 0x88,
+        ];
+        // Groups of 30: a keyframe, then P B B. The P is stored first and shown last.
+        let shown_at = |i: i64| match i % 30 {
+            0 | 29 => i,
+            n if n % 3 == 1 => i + 2,
+            _ => i - 1,
+        };
+        let us = |frame: i64| frame * 1_000_000 / 30;
+        let pkts: Vec<EncodedPacket> = (0..120i64)
+            .map(|i| EncodedPacket {
+                track_id: 0,
+                media: MediaKind::Video,
+                pts_us: us(shown_at(i)),
+                dts_us: us(i - 1),
+                duration_us: 33_333,
+                is_keyframe: i % 30 == 0,
+                format: BitstreamFormat::AnnexB,
+                data: Bytes::from_static(if i % 30 == 0 {
+                    idr
+                } else {
+                    &[0, 0, 0, 1, 0x41, 0x9A]
+                }),
+            })
+            .collect();
+        let cfg = VideoTrackConfig::new_h264(1280, 720, 30, 1);
+        write_fast_start_mp4_to_path(&src, &cfg, &[], &pkts).expect("clip");
+
+        lossless_trim_mp4(&src, &dst, 1_100, 3_000).expect("trim");
+        let (_, _, parsed) = open_and_parse(&dst).expect("parse");
+        let shown: Vec<i64> = parsed
+            .video
+            .expect("video")
+            .samples
+            .iter()
+            .map(|s| (s.pts_us * 30 + 500_000) / 1_000_000)
+            .collect();
+        let want: Vec<i64> = (0..shown.len() as i64).map(shown_at).collect();
+        assert!((58..=61).contains(&shown.len()), "{}", shown.len());
+        assert_eq!(shown, want);
     }
 
     #[test]

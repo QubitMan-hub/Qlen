@@ -1,8 +1,9 @@
 use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 use x11rb::connection::Connection;
@@ -22,8 +23,9 @@ static PORTAL_HK_SEQ: AtomicU64 = AtomicU64::new(1);
 ///   `x11rb` `grab_key` across CapsLock/NumLock masks + combat-modifier tolerance.
 pub struct LinuxHotkeyService {
     stop_flag: Arc<AtomicBool>,
+    /// Open while the desktop portal reports the hotkeys.
+    portal: Arc<OnceLock<DbusConnection>>,
     worker: Option<JoinHandle<()>>,
-    dispatcher: Option<JoinHandle<()>>,
 }
 
 impl LinuxHotkeyService {
@@ -34,7 +36,7 @@ impl LinuxHotkeyService {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel::<HotkeyAction>(32);
 
-        let dispatcher = thread::Builder::new()
+        thread::Builder::new()
             .name("qlen-linux-hotkey-dispatch".into())
             .spawn(move || {
                 while let Ok(action) = rx.recv() {
@@ -44,12 +46,14 @@ impl LinuxHotkeyService {
             .map_err(|_| HotkeyError::Conflict)?;
 
         let stop_c = Arc::clone(&stop_flag);
+        let portal = Arc::new(OnceLock::new());
+        let portal_c = Arc::clone(&portal);
         let worker = thread::Builder::new()
             .name("qlen-linux-hotkeys".into())
             .spawn(move || {
                 let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
                 if is_wayland {
-                    if let Err(err) = run_portal_global_shortcuts(&plan, &tx, &stop_c) {
+                    if let Err(err) = run_portal_global_shortcuts(&plan, &tx, &stop_c, &portal_c) {
                         warn!(error = %err, "xdg-desktop-portal GlobalShortcuts unavailable; attempting X11 fallback");
                         if std::env::var_os("DISPLAY").is_some() {
                             run_x11_grab_keys(&plan, &tx, &stop_c);
@@ -63,17 +67,25 @@ impl LinuxHotkeyService {
 
         Ok(Self {
             stop_flag,
+            portal,
             worker: Some(worker),
-            dispatcher: Some(dispatcher),
         })
     }
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-        // Do not block shutdown indefinitely on a blocking D-Bus signal receive if the desktop
-        // session never emits another GlobalShortcuts event.
-        let _ = self.worker.take();
-        let _ = self.dispatcher.take();
+        // The desktop drops the shortcuts with the connection, and the worker stops waiting.
+        if let Some(conn) = self.portal.get() {
+            let _ = conn.clone().close();
+        }
+        // The next service cannot get the same keys before this one has let go of them. A portal
+        // that does not answer must not hold up everything else.
+        if let Some(worker) = self.worker.take() {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !worker.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 }
 
@@ -121,9 +133,11 @@ fn portal_id_to_action(id: &str) -> Option<HotkeyAction> {
 fn run_portal_global_shortcuts(
     plan: &[PlannedRegistration],
     tx: &mpsc::SyncSender<HotkeyAction>,
-    stop: &Arc<AtomicBool>,
+    stop: &AtomicBool,
+    open: &OnceLock<DbusConnection>,
 ) -> Result<(), String> {
     let conn = DbusConnection::session().map_err(|e| format!("D-Bus session failed: {e}"))?;
+    let _ = open.set(conn.clone());
     let sender = conn
         .unique_name()
         .ok_or_else(|| "missing D-Bus unique name".to_string())?
@@ -219,23 +233,15 @@ fn run_portal_global_shortcuts(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        if let Ok((_sess, shortcut_id, _timestamp, _opts)) =
+        if let Ok((session, shortcut_id, _timestamp, _opts)) =
             sig.body()
                 .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
         {
-            if let Some(action) = portal_id_to_action(&shortcut_id) {
+            let ours = session == session_path;
+            if let Some(action) = portal_id_to_action(&shortcut_id).filter(|_| ours) {
                 let _ = tx.try_send(action);
             }
         }
-    }
-
-    if let Ok(sess_proxy) = Proxy::new(
-        &conn,
-        "org.freedesktop.portal.Desktop",
-        session_path.as_str(),
-        "org.freedesktop.portal.Session",
-    ) {
-        let _: Result<(), _> = sess_proxy.call("Close", &());
     }
     Ok(())
 }
@@ -243,7 +249,7 @@ fn run_portal_global_shortcuts(
 fn run_x11_grab_keys(
     plan: &[PlannedRegistration],
     tx: &mpsc::SyncSender<HotkeyAction>,
-    stop: &Arc<AtomicBool>,
+    stop: &AtomicBool,
 ) {
     let Ok((conn, screen_num)) = x11rb::connect(None) else {
         return;
@@ -282,15 +288,13 @@ fn run_x11_grab_keys(
         binding_map.entry((keycode, base_mod)).or_insert(reg.action);
         for &lock_bits in &lock_variants {
             let mask = ModMask::from(base_mod | lock_bits);
-            if conn
-                .grab_key(false, root, mask, keycode, GrabMode::ASYNC, GrabMode::ASYNC)
-                .is_ok()
-            {
-                grabbed.push((keycode, mask));
+            let grab = conn.grab_key(false, root, mask, keycode, GrabMode::ASYNC, GrabMode::ASYNC);
+            match grab.map(|request| request.check()) {
+                Ok(Ok(())) => grabbed.push((keycode, mask)),
+                _ => warn!(key = %reg.combo.key, "Another program already uses this hotkey"),
             }
         }
     }
-    let _ = conn.flush();
     info!(
         bindings = binding_map.len(),
         "Registered X11 XGrabKey global hotkeys"
@@ -306,7 +310,15 @@ fn run_x11_grab_keys(
                 }
             }
             Ok(Some(_)) => {}
-            Ok(None) => thread::sleep(Duration::from_millis(25)),
+            // Sleeps until a key is pressed, and looks at `stop` twice a second.
+            Ok(None) => {
+                let mut ready = libc::pollfd {
+                    fd: conn.stream().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                unsafe { libc::poll(&mut ready, 1, 500) };
+            }
             Err(_) => break,
         }
     }

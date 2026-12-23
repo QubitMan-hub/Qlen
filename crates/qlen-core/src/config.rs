@@ -134,8 +134,6 @@ pub struct AppConfig {
     pub launch_at_startup: bool,
     /// Set once the user either adds or dismisses the first-run Desktop shortcut prompt.
     pub desktop_shortcut_prompt_dismissed: bool,
-    /// Persisted Linux Wayland `xdg-desktop-portal` ScreenCast restore token (`persist_mode = 2`).
-    pub portal_restore_token: Option<String>,
     pub audio: AudioConfig,
     pub hotkeys: HotkeyConfig,
 }
@@ -159,7 +157,6 @@ impl Default for AppConfig {
             retention_max_gb: 50,
             launch_at_startup: false,
             desktop_shortcut_prompt_dismissed: false,
-            portal_restore_token: None,
             audio: AudioConfig::default(),
             hotkeys: HotkeyConfig::default(),
         }
@@ -373,13 +370,6 @@ pub fn atomic_rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
         match fs::rename(src, dst) {
             Ok(()) => return Ok(()),
             Err(err) => {
-                // On older Windows/filesystems where rename over existing fails, retry after brief wait.
-                if attempt >= 2 && dst.exists() {
-                    let _ = fs::remove_file(dst);
-                    if fs::rename(src, dst).is_ok() {
-                        return Ok(());
-                    }
-                }
                 last_err = Some(err);
                 std::thread::sleep(std::time::Duration::from_millis(35 * (attempt as u64 + 1)));
             }
@@ -442,6 +432,27 @@ mod tests {
         }
         assert!(path.exists());
         assert!(!tmp_path_for(&path).exists());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_locked_new_file_never_costs_the_old_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let dir = tempdir().expect("tempdir");
+        let (new, old) = (dir.path().join("new.json"), dir.path().join("old.json"));
+        fs::write(&new, "new").expect("new");
+        fs::write(&old, "old").expect("old");
+        let scanner = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&new)
+            .expect("lock");
+        assert!(atomic_rename_with_retry(&new, &old).is_err());
+        assert_eq!(fs::read_to_string(&old).expect("still there"), "old");
+        drop(scanner);
+        atomic_rename_with_retry(&new, &old).expect("free again");
+        assert_eq!(fs::read_to_string(&old).expect("replaced"), "new");
     }
 
     #[test]

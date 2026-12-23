@@ -5,7 +5,9 @@ use std::path::Path;
 
 use crate::codec::{AudioCodec, AudioTrackConfig, VideoCodec, VideoTrackConfig};
 use crate::error::{CoreError, CoreResult};
-use crate::mp4::{build_audio_sample_entry, build_video_sample_entry, split_annex_b_nals};
+use crate::mp4::{
+    build_audio_sample_entry, build_video_sample_entry, fill_av1_config, split_annex_b_nals,
+};
 use crate::packet::{BitstreamFormat, EncodedPacket, MediaKind};
 
 const TIMESCALE: u32 = 90_000;
@@ -128,7 +130,7 @@ impl Fmp4Writer {
 
                 // Flush completed GOP whenever a new IDR keyframe arrives.
                 if packet.is_keyframe && !self.pending_gop.is_empty() {
-                    self.flush_pending_gop()?;
+                    self.flush_pending_gop(Some(packet.dts_us))?;
                 }
                 self.pending_gop.push(packet);
                 Ok(())
@@ -149,7 +151,8 @@ impl Fmp4Writer {
     }
 
     /// Flushes the currently buffered GOP (video + audio tracks) as one atomic `moof` + `mdat` fragment.
-    pub fn flush_pending_gop(&mut self) -> CoreResult<()> {
+    /// The last picture lasts until `next_dts_us`, when the next one is known.
+    pub fn flush_pending_gop(&mut self, next_dts_us: Option<i64>) -> CoreResult<()> {
         if self.pending_gop.is_empty() {
             return Ok(());
         }
@@ -162,16 +165,11 @@ impl Fmp4Writer {
             if payload.is_empty() {
                 continue;
             }
-            let dur_us = if idx + 1 < packets.len() {
-                let delta = packets[idx + 1].dts_us.saturating_sub(pkt.dts_us);
-                if delta > 0 {
-                    delta as u64
-                } else {
-                    u64::from(pkt.duration_us)
-                }
-            } else {
-                u64::from(pkt.duration_us)
-            };
+            let next = packets.get(idx + 1).map(|p| p.dts_us).or(next_dts_us);
+            let dur_us = next
+                .and_then(|next| u64::try_from(next.saturating_sub(pkt.dts_us)).ok())
+                .filter(|&delta| delta > 0)
+                .unwrap_or(u64::from(pkt.duration_us));
             let dur_ticks = if dur_us > 0 {
                 let raw = ((u128::from(dur_us) * u128::from(TIMESCALE) + 500_000u128)
                     / 1_000_000u128)
@@ -194,17 +192,16 @@ impl Fmp4Writer {
             return Ok(());
         }
 
+        let mut header = Vec::new();
         if !self.header_written {
+            fill_av1_config(&mut self.video_cfg, &normalized_video[0].0);
             let audio_cfgs: Vec<(u32, &AudioTrackConfig)> = self
                 .audio_tracks
                 .values()
                 .map(|t| (t.mp4_track_id, &t.config))
                 .collect();
-            let ftyp = build_fmp4_ftyp(self.video_cfg.codec);
-            let moov = build_fmp4_init_moov(&self.video_cfg, &audio_cfgs);
-            self.file.write_all(&ftyp)?;
-            self.file.write_all(&moov)?;
-            self.header_written = true;
+            header = build_fmp4_ftyp(self.video_cfg.codec);
+            header.extend(build_fmp4_init_moov(&self.video_cfg, &audio_cfgs));
         }
 
         let seq = self.sequence_number;
@@ -264,6 +261,7 @@ impl Fmp4Writer {
         // Snapshot file offset before writing so a disk-full (ENOSPC) partial write rolls back cleanly.
         let pre_frag_pos = self.file.stream_position()?;
         let write_res: std::io::Result<()> = (|| {
+            self.file.write_all(&header)?;
             self.file.write_all(&moof)?;
             self.file.write_all(&mdat_size.to_be_bytes())?;
             self.file.write_all(b"mdat")?;
@@ -286,6 +284,7 @@ impl Fmp4Writer {
         }
 
         // Commit fragment counters only after the full fragment is safely on disk.
+        self.header_written = true;
         self.sequence_number = self.sequence_number.saturating_add(1);
         self.base_decode_time_ticks = self.base_decode_time_ticks.saturating_add(frag_ticks);
         self.total_samples = self
@@ -301,7 +300,7 @@ impl Fmp4Writer {
 
     /// Flushes remaining packets, patches exact duration in `mvhd` and `mehd` in place, and syncs.
     pub fn finalize(mut self) -> CoreResult<u64> {
-        self.flush_pending_gop()?;
+        self.flush_pending_gop(None)?;
         let total_ticks = self.base_decode_time_ticks;
         patch_fmp4_header_durations(&mut self.file, total_ticks)?;
         self.file.sync_all()?;
@@ -336,6 +335,7 @@ pub fn repair_fmp4_in_place(path: &Path) -> CoreResult<Fmp4RepairReport> {
     let mut pending_moof: Option<MoofSummary> = None;
     let mut valid_fragments: u32 = 0;
     let mut total_video_ticks: u64 = 0;
+    let mut moov = Vec::new();
 
     let mut hdr = [0u8; 16];
     while pos + 8 <= original_size {
@@ -383,6 +383,7 @@ pub fn repair_fmp4_in_place(path: &Path) -> CoreResult<Fmp4RepairReport> {
                 is_fragmented = moov_contains_mvex(&moov_payload);
                 non_frag_duration_ms = parse_mvhd_duration_ms(&moov_payload);
                 last_valid_end = pos + box_size;
+                moov = moov_payload;
 
                 // CRITICAL DATA-LOSS GUARD: Non-fragmented MP4s (`ftyp + moov + mdat` with no
                 // `mvex`) are finalized standard MP4 files and must NEVER be truncated!
@@ -471,23 +472,16 @@ pub fn repair_fmp4_in_place(path: &Path) -> CoreResult<Fmp4RepairReport> {
         });
     }
 
-    // Only open read-write once we have verified this is a fragmented MP4 (`moov` -> `mvex`).
+    // Only open read-write once we have verified this is a fragmented MP4 (`moov` -> `mvex`) that
+    // was not finished.
     drop(file);
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-
     let truncated_bytes = original_size.saturating_sub(last_valid_end);
-    let mut was_modified = false;
-
-    if truncated_bytes > 0 {
-        file.set_len(last_valid_end)?;
-        was_modified = true;
-    }
-
-    let patched = patch_fmp4_header_durations(&mut file, total_video_ticks)?;
-    if patched {
-        was_modified = true;
-    }
+    let mut was_modified = truncated_bytes > 0;
+    patch_moov_durations_in_buf(&mut moov, total_video_ticks, &mut was_modified);
     if was_modified {
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        file.set_len(last_valid_end)?;
+        patch_fmp4_header_durations(&mut file, total_video_ticks)?;
         file.sync_all()?;
     }
 
@@ -626,7 +620,8 @@ fn inspect_traf(traf_payload: &[u8]) -> (u32, u64, u64) {
             let has_flags = (flags & 0x000400) != 0;
             let has_cto = (flags & 0x000800) != 0;
 
-            for _ in 0..sample_count {
+            // A corrupt count must not loop billions of times.
+            for _ in 0..sample_count.min(payload.len()) {
                 if has_dur {
                     if cursor + 4 > payload.len() {
                         break;
@@ -1148,7 +1143,7 @@ mod tests {
                         .expect("push audio");
                 }
             }
-            writer.flush_pending_gop().expect("flush 3rd gop");
+            writer.flush_pending_gop(None).expect("flush 3rd gop");
         }
 
         // Append a simulated half-written corrupt trailing moof fragment (power loss mid-write).
@@ -1173,6 +1168,17 @@ mod tests {
         assert!(inspected.fast_start);
         assert!(inspected.movie_duration_ms >= 2990);
         assert_eq!(inspected.track_count, 2);
+
+        // Now it is finished, and the next start does not even open it for writing.
+        let mut perms = std::fs::metadata(&path).expect("meta").permissions();
+        let writable = perms.clone();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).expect("set readonly");
+        let again = repair_fmp4_in_place(&path);
+        std::fs::set_permissions(&path, writable).expect("set writable");
+        let again = again.expect("a finished file needs no repair");
+        assert!(!again.was_modified);
+        assert_eq!(again.duration_ms, report.duration_ms);
     }
 
     #[test]
@@ -1206,6 +1212,44 @@ mod tests {
         let kept = &writer.audio_tracks[&1].pending;
         assert_eq!(kept.len(), 4);
         assert_eq!(kept[0].pts_us, 42_666);
+    }
+
+    #[test]
+    fn a_skip_right_before_a_keyframe_keeps_picture_and_sound_together() {
+        let dir = tempdir().expect("tempdir");
+        let mut vcfg = VideoTrackConfig::new_h264(64, 64, 60, 1);
+        vcfg.sps = vec![vec![0x67, 0x64, 0x00, 0x29, 0xAC]];
+        vcfg.pps = vec![vec![0x68, 0xEE, 0x3C, 0xB0]];
+        let mut writer =
+            Fmp4Writer::create_with_audio(&dir.path().join("skip.mp4"), vcfg, Vec::new())
+                .expect("writer");
+        // Three groups of 30 pictures. The last 5 of the first group are missing.
+        for i in (0..90i64).filter(|i| !(25..30).contains(i)) {
+            let nal = if i % 30 == 0 { 0x65 } else { 0x41 };
+            writer
+                .push_packet(EncodedPacket {
+                    track_id: 0,
+                    media: MediaKind::Video,
+                    pts_us: i * 1_000_000 / 60,
+                    dts_us: i * 1_000_000 / 60,
+                    duration_us: 16_666,
+                    is_keyframe: i % 30 == 0,
+                    format: BitstreamFormat::AnnexB,
+                    data: Bytes::from(vec![0, 0, 0, 1, nal, 0x88, 0x84]),
+                })
+                .expect("picture");
+        }
+        let ms = writer.finalize().expect("finalize");
+        assert!((1_499..=1_501).contains(&ms), "{ms} ms");
+    }
+
+    #[test]
+    fn a_corrupt_sample_count_does_not_hang_the_repair() {
+        let mut trun = vec![0u8; 8];
+        trun[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        let started = std::time::Instant::now();
+        inspect_traf(&wrap_box(b"trun", &trun));
+        assert!(started.elapsed().as_millis() < 500);
     }
 
     #[test]

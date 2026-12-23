@@ -81,9 +81,13 @@
   }
 
   let toastTimer = null;
+  let errorUntil = 0;
   function showToast(msg, isError = false) {
     // An export in progress keeps its own message, unless something failed.
     if (state.exporting && !isError) return;
+    // An error stays long enough to be read.
+    if (!isError && Date.now() < errorUntil) return;
+    errorUntil = isError ? Date.now() + 2000 : 0;
     const el = $('toast');
     $('toast-cancel').classList.add('hidden');
     $('toast-text').textContent = msg;
@@ -218,6 +222,7 @@
     }
 
     txt.title = txt.textContent;
+    $('cfg-codec-fallback').classList.toggle('hidden', !st.codec_fallback || st.codec_fallback !== $('cfg-codec').value);
     if (st.hotkeys) {
       syncHotkeyButtons(st.hotkeys, st.hotkey_conflicts || []);
     }
@@ -249,7 +254,10 @@
       const prev = state.liveStatus;
       const st = await apiFetch('/api/status');
       applyLiveStatus(st);
-      if (st.show_settings) switchView('settings');
+      if (st.show_view) {
+        switchView(st.show_view);
+        if (window.ipc) window.ipc.postMessage('focus');
+      }
       // Clips saved with a hotkey while you play show up on their own.
       if (prev && prev.library_changed_ms !== st.library_changed_ms) loadLibrary();
     } catch (_) {}
@@ -322,6 +330,11 @@
         if (!sel) return;
         sel.innerHTML = '';
         const add = (value, text) => sel.add(new Option(text, value));
+        sel.disabled = data.desktop_picks_screen;
+        if (data.desktop_picks_screen) {
+          add('primary_monitor', 'Shared screen or window');
+          return;
+        }
         add('primary_monitor', 'Primary Display');
         if (currentTarget && currentTarget.mode === 'region') {
           add(currentVal, `Region (${currentTarget.width}x${currentTarget.height})`);
@@ -362,8 +375,14 @@
   async function pickScreenRegion() {
     if (!api.baseUrl || state.pickingRegion) return;
     state.pickingRegion = true;
-    showToast('Drag on screen to pick capture region (Esc to cancel)...');
     try {
+      if (state.desktopPicksScreen) {
+        await apiFetch('/api/screen/pick', { method: 'POST' });
+        const armed = state.config && state.config.instant_replay_enabled;
+        showToast(armed ? 'Now sharing your choice.' : 'You can choose when you start a recording.');
+        return;
+      }
+      showToast('Drag on screen to pick capture region (Esc to cancel)...');
       const res = await apiFetch('/api/region/select', { method: 'POST' });
       if (res.cancelled) {
         showToast('Region selection cancelled.');
@@ -375,9 +394,11 @@
         pollLiveStatus();
       }
     } catch (err) {
-      showToast(`Region select failed: ${err.message}`, true);
+      const what = state.desktopPicksScreen ? 'Not sharing' : 'Region select failed';
+      showToast(`${what}: ${err.message}`, true);
     } finally {
       state.pickingRegion = false;
+      pollLiveStatus();
     }
   }
   if ($('select-region-btn')) $('select-region-btn').addEventListener('click', pickScreenRegion);
@@ -486,7 +507,7 @@
       const durText = isGif ? 'GIF' : formatTime(clip.duration_ms / 1000, false);
       const meta = isGif
         ? formatBytes(clip.size_bytes)
-        : `${clip.height}p${clip.fps} · ${formatBytes(clip.size_bytes)}`;
+        : `${Math.min(clip.width, clip.height)}p${clip.fps} · ${formatBytes(clip.size_bytes)}`;
 
       const thumb = document.createElement('div');
       thumb.className = 'clip-thumb';
@@ -788,7 +809,9 @@
       } else if (err.code === 3) {
         msg = 'Video decode error in the built-in player. Try Retry or open the file in an external player.';
       } else if (err.code === 4) {
-        msg = 'Clip could not be loaded (codec extension missing or file moved).';
+        msg = /Linux/.test(navigator.userAgent)
+          ? 'To play clips here, install the GStreamer FFmpeg plugin (gstreamer1.0-libav or gst-libav).'
+          : 'Clip could not be loaded (codec extension missing or file moved).';
       }
     }
     $('video-error-text').textContent = msg;
@@ -1060,6 +1083,8 @@
 
   // The current hotkeys pause while a new one is pressed. Otherwise pressing one would run it.
   let hotkeyTimer = null;
+  // One at a time: clicking from one hotkey to the next sends "go on" and "pause" at once.
+  let pauseQueue = Promise.resolve();
   function setHotkeyListening(btn) {
     clearTimeout(hotkeyTimer);
     listeningHotkeyBtn = btn;
@@ -1068,7 +1093,8 @@
       btn.textContent = 'Press keys...';
       hotkeyTimer = setTimeout(() => setHotkeyListening(null), 10000);
     }
-    return postJson('/api/hotkeys/pause', { paused: Boolean(btn) }).catch(() => {});
+    pauseQueue = pauseQueue.then(() => postJson('/api/hotkeys/pause', { paused: Boolean(btn) })).catch(() => {});
+    return pauseQueue;
   }
 
   document.querySelectorAll('[data-hotkey-field]').forEach((btn) => {
@@ -1088,7 +1114,7 @@
       const combo = keyEventToCombo(e);
       if (!combo || !state.config) return;
       await setHotkeyListening(null);
-      sendConfig({ hotkeys: { ...state.config.hotkeys, [field]: combo } });
+      sendConfig({ hotkeys: { [field]: combo } });
       return;
     }
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
@@ -1145,6 +1171,7 @@
     $('cfg-rnnoise').checked = cfg.audio.clean_mic_rnnoise;
     $('cfg-mic-gate').checked = cfg.audio.mic_gate_enabled;
     $('cfg-xlr').checked = cfg.audio.xlr_auto_center;
+    selectOrKeep($('cfg-mic-mode'), micModeToSelectValue(cfg.audio.mic_mode), 'Saved microphone');
     syncHotkeyButtons(cfg.hotkeys);
 
     // Same sum as the recorder: video and up to 3 audio tracks, plus 5 seconds.
@@ -1167,7 +1194,26 @@
 
     try {
       const probe = await apiFetch('/api/probe');
-      $('pick-folder-btn').classList.toggle('hidden', probe.os !== 'windows');
+      // Only what works on this system is shown.
+      const windows = probe.os === 'windows';
+      const showRow = (id, on) => $(id).closest('.setting-row').classList.toggle('hidden', !on);
+      $('pick-folder-btn').classList.toggle('hidden', !windows);
+      const pickable = windows || probe.desktop_picks_screen;
+      state.desktopPicksScreen = probe.desktop_picks_screen;
+      $('select-region-btn').classList.toggle('hidden', !pickable);
+      $('cfg-select-region-btn').classList.toggle('hidden', !pickable);
+      if (probe.desktop_picks_screen) {
+        $('select-region-btn').title = 'Choose what to share';
+        $('select-region-btn').querySelector('span').textContent = 'Choose';
+        $('cfg-select-region-btn').textContent = 'Choose';
+        $('cfg-target-desc').textContent = 'Your desktop asks which screen or window Qlen may record.';
+      } else if (!windows) {
+        $('cfg-target-desc').textContent = 'Display or application window.';
+      }
+      showRow('cfg-comms-app', windows || probe.app_audio_supported);
+      showRow('cfg-exclude-app', windows);
+      showRow('cfg-autostart', probe.os !== 'macos');
+      showRow('cfg-hud', probe.os !== 'linux');
       ['cfg-comms-app', 'cfg-exclude-app'].forEach((id) => {
         $(id).disabled = !probe.app_audio_supported;
         $(id).title = probe.app_audio_supported ? '' : 'Needs Windows 11';
@@ -1197,10 +1243,15 @@
         opt.textContent = d.is_bluetooth ? `${d.name} (Bluetooth)` : d.name;
         micSel.appendChild(opt);
       });
-      if (state.config && state.config.audio) {
-        const saved = micModeToSelectValue(state.config.audio.mic_mode);
-        selectOrKeep(micSel, saved, 'Saved microphone (not connected)');
+      const savedMic = micModeToSelectValue(state.config.audio.mic_mode);
+      selectOrKeep(micSel, savedMic, 'Saved microphone (not connected)');
+
+      const codecs = (probe.encoders || []).map((e) => e.codec);
+      for (const opt of $('cfg-codec').options) {
+        opt.disabled = opt.value !== 'h264' && !codecs.includes(opt.value);
       }
+      const hdr = (probe.encoders || []).some((e) => e.supports_hdr10);
+      $('cfg-hdr').closest('.setting-row').classList.toggle('hidden', !hdr);
 
       const list = $('hardware-list');
       list.innerHTML = '';
@@ -1218,7 +1269,7 @@
         addRow(m.name, `${m.width}x${m.height} @ ${m.refresh_hz} Hz`, m.is_hdr ? 'HDR' : 'SDR');
       });
       (probe.encoders || []).forEach((e) => {
-        const mode = e.hardware_accelerated ? `${e.vendor} hardware zero-copy` : 'Software fallback';
+        const mode = e.hardware_accelerated ? `${e.vendor} hardware${e.zero_copy_gpu ? ' zero-copy' : ''}` : 'Software fallback';
         addRow(e.display_name, mode, e.codec.toUpperCase());
       });
       (probe.audio_devices || []).forEach((d) => {
@@ -1270,7 +1321,12 @@
     if (!state.config || !api.baseUrl) return;
     try {
       const cfg = await apiFetch('/api/config');
-      const next = { ...cfg, ...change, audio: { ...cfg.audio, ...change.audio } };
+      const next = {
+        ...cfg,
+        ...change,
+        audio: { ...cfg.audio, ...change.audio },
+        hotkeys: { ...cfg.hotkeys, ...change.hotkeys }
+      };
       state.config = await postJson('/api/config', next);
       showToast(restartsReplay ? 'Settings applied. The replay buffer starts again.' : 'Settings applied.');
     } catch (err) {
@@ -1286,12 +1342,16 @@
 
   Object.keys(CONTROLS).forEach((id) => $(id).addEventListener('change', () => saveConfig(id)));
 
-  $('pick-folder-btn').addEventListener('click', async () => {
+  $('pick-folder-btn').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
     try {
       const res = await postJson('/api/folder/pick');
       if (res.path) sendConfig({ output_dir: res.path });
     } catch (err) {
       showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -1375,6 +1435,14 @@
         return;
       }
       if (row) row.classList.remove('hidden');
+      state.shortcutPlace = res.app_menu ? 'app menu' : 'Desktop';
+      if (res.app_menu) {
+        $('shortcut-banner-text').textContent = 'Add Qlen to your app menu?';
+        $('add-shortcut-btn').textContent = 'Add to app menu';
+        $('cfg-shortcut-label').textContent = 'App menu entry';
+        $('cfg-shortcut-desc').textContent = 'Shows Qlen with your other apps.';
+        chk.setAttribute('aria-label', 'App menu entry');
+      }
       if (chk) chk.checked = !!res.exists;
       if (banner) {
         banner.classList.toggle('hidden', !!res.exists || !!res.dismissed);
@@ -1397,9 +1465,9 @@
         banner.classList.add('hidden');
       }
       if (enabled === true) {
-        showToast('Added Qlen shortcut to Desktop.');
+        showToast(`Added Qlen to the ${state.shortcutPlace}.`);
       } else if (enabled === false) {
-        showToast('Removed Desktop shortcut.');
+        showToast(`Removed Qlen from the ${state.shortcutPlace}.`);
       }
     } catch (err) {
       showToast(`Shortcut update failed: ${err.message}`, true);
@@ -1422,7 +1490,8 @@
 
   switchView(state.view);
   loadLibrary();
-  loadSettingsAndProbe();
+  // Opening the settings page has loaded them already.
+  if (state.view !== 'settings') loadSettingsAndProbe();
   loadShortcutState();
   pollLiveStatus();
   // No polling while the window is minimized.

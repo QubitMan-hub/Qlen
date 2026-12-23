@@ -28,7 +28,6 @@ pub enum MarkerKind {
     #[default]
     Manual,
     Bookmark,
-    Chapter,
 }
 
 /// Lightweight timeline marker dropped via `Alt+M` or `qlen mark` with zero capture overhead.

@@ -14,13 +14,10 @@ use thiserror::Error;
 /// Capture backend errors.
 #[derive(Debug, Error)]
 pub enum CaptureError {
-    #[error("capture backend not yet implemented on this platform ({0})")]
-    UnsupportedPlatform(&'static str),
-
     #[error("capture target not found: {0}")]
     TargetNotFound(String),
 
-    #[error("capture initialization failed: {0}")]
+    #[error("{0}")]
     InitFailed(String),
 
     #[error("capture stream interrupted: {0}")]
@@ -28,6 +25,10 @@ pub enum CaptureError {
 
     #[error("capture timed out waiting for next frame")]
     Timeout,
+
+    /// The user said no. Asking again, or going on by itself, would be wrong.
+    #[error("{0}")]
+    Declined(String),
 }
 
 pub type CaptureResult<T> = Result<T, CaptureError>;
@@ -78,7 +79,6 @@ pub struct CaptureSessionConfig {
     pub target: CaptureTarget,
     pub fps: u32,
     pub capture_cursor: bool,
-    pub draw_border: bool,
     pub hdr_mode: qlen_core::HdrMode,
 }
 
@@ -88,7 +88,6 @@ impl Default for CaptureSessionConfig {
             target: CaptureTarget::PrimaryMonitor,
             fps: 60,
             capture_cursor: true,
-            draw_border: false,
             hdr_mode: qlen_core::HdrMode::ToneMapSdr,
         }
     }
@@ -150,43 +149,6 @@ pub trait CaptureBackend: Send + Sync {
     fn start(&self, config: CaptureSessionConfig) -> CaptureResult<Box<dyn CaptureStream>>;
 }
 
-/// Platform-specific stub/default backend selector.
-#[derive(Debug, Default)]
-pub struct StubCaptureBackend;
-
-impl CaptureBackend for StubCaptureBackend {
-    fn name(&self) -> &'static str {
-        #[cfg(target_os = "windows")]
-        {
-            "windows-wgc-stub"
-        }
-        #[cfg(target_os = "macos")]
-        {
-            "macos-screencapturekit-stub"
-        }
-        #[cfg(target_os = "linux")]
-        {
-            "linux-pipewire-stub"
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-        {
-            "unsupported-os"
-        }
-    }
-
-    fn enumerate_monitors(&self) -> CaptureResult<Vec<MonitorInfo>> {
-        Err(CaptureError::UnsupportedPlatform(std::env::consts::OS))
-    }
-
-    fn enumerate_windows(&self) -> CaptureResult<Vec<WindowInfo>> {
-        Err(CaptureError::UnsupportedPlatform(std::env::consts::OS))
-    }
-
-    fn start(&self, _config: CaptureSessionConfig) -> CaptureResult<Box<dyn CaptureStream>> {
-        Err(CaptureError::UnsupportedPlatform(std::env::consts::OS))
-    }
-}
-
 /// Returns the default native capture backend for the current OS.
 pub fn default_backend() -> Box<dyn CaptureBackend> {
     #[cfg(target_os = "windows")]
@@ -201,8 +163,22 @@ pub fn default_backend() -> Box<dyn CaptureBackend> {
     {
         Box::new(linux::LinuxCaptureBackend)
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+}
+
+/// On Wayland the user picks a screen or window in a dialog of the desktop. Apps cannot choose.
+pub fn desktop_picks_screen() -> bool {
+    #[cfg(target_os = "linux")]
     {
-        Box::new(StubCaptureBackend)
+        linux::is_wayland()
     }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Makes that dialog appear again at the next start.
+pub fn forget_picked_screen() {
+    #[cfg(target_os = "linux")]
+    linux::portal::forget_picked_screen();
 }

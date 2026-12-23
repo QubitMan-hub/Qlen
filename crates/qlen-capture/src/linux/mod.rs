@@ -3,23 +3,26 @@ pub mod pipewire;
 pub mod portal;
 pub mod x11;
 
-pub use portal::{LinuxGpuFrame, PortalRestoreTokenStore};
-
 use crate::{
     CaptureBackend, CaptureResult, CaptureSessionConfig, CaptureStream, MonitorInfo, WindowInfo,
 };
 
-/// Native Linux Wayland (`xdg-desktop-portal` + PipeWire DMA-BUF) & X11 (`x11rb`) backend.
+/// On Wayland, only the desktop itself can show the user what may be recorded.
+pub fn is_wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+/// Native Linux Wayland (`xdg-desktop-portal` + PipeWire) & X11 (`x11rb`) backend.
 /// Keeps `qlen-daemon` completely free of GTK/WebKit dependencies.
 #[derive(Debug, Default)]
 pub struct LinuxCaptureBackend;
 
 impl CaptureBackend for LinuxCaptureBackend {
     fn name(&self) -> &'static str {
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            "linux-wayland-pipewire-dmabuf"
+        if is_wayland() {
+            "linux-wayland-pipewire"
         } else {
-            "linux-x11-drm"
+            "linux-x11"
         }
     }
 
@@ -32,36 +35,13 @@ impl CaptureBackend for LinuxCaptureBackend {
     }
 
     fn start(&self, config: CaptureSessionConfig) -> CaptureResult<Box<dyn CaptureStream>> {
-        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-        if is_wayland {
-            match portal::open_screencast_session(&config.target, config.capture_cursor)
-                .and_then(pipewire::PipeWireVideoStream::start)
-            {
-                Ok(stream) => return Ok(Box::new(stream)),
-                Err(portal_err) => {
-                    // Only fall back to X11 if DISPLAY is explicitly available and portal isn't reachable.
-                    if std::env::var_os("DISPLAY").is_some() {
-                        if let Ok(x_stream) = x11::X11CaptureStream::start(config) {
-                            return Ok(Box::new(x_stream));
-                        }
-                    }
-                    return Err(portal_err);
-                }
-            }
+        // X11 only shows a black screen in a Wayland session, so there is no way around the portal.
+        if is_wayland() {
+            let portal = portal::open_screencast_session(config.capture_cursor)?;
+            return Ok(Box::new(pipewire::PipeWireVideoStream::start(
+                portal, config.fps,
+            )?));
         }
-
-        // X11 session: capture natively via X11 (`x11rb`), falling back to portal if DISPLAY is absent.
-        match x11::X11CaptureStream::start(config.clone()) {
-            Ok(stream) => Ok(Box::new(stream)),
-            Err(x_err) => {
-                if let Ok(pw) =
-                    portal::open_screencast_session(&config.target, config.capture_cursor)
-                        .and_then(pipewire::PipeWireVideoStream::start)
-                {
-                    return Ok(Box::new(pw));
-                }
-                Err(x_err)
-            }
-        }
+        Ok(Box::new(x11::X11CaptureStream::start(config)?))
     }
 }

@@ -189,7 +189,8 @@ static void qlen_write_err(char *buf, size_t len, NSString *msg) {
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     (void)stream;
     if (atomic_load_explicit(&self->_active, memory_order_acquire) && self.errorCb && error) {
-        const char *utf8 = [[error localizedDescription] UTF8String];
+        // -3817 is SCStreamErrorUserStopped, which older SDKs do not name.
+        const char *utf8 = error.code == -3817 ? "" : [[error localizedDescription] UTF8String];
         self.errorCb(self.userCtx, utf8 ? utf8 : "ScreenCaptureKit stream stopped");
     }
 }
@@ -384,8 +385,15 @@ void *qlen_sck_start(
             cfg.pixelFormat = is_hdr
                 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
                 : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-            if (!is_hdr) {
-                // Mac displays are wider than BT.709. Convert, or the clip looks pale elsewhere.
+            // Mac displays have colours of their own. Convert to what the clip says it holds, or it
+            // looks wrong elsewhere.
+            if (is_hdr) {
+                cfg.colorSpaceName = kCGColorSpaceITUR_2100_PQ;
+                cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+                if (@available(macOS 15.0, *)) {
+                    cfg.captureDynamicRange = SCCaptureDynamicRangeHDRCanonicalDisplay;
+                }
+            } else {
                 cfg.colorSpaceName = kCGColorSpaceSRGB;
                 cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
             }

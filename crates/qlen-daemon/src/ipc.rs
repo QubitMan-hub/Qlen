@@ -11,7 +11,6 @@ use qlen_core::{
     atomic_write_json, default_clips_dir, default_local_data_dir, repair_fmp4_in_place,
     ActiveSessionRegistry, AppConfig, MarkerKind, RecorderState, StateMachine, TimelineMarker,
 };
-use qlen_export::{plan_export, ExportPlan, ExportPreset};
 use qlen_hotkey::HotkeyAction;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -60,11 +59,9 @@ pub enum IpcCommand {
     Repair {
         path: PathBuf,
     },
-    ExportPlan {
-        preset: ExportPreset,
-        source_bytes: u64,
-        duration_secs: f64,
-        source_height: u32,
+    /// Brings the open window to the front, on its settings page or its library.
+    ShowWindow {
+        settings: bool,
     },
     Shutdown,
 }
@@ -101,7 +98,8 @@ type HotkeyReloadHook = Arc<dyn Fn(bool) + Send + Sync>;
 /// Shared runtime state owned by the Qlen daemon and mutated cleanly via IPC, HTTP, tray, or hotkeys.
 pub struct DaemonRuntime {
     pub config: Arc<Mutex<AppConfig>>,
-    pub clips_dir: Mutex<PathBuf>,
+    /// Where clips go while the user has not chosen a folder.
+    pub default_clips_dir: PathBuf,
     started: Instant,
     pub active_sessions: Arc<ActiveSessionRegistry>,
     engine: Option<Arc<LiveCaptureEngine>>,
@@ -114,17 +112,17 @@ pub struct DaemonRuntime {
     hotkey_reload_hook: Mutex<Option<HotkeyReloadHook>>,
     /// Actions whose hotkey another app uses too.
     pub hotkey_conflicts: Mutex<Vec<HotkeyAction>>,
-    /// Set by the tray when the window is already open. The window asks every second.
-    pub show_settings: AtomicBool,
+    /// The page that the tray asked for while the window was already open. The window asks every
+    /// second.
+    pub show_view: Mutex<Option<&'static str>>,
 }
 
 impl DaemonRuntime {
     /// Creates a lightweight in-memory runtime (used by headless unit tests).
     pub fn new(config: AppConfig) -> Self {
-        let clips_dir = config.output_dir.clone().unwrap_or_else(default_clips_dir);
         Self {
             config: Arc::new(Mutex::new(config)),
-            clips_dir: Mutex::new(clips_dir),
+            default_clips_dir: default_clips_dir(),
             started: Instant::now(),
             active_sessions: Arc::new(ActiveSessionRegistry::new()),
             engine: None,
@@ -136,7 +134,7 @@ impl DaemonRuntime {
             wake_port: AtomicU16::new(0),
             hotkey_reload_hook: Mutex::new(None),
             hotkey_conflicts: Mutex::new(Vec::new()),
-            show_settings: AtomicBool::new(false),
+            show_view: Mutex::new(None),
         }
     }
 
@@ -146,12 +144,12 @@ impl DaemonRuntime {
 
     /// Creates a production live runtime sharing `config` with `LoopbackHttpServer` and wired
     /// directly to `LiveCaptureEngine` (WGC + MF + WASAPI + RAM ring + crash-safe fMP4).
-    pub fn new_live(config: Arc<Mutex<AppConfig>>, clips_dir: PathBuf) -> Self {
+    pub fn new_live(config: Arc<Mutex<AppConfig>>, default_clips_dir: PathBuf) -> Self {
         let active_sessions = Arc::new(ActiveSessionRegistry::new());
         let engine = Arc::new(LiveCaptureEngine::new(Arc::clone(&active_sessions)));
         Self {
             config,
-            clips_dir: Mutex::new(clips_dir),
+            default_clips_dir,
             started: Instant::now(),
             active_sessions,
             engine: Some(engine),
@@ -163,7 +161,7 @@ impl DaemonRuntime {
             wake_port: AtomicU16::new(0),
             hotkey_reload_hook: Mutex::new(None),
             hotkey_conflicts: Mutex::new(Vec::new()),
-            show_settings: AtomicBool::new(false),
+            show_view: Mutex::new(None),
         }
     }
 
@@ -176,7 +174,7 @@ impl DaemonRuntime {
             .lock()
             .output_dir
             .clone()
-            .unwrap_or_else(|| self.clips_dir.lock().clone())
+            .unwrap_or_else(|| self.default_clips_dir.clone())
     }
 
     pub fn set_wake_port(&self, port: u16) {
@@ -369,31 +367,10 @@ impl DaemonRuntime {
                     Err(err) => IpcResponse::err(err.to_string()),
                 }
             }
-            IpcCommand::ExportPlan {
-                preset,
-                source_bytes,
-                duration_secs,
-                source_height,
-            } => match plan_export(preset, source_bytes, duration_secs, source_height) {
-                Ok(ExportPlan::LosslessStreamCopy) => IpcResponse::ok(
-                    "lossless_stream_copy",
-                    Some(serde_json::json!({ "mode": "lossless_stream_copy" })),
-                ),
-                Ok(ExportPlan::HardwareTranscode {
-                    video_bitrate_kbps,
-                    audio_bitrate_kbps,
-                    target_height,
-                }) => IpcResponse::ok(
-                    "hardware_transcode",
-                    Some(serde_json::json!({
-                        "mode": "hardware_transcode",
-                        "video_bitrate_kbps": video_bitrate_kbps,
-                        "audio_bitrate_kbps": audio_bitrate_kbps,
-                        "target_height": target_height,
-                    })),
-                ),
-                Err(err) => IpcResponse::err(err.to_string()),
-            },
+            IpcCommand::ShowWindow { settings } => {
+                *self.show_view.lock() = Some(if settings { "settings" } else { "library" });
+                IpcResponse::ok("window shown", None)
+            }
             IpcCommand::Shutdown => {
                 if let Some(eng) = &self.engine {
                     eng.shutdown();

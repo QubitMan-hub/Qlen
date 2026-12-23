@@ -18,10 +18,9 @@ fn main() {
         }
         res.set("ProductName", "Qlen");
         res.set("FileDescription", "Qlen Zero-Copy Screen & Game Recorder");
-        res.set_manifest(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.2.4.0" processorArchitecture="*" name="Qlen" type="win32"/>
+  <assemblyIdentity version="@VERSION@.0" processorArchitecture="*" name="Qlen" type="win32"/>
   <description>Qlen Zero-Copy Screen &amp; Game Recorder</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -43,8 +42,8 @@ fn main() {
       <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
     </windowsSettings>
   </application>
-</assembly>"#,
-        );
+</assembly>"#;
+        res.set_manifest(&manifest.replace("@VERSION@", env!("CARGO_PKG_VERSION")));
         let _ = res.compile();
     }
 }

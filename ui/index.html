@@ -38,7 +38,7 @@
               <line x1="8" y1="21" x2="16" y2="21" />
               <line x1="12" y1="17" x2="12" y2="21" />
             </svg>
-            <span>Keep Qlen on your Desktop for quick access?</span>
+            <span id="shortcut-banner-text">Keep Qlen on your Desktop for quick access?</span>
           </div>
           <div class="shortcut-banner-actions">
             <button id="add-shortcut-btn" class="btn-secondary">Add Desktop shortcut</button>
@@ -323,7 +323,7 @@
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Capture source</span>
-                <span class="setting-desc">Display, application window, or dragged screen region.</span>
+                <span id="cfg-target-desc" class="setting-desc">Display, application window, or dragged screen region.</span>
               </div>
               <div class="action-group">
                 <select id="cfg-target" class="q-select target-select">
@@ -335,7 +335,8 @@
             <div class="setting-row">
               <div class="setting-info">
                 <span class="setting-label">Video codec</span>
-                <span class="setting-desc">H.264 plays everywhere; HEVC and AV1 support 10-bit HDR.</span>
+                <span class="setting-desc">H.264 plays everywhere. HEVC and AV1 make smaller files.</span>
+                <span id="cfg-codec-fallback" class="setting-desc is-warn hidden">This PC cannot encode it. Qlen records H.264 instead.</span>
               </div>
               <select id="cfg-codec" class="q-select">
                 <option value="h264">H.264 (Default)</option>
@@ -491,14 +492,14 @@
             </div>
             <div class="setting-row" id="cfg-desktop-shortcut-row">
               <div class="setting-info">
-                <span class="setting-label">Desktop shortcut</span>
-                <span class="setting-desc">Place a Qlen shortcut on your Desktop for quick access.</span>
+                <span id="cfg-shortcut-label" class="setting-label">Desktop shortcut</span>
+                <span id="cfg-shortcut-desc" class="setting-desc">Place a Qlen shortcut on your Desktop for quick access.</span>
               </div>
               <input id="cfg-desktop-shortcut" type="checkbox" class="q-switch" aria-label="Desktop shortcut" />
             </div>
             <div class="setting-row">
               <div class="setting-info">
-                <span class="setting-label">Launch at Windows startup</span>
+                <span class="setting-label">Launch at startup</span>
                 <span class="setting-desc">Starts Qlen quietly in the system tray when you sign in.</span>
               </div>
               <input id="cfg-autostart" type="checkbox" class="q-switch" aria-label="Launch at startup" />

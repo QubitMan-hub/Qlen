@@ -1,5 +1,5 @@
 use std::env;
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -15,7 +15,7 @@ use qlen_core::{
     download_verify_and_apply_update, load_or_init_config, repair_fmp4_in_place, RecorderState,
     DEFAULT_GITHUB_REPO,
 };
-use qlen_export::{plan_export, ExportPlan, ExportPreset};
+use qlen_export::{execute_share, ExportJob, ShareRequest, ShareTarget};
 #[cfg(target_os = "linux")]
 use qlen_hotkey::linux::LinuxHotkeyService as HotkeyService;
 #[cfg(target_os = "macos")]
@@ -482,7 +482,8 @@ fn existing_ui_window() -> Option<windows::Win32::Foundation::HWND> {
     (actual_pid == pid).then_some(hwnd)
 }
 
-/// Focuses an already-open Qlen UI window if present, returning `true` if focused.
+/// Returns `true` if a Qlen window is open, and brings it to the front. On macOS and Linux only the
+/// window can do that itself, once it reads `show_view`.
 pub fn focus_existing_ui_window() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -499,8 +500,12 @@ pub fn focus_existing_ui_window() -> bool {
             }
             return true;
         }
+        false
     }
-    false
+    #[cfg(not(target_os = "windows"))]
+    {
+        UiSingleInstanceGuard::try_acquire().is_none()
+    }
 }
 
 /// Closes the open Qlen window and returns `true` if there was one. A window only works with the
@@ -530,6 +535,10 @@ fn close_ui_window() -> bool {
 pub fn pick_folder(start_in: &std::path::Path) -> Result<Option<PathBuf>, String> {
     #[cfg(target_os = "windows")]
     {
+        static OPEN: Mutex<()> = Mutex::new(());
+        let Some(_only_one) = OPEN.try_lock() else {
+            return Err("The folder dialog is already open.".to_string());
+        };
         use windows::core::HSTRING;
         use windows::Win32::Foundation::ERROR_CANCELLED;
         use windows::Win32::System::Com::{
@@ -573,8 +582,9 @@ pub fn pick_folder(start_in: &std::path::Path) -> Result<Option<PathBuf>, String
     }
 }
 
-/// Syncs Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` for `"Qlen"`.
-pub fn sync_windows_autostart(enabled: bool) {
+/// Starts Qlen when the user signs in: a value in the `Run` key on Windows, a file in
+/// `~/.config/autostart` on Linux. The settings page hides this on macOS.
+pub fn sync_autostart(enabled: bool) {
     #[cfg(target_os = "windows")]
     {
         use windows::core::PCWSTR;
@@ -628,10 +638,66 @@ pub fn sync_windows_autostart(enabled: bool) {
             let _ = RegCloseKey(hkey);
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        let Some(path) = xdg_dir("XDG_CONFIG_HOME", ".config") else {
+            return;
+        };
+        let path = path.join("autostart").join(DESKTOP_ENTRY);
+        if !enabled {
+            let _ = std::fs::remove_file(path);
+        } else if let Err(err) = write_desktop_entry(&path, " --background") {
+            warn!(error = %err, "Cannot start Qlen at sign-in");
+        }
+    }
+    #[cfg(target_os = "macos")]
     {
         let _ = enabled;
     }
+}
+
+#[cfg(target_os = "linux")]
+const DESKTOP_ENTRY: &str = "com.qubitman.Qlen.desktop";
+
+/// A folder of the user, from its variable or its usual place in the home folder.
+#[cfg(target_os = "linux")]
+fn xdg_dir(variable: &str, usual: &str) -> Option<PathBuf> {
+    let set = env::var_os(variable).map(PathBuf::from);
+    set.filter(|p| p.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(usual)))
+}
+
+#[cfg(target_os = "linux")]
+fn write_desktop_entry(path: &Path, args: &str) -> Result<(), String> {
+    // An AppImage runs from a temporary folder. This is the file that the user started.
+    let exe = env::var_os("APPIMAGE")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::current_exe().ok())
+        .ok_or("Cannot find the Qlen program file")?;
+    let write = || {
+        std::fs::create_dir_all(path.parent().unwrap_or(Path::new("/")))?;
+        std::fs::write(path, desktop_entry(&exe.to_string_lossy(), args))
+    };
+    write().map_err(|e: std::io::Error| format!("Cannot write {}: {e}", path.display()))
+}
+
+/// The entry of the packages, but with the place where this Qlen is.
+#[cfg(target_os = "linux")]
+fn desktop_entry(exe: &str, args: &str) -> String {
+    let mut quoted = String::new();
+    for c in exe.chars() {
+        match c {
+            '%' => quoted.push('%'),
+            '\\' => quoted.push_str("\\\\\\"),
+            '"' | '`' | '$' => quoted.push_str("\\\\"),
+            _ => {}
+        }
+        quoted.push(c);
+    }
+    include_str!("../../../packaging/linux/com.qubitman.Qlen.desktop")
+        .replace("Exec=Qlen\n", &format!("Exec=\"{quoted}\"{args}\n"))
+        .replace("Exec=Qlen ", &format!("Exec=\"{quoted}\" "))
 }
 
 /// Whether the current OS supports a Desktop shortcut toggle inside Qlen.
@@ -639,7 +705,7 @@ pub fn desktop_shortcut_supported() -> bool {
     cfg!(any(target_os = "windows", target_os = "linux"))
 }
 
-/// Resolves the user's Desktop shortcut file path (`Qlen.lnk` on Windows, `Qlen.desktop` on Linux).
+/// The shortcut on the Desktop on Windows, the entry in the app menu on Linux.
 pub fn desktop_shortcut_path() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -662,13 +728,8 @@ pub fn desktop_shortcut_path() -> Option<PathBuf> {
     }
     #[cfg(target_os = "linux")]
     {
-        if let Some(dir) = std::env::var_os("XDG_DESKTOP_DIR") {
-            let p = PathBuf::from(dir);
-            if p.is_dir() {
-                return Some(p.join("Qlen.desktop"));
-            }
-        }
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Desktop").join("Qlen.desktop"))
+        let data = xdg_dir("XDG_DATA_HOME", ".local/share")?;
+        Some(data.join("applications").join(DESKTOP_ENTRY))
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
@@ -785,22 +846,15 @@ pub fn set_desktop_shortcut(enabled: bool) -> Result<Option<PathBuf>, String> {
     }
     #[cfg(target_os = "linux")]
     {
-        let exec_path = env::var_os("APPIMAGE")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
-            .or_else(|| env::current_exe().ok())
-            .ok_or_else(|| "Unable to locate Qlen executable".to_string())?;
-        let entry = format!(
-            "[Desktop Entry]\nType=Application\nName=Qlen\nComment=Zero-copy screen and game recorder\nExec=\"{}\"\nIcon=com.qubitman.Qlen\nTerminal=false\nCategories=AudioVideo;Video;Recorder;\n",
-            exec_path.display()
-        );
-        std::fs::write(&lnk_path, entry)
-            .map_err(|e| format!("Failed writing Desktop entry: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&lnk_path, std::fs::Permissions::from_mode(0o755));
+        if let Some(data) = xdg_dir("XDG_DATA_HOME", ".local/share") {
+            let icons = data.join("icons/hicolor/256x256/apps");
+            let _ = std::fs::create_dir_all(&icons);
+            let _ = std::fs::write(
+                icons.join("com.qubitman.Qlen.png"),
+                include_bytes!("../../../assets/icons/png/qlen-256.png"),
+            );
         }
+        write_desktop_entry(&lnk_path, "")?;
         Ok(Some(lnk_path))
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -816,6 +870,8 @@ pub fn run_daemon_serve(open_ui_on_launch: bool) -> ExitCode {
         // Another Qlen daemon is already running: focus or open the UI window cleanly and exit.
         if !focus_existing_ui_window() {
             spawn_ui_on_demand(false);
+        } else if cfg!(not(target_os = "windows")) {
+            show_in_open_window(false);
         }
         return ExitCode::SUCCESS;
     };
@@ -831,17 +887,21 @@ pub fn run_daemon_serve(open_ui_on_launch: bool) -> ExitCode {
     let cfg = load_or_init_config(&config_path)
         .map(|o| o.into_config())
         .unwrap_or_default();
-    let clips_dir = cfg.output_dir.clone().unwrap_or(default_clips_dir);
-    sync_windows_autostart(cfg.launch_at_startup);
+    sync_autostart(cfg.launch_at_startup);
+    // A newer AppImage is another file.
+    #[cfg(target_os = "linux")]
+    if desktop_shortcut_exists() {
+        let _ = set_desktop_shortcut(true);
+    }
 
     let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
     let runtime = Arc::new(DaemonRuntime::new_live(
         Arc::clone(&shared_cfg),
-        clips_dir.clone(),
+        default_clips_dir,
     ));
 
     // Startup crash recovery: repair ONLY unfinalized fragmented fMP4s (never touches normal MP4s).
-    let repaired = runtime.repair_unfinalized_in_dir(&clips_dir);
+    let repaired = runtime.repair_unfinalized_in_dir(&runtime.current_clips_dir());
     if repaired > 0 {
         info!(repaired, "Startup crash-recovery completed");
     }
@@ -849,7 +909,6 @@ pub fn run_daemon_serve(open_ui_on_launch: bool) -> ExitCode {
     let shared_token = generate_session_token();
     let _http_server = match LoopbackHttpServer::start_with_runtime(
         shared_token.clone(),
-        clips_dir.clone(),
         config_path,
         Arc::clone(&shared_cfg),
         Arc::clone(&runtime),
@@ -919,14 +978,8 @@ pub fn run_daemon_serve(open_ui_on_launch: bool) -> ExitCode {
                 TrayAction::DropBookmark => {
                     run_user_action(&rt_tray, &hud_tray, HotkeyAction::AddBookmark);
                 }
-                TrayAction::OpenLibrary => spawn_ui_on_demand(false),
-                TrayAction::OpenSettings => {
-                    if focus_existing_ui_window() {
-                        rt_tray.show_settings.store(true, Ordering::Relaxed);
-                    } else {
-                        spawn_ui_on_demand(true);
-                    }
-                }
+                TrayAction::OpenLibrary => show_ui(&rt_tray, "library"),
+                TrayAction::OpenSettings => show_ui(&rt_tray, "settings"),
                 TrayAction::Quit => {
                     let _ = rt_tray.handle_command(IpcCommand::Shutdown);
                 }
@@ -1069,6 +1122,23 @@ pub fn run_daemon_serve(open_ui_on_launch: bool) -> ExitCode {
     }
 }
 
+/// Shows a page in the open window, or opens one.
+fn show_ui(runtime: &DaemonRuntime, view: &'static str) {
+    if focus_existing_ui_window() {
+        *runtime.show_view.lock() = Some(view);
+    } else {
+        spawn_ui_on_demand(view == "settings");
+    }
+}
+
+/// The same from another process, through the daemon.
+pub fn show_in_open_window(settings: bool) {
+    let command = IpcCommand::ShowWindow { settings };
+    if let Err(err) = send_ipc_command(&default_ipc_discovery_path(), command) {
+        warn!(error = %err, "Could not reach the open Qlen window");
+    }
+}
+
 fn spawn_ui_on_demand(open_settings: bool) {
     if focus_existing_ui_window() {
         return;
@@ -1166,7 +1236,7 @@ pub fn run_cli_command(args: &[String]) -> ExitCode {
 
 fn print_cli_help() {
     println!(
-        "Qlen {} - Ultra-lightweight zero-copy screen & game recorder",
+        "Qlen {} - Screen and game recorder",
         env!("CARGO_PKG_VERSION")
     );
     println!("Usage:");
@@ -1181,10 +1251,10 @@ fn print_cli_help() {
         "  Qlen clip [--secs N] [--out clip.mp4]    Save instant replay clip from RAM ring buffer"
     );
     println!("  Qlen mark [label]                        Drop an Alt+M timeline marker");
-    println!("  Qlen export <file.mp4> [--preset discord10|discord50|original|youtube] [--secs N] [--height H]");
+    println!("  Qlen export <file.mp4> [--preset discord10|discord50|vertical|gif]");
     println!("  Qlen repair <file.mp4>                   Repair an unfinalized fMP4 in place");
     println!("  Qlen update [--check|--apply]            Check or apply SHA-256 verified GitHub Release update");
-    println!("  Qlen selftest [--live] [--secs N]        Run core or live GPU zero-copy selftest");
+    println!("  Qlen selftest [--live] [--secs N]        Check the core, or a live recording");
 }
 
 fn run_ipc(command: IpcCommand) -> ExitCode {
@@ -1239,23 +1309,21 @@ fn cmd_update(args: &[String]) -> ExitCode {
             eprintln!("Cannot determine current executable path");
             return ExitCode::FAILURE;
         };
-        // If a tray daemon is running, shut it down cleanly first and pass ITS PID to `--wait-pid`
-        // so the newly launched binary never races on `.old` deletion or global hotkey binding.
+        // A Qlen that runs already holds the hotkeys and the old file, so it has to end first.
         let disc = default_ipc_discovery_path();
-        let mut wait_pid = std::process::id();
         if let Ok(raw) = std::fs::read_to_string(&disc) {
             if let Ok(info) = serde_json::from_str::<crate::ipc::DaemonEndpointInfo>(&raw) {
                 if info.pid != 0 && info.pid != std::process::id() {
                     if let Ok(resp) = send_ipc_command(&disc, IpcCommand::Shutdown) {
                         if resp.ok {
-                            wait_pid = info.pid;
                             wait_for_pid_exit(info.pid);
                         }
                     }
                 }
             }
         }
-        let pid_str = wait_pid.to_string();
+        // The new Qlen deletes the old file. Windows allows that once this process is gone.
+        let pid_str = std::process::id().to_string();
         match download_verify_and_apply_update(
             DEFAULT_GITHUB_REPO,
             env!("CARGO_PKG_VERSION"),
@@ -1290,72 +1358,37 @@ fn cmd_update(args: &[String]) -> ExitCode {
 }
 
 fn cmd_export(args: &[String]) -> ExitCode {
-    let Some(file_str) = args.first() else {
-        eprintln!("Usage: Qlen export <file.mp4> [--preset discord10|discord50|original|youtube] [--secs N] [--height H]");
+    let target = match (args.get(1).map(String::as_str), args.get(2)) {
+        (None, _) => Some(ShareTarget::Discord10Mb),
+        (Some("--preset"), Some(name)) => match name.as_str() {
+            "discord10" => Some(ShareTarget::Discord10Mb),
+            "discord50" => Some(ShareTarget::Discord50Mb),
+            "vertical" => Some(ShareTarget::Vertical916),
+            "gif" => Some(ShareTarget::GifLoop),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (Some(file), Some(target)) = (args.first(), target) else {
+        eprintln!("Usage: Qlen export <file.mp4> [--preset discord10|discord50|vertical|gif]");
         return ExitCode::FAILURE;
     };
-    let path = PathBuf::from(file_str);
-    let source_bytes = match std::fs::metadata(&path) {
-        Ok(m) => m.len(),
-        Err(err) => {
-            eprintln!("Cannot read {}: {err}", path.display());
-            return ExitCode::FAILURE;
-        }
+    let request = ShareRequest {
+        input_path: PathBuf::from(file),
+        target,
+        trim_start_ms: None,
+        trim_end_ms: None,
+        sdr_tonemap_for_web: true,
+        copy_to_clipboard: false,
     };
-
-    let info = qlen_export::probe_mp4(&path).ok();
-    let mut preset = ExportPreset::Discord10Mb;
-    let mut duration_secs = info
-        .as_ref()
-        .map_or(30.0, |i| i.duration_ms as f64 / 1000.0);
-    let mut height = info.as_ref().map_or(1080, |i| i.height);
-
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--preset" if i + 1 < args.len() => {
-                preset = match args[i + 1].to_ascii_lowercase().as_str() {
-                    "discord50" => ExportPreset::Discord50Mb,
-                    "original" => ExportPreset::Original,
-                    "youtube" => ExportPreset::YouTube,
-                    _ => ExportPreset::Discord10Mb,
-                };
-                i += 2;
-            }
-            "--secs" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<f64>() {
-                    duration_secs = v;
-                }
-                i += 2;
-            }
-            "--height" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<u32>() {
-                    height = v;
-                }
-                i += 2;
-            }
-            _ => i += 1,
-        }
-    }
-
-    match plan_export(preset, source_bytes, duration_secs, height) {
-        Ok(ExportPlan::LosslessStreamCopy) => {
-            println!("Export plan ({preset:?}): lossless stream copy (0 quality loss)");
-            ExitCode::SUCCESS
-        }
-        Ok(ExportPlan::HardwareTranscode {
-            video_bitrate_kbps,
-            audio_bitrate_kbps,
-            target_height,
-        }) => {
-            println!(
-                "Export plan ({preset:?}): hardware transcode video={} kbps, audio={} kbps, target_height={:?}",
-                video_bitrate_kbps, audio_bitrate_kbps, target_height
-            );
+    match execute_share(&request, &ExportJob::default()) {
+        Ok(done) => {
+            let mb = done.output_bytes as f64 / (1024.0 * 1024.0);
+            println!("{} ({mb:.1} MB)", done.output_path.display());
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("Export planning failed: {err}");
+            eprintln!("Export failed: {err}");
             ExitCode::FAILURE
         }
     }
@@ -1373,6 +1406,18 @@ mod shortcut_tests {
         } else {
             assert!(p.is_none());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn menu_entries_start_this_program() {
+        let entry = desktop_entry("/opt/my $apps/100%/Qlen", " --background");
+        let starts: Vec<_> = entry.lines().filter(|l| l.starts_with("Exec=")).collect();
+        let exe = r#"Exec="/opt/my \\$apps/100%%/Qlen""#;
+        assert_eq!(
+            starts,
+            [" --background", " --ui", " --settings"].map(|args| format!("{exe}{args}"))
+        );
     }
 
     #[cfg(target_os = "windows")]

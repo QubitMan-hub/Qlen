@@ -1,5 +1,5 @@
 use std::ffi::{c_char, c_int, c_void, CString};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::IntoRawFd;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -8,20 +8,18 @@ use std::time::Duration;
 use libloading::Library;
 use parking_lot::{Condvar, Mutex};
 use qlen_core::{shared_monotonic_us, ColorSpace, PixelFormat};
-use tracing::{debug, warn};
+use tracing::debug;
 
-use super::portal::{LinuxGpuFrame, PortalScreenCastSession};
+use super::portal::PortalScreenCastSession;
 use crate::{CaptureError, CaptureResult, CaptureStream, CapturedFrame, FrameSurface};
 
 // PipeWire / SPA ABI constants (libpipewire-0.3 stable ABI)
 const PW_DIRECTION_INPUT: u32 = 0;
 const PW_STREAM_FLAG_AUTOCONNECT: u32 = 1 << 0;
 const PW_STREAM_FLAG_MAP_BUFFERS: u32 = 1 << 2;
-const PW_STREAM_FLAG_RT_PROCESS: u32 = 1 << 4;
 
 const SPA_DATA_MEM_PTR: u32 = 1;
 const SPA_DATA_MEM_FD: u32 = 2;
-const SPA_DATA_DMA_BUF: u32 = 3;
 
 const SPA_PARAM_BUFFERS: u32 = 2;
 const SPA_PARAM_ENUM_FORMAT: u32 = 3;
@@ -36,47 +34,27 @@ const SPA_TYPE_OBJECT: u32 = 15;
 const SPA_TYPE_CHOICE: u32 = 19;
 const SPA_CHOICE_RANGE: u32 = 1;
 const SPA_CHOICE_ENUM: u32 = 3;
+const SPA_CHOICE_FLAGS: u32 = 4;
 
 const SPA_FORMAT_MEDIA_TYPE: u32 = 1;
 const SPA_FORMAT_MEDIA_SUBTYPE: u32 = 2;
 const SPA_FORMAT_VIDEO_FORMAT: u32 = 0x20001;
 const SPA_FORMAT_VIDEO_SIZE: u32 = 0x20003;
 const SPA_FORMAT_VIDEO_FRAMERATE: u32 = 0x20004;
+const SPA_FORMAT_VIDEO_MAX_FRAMERATE: u32 = 0x20005;
 const SPA_MEDIA_TYPE_VIDEO: u32 = 2;
 const SPA_MEDIA_SUBTYPE_RAW: u32 = 1;
 
-const SPA_PARAM_BUFFERS_BUFFERS: u32 = 1;
-const SPA_PARAM_BUFFERS_BLOCKS: u32 = 2;
-const SPA_PARAM_BUFFERS_SIZE: u32 = 3;
-const SPA_PARAM_BUFFERS_STRIDE: u32 = 4;
-const SPA_PARAM_BUFFERS_ALIGN: u32 = 5;
 const SPA_PARAM_BUFFERS_DATA_TYPE: u32 = 6;
 
 const SPA_VIDEO_FORMAT_BGRX: u32 = 8;
 const SPA_VIDEO_FORMAT_BGRA: u32 = 12;
 const SPA_VIDEO_FORMAT_RGBX: u32 = 7;
 const SPA_VIDEO_FORMAT_RGBA: u32 = 11;
-const SPA_VIDEO_FORMAT_NV12: u32 = 23;
-
-const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
-const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
-const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
-const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
-const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
 
 /// Safe bounds clamping for PipeWire MemPtr/MemFd chunk reads (never reads past `maxsize`).
 pub(crate) fn clamp_pw_buffer_slice(maxsize: usize, chunk_off: usize, chunk_size: usize) -> usize {
     maxsize.saturating_sub(chunk_off).min(chunk_size)
-}
-
-fn spa_video_format_to_drm_fourcc(fmt: u32) -> u32 {
-    match fmt {
-        SPA_VIDEO_FORMAT_BGRA => DRM_FORMAT_ARGB8888,
-        SPA_VIDEO_FORMAT_RGBX => DRM_FORMAT_XBGR8888,
-        SPA_VIDEO_FORMAT_RGBA => DRM_FORMAT_ABGR8888,
-        SPA_VIDEO_FORMAT_NV12 => DRM_FORMAT_NV12,
-        _ => DRM_FORMAT_XRGB8888,
-    }
 }
 
 #[repr(C)]
@@ -156,7 +134,6 @@ type FnPwStreamDequeueBuffer = unsafe extern "C" fn(*mut c_void) -> *mut PwBuffe
 type FnPwStreamQueueBuffer = unsafe extern "C" fn(*mut c_void, *mut PwBuffer) -> c_int;
 
 struct PwApi {
-    _lib: Library,
     pw_init: FnPwInit,
     pw_thread_loop_new: FnPwThreadLoopNew,
     pw_thread_loop_destroy: FnPwThreadLoopDestroy,
@@ -191,7 +168,7 @@ impl PwApi {
                 })?
         };
         unsafe {
-            Ok(Self {
+            let api = Self {
                 pw_init: *lib.get(b"pw_init\0").map_err(sym_err)?,
                 pw_thread_loop_new: *lib.get(b"pw_thread_loop_new\0").map_err(sym_err)?,
                 pw_thread_loop_destroy: *lib.get(b"pw_thread_loop_destroy\0").map_err(sym_err)?,
@@ -214,8 +191,10 @@ impl PwApi {
                     .get(b"pw_stream_dequeue_buffer\0")
                     .map_err(sym_err)?,
                 pw_stream_queue_buffer: *lib.get(b"pw_stream_queue_buffer\0").map_err(sym_err)?,
-                _lib: lib,
-            })
+            };
+            // PipeWire's own plug-ins stay behind and use it, so it is never unloaded.
+            std::mem::forget(lib);
+            Ok(api)
         }
     }
 }
@@ -281,46 +260,19 @@ extern "C" fn on_pw_video_process(user_data: *mut c_void) {
             0
         };
 
-        let surface = if data0.data_type == SPA_DATA_DMA_BUF && data0.fd >= 0 {
-            let dup_fd = unsafe { libc::dup(data0.fd as c_int) };
-            let owned = if dup_fd >= 0 {
-                Some(unsafe { OwnedFd::from_raw_fd(dup_fd) })
-            } else {
-                None
-            };
-            Some(FrameSurface::NativeGpu(Arc::new(LinuxGpuFrame {
-                dmabuf_fd: owned,
-                width,
-                height,
-                fourcc: spa_video_format_to_drm_fourcc(spa_fmt),
-                modifier: 0,
+        let avail = clamp_pw_buffer_slice(data0.maxsize as usize, chunk_off, chunk_size);
+        let surface = (!data0.data.is_null() && avail > 0).then(|| {
+            let from = unsafe { data0.data.cast::<u8>().add(chunk_off) };
+            FrameSurface::CpuBgra8 {
+                data: Arc::from(unsafe { std::slice::from_raw_parts(from, avail) }),
                 stride,
-            })))
-        } else if (data0.data_type == SPA_DATA_MEM_PTR || data0.data_type == SPA_DATA_MEM_FD)
-            && !data0.data.is_null()
-            && chunk_size > 0
-        {
-            let avail = clamp_pw_buffer_slice(data0.maxsize as usize, chunk_off, chunk_size);
-            if avail > 0 {
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(data0.data.cast::<u8>().add(chunk_off), avail)
-                };
-                Some(FrameSurface::CpuBgra8 {
-                    data: Arc::from(bytes),
-                    stride,
-                })
-            } else {
-                None
             }
-        } else {
-            None
-        };
+        });
 
         if let Some(surf) = surface {
-            let pixel_format = if spa_fmt == SPA_VIDEO_FORMAT_NV12 {
-                PixelFormat::Nv12
-            } else {
-                PixelFormat::Bgra8Unorm
+            let pixel_format = match spa_fmt {
+                SPA_VIDEO_FORMAT_RGBX | SPA_VIDEO_FORMAT_RGBA => PixelFormat::Rgba8Unorm,
+                _ => PixelFormat::Bgra8Unorm,
             };
             let frame = CapturedFrame {
                 width,
@@ -350,10 +302,10 @@ extern "C" fn on_pw_state_changed(
     if user_data.is_null() {
         return;
     }
-    // PW_STREAM_STATE_ERROR = -1
-    if new_state < 0 {
+    // -1 is an error. 0 is "unconnected": the user stopped sharing, or the window is gone.
+    if new_state <= 0 {
         let msg = if error.is_null() {
-            "PipeWire video stream entered error state".to_string()
+            "screen sharing was stopped".to_string()
         } else {
             unsafe {
                 std::ffi::CStr::from_ptr(error)
@@ -361,7 +313,7 @@ extern "C" fn on_pw_state_changed(
                     .into_owned()
             }
         };
-        warn!(error = %msg, "PipeWire video stream error");
+        debug!(reason = %msg, "PipeWire video stream ended");
         let ctx = unsafe { &*(user_data as *const PwVideoCallbackCtx) };
         let mut slot = ctx.mailbox.lock();
         slot.error = Some(msg);
@@ -370,84 +322,25 @@ extern "C" fn on_pw_state_changed(
     }
 }
 
-/// Builds a SPA Pod `SPA_PARAM_Buffers` response after compositor format negotiation so
-/// PipeWire / xdg-desktop-portal allocates DMA-BUF / MemFd / MemPtr video buffers cleanly.
-fn build_video_buffers_param_pod(width: u32, height: u32, spa_fmt: u32) -> Vec<u32> {
-    let bpp = if spa_fmt == SPA_VIDEO_FORMAT_NV12 {
-        1
-    } else {
-        4
-    };
-    let stride = width.saturating_mul(bpp).max(64);
-    let size = if spa_fmt == SPA_VIDEO_FORMAT_NV12 {
-        stride.saturating_mul(height).saturating_mul(3) / 2
-    } else {
-        stride.saturating_mul(height)
-    }
-    .max(4096);
-    let data_types =
-        (1u32 << SPA_DATA_DMA_BUF) | (1u32 << SPA_DATA_MEM_FD) | (1u32 << SPA_DATA_MEM_PTR);
-
-    let mut pod: Vec<u32> = Vec::with_capacity(48);
-    pod.push(0); // size patched at end
-    pod.push(SPA_TYPE_OBJECT);
-    pod.push(SPA_TYPE_OBJECT_PARAM_BUFFERS);
-    pod.push(SPA_PARAM_BUFFERS);
-
-    // Property: buffers = Range(default=4, min=2, max=16)
-    pod.push(SPA_PARAM_BUFFERS_BUFFERS);
-    pod.push(0);
-    pod.push(28); // choice header (8) + child pod header (8) + 3 * i32 (12)
-    pod.push(SPA_TYPE_CHOICE);
-    pod.push(SPA_CHOICE_RANGE);
-    pod.push(0);
-    pod.push(4);
-    pod.push(SPA_TYPE_INT);
-    pod.push(4);
-    pod.push(2);
-    pod.push(16);
-    pod.push(0); // pad to 8-byte boundary
-
-    // Property: blocks = 1
-    pod.push(SPA_PARAM_BUFFERS_BLOCKS);
-    pod.push(0);
-    pod.push(4);
-    pod.push(SPA_TYPE_INT);
-    pod.push(1);
-    pod.push(0);
-
-    // Property: size
-    pod.push(SPA_PARAM_BUFFERS_SIZE);
-    pod.push(0);
-    pod.push(4);
-    pod.push(SPA_TYPE_INT);
-    pod.push(size);
-    pod.push(0);
-
-    // Property: stride
-    pod.push(SPA_PARAM_BUFFERS_STRIDE);
-    pod.push(0);
-    pod.push(4);
-    pod.push(SPA_TYPE_INT);
-    pod.push(stride);
-    pod.push(0);
-
-    // Property: align = 16
-    pod.push(SPA_PARAM_BUFFERS_ALIGN);
-    pod.push(0);
-    pod.push(4);
-    pod.push(SPA_TYPE_INT);
-    pod.push(16);
-    pod.push(0);
-
-    // Property: dataType bitmask (DMA-BUF | MemFd | MemPtr)
-    pod.push(SPA_PARAM_BUFFERS_DATA_TYPE);
-    pod.push(0);
-    pod.push(4);
-    pod.push(SPA_TYPE_INT);
-    pod.push(data_types);
-    pod.push(0);
-
+/// Asks for pictures in normal memory. Graphics memory is laid out differently on every card, and
+/// very slow to read from here. The desktop picks the row length, which is not always the width.
+fn build_video_buffers_param_pod() -> Vec<u32> {
+    let mut pod = vec![
+        0, // size patched at end
+        SPA_TYPE_OBJECT,
+        SPA_TYPE_OBJECT_PARAM_BUFFERS,
+        SPA_PARAM_BUFFERS,
+        SPA_PARAM_BUFFERS_DATA_TYPE,
+        0,
+        20, // choice header (8) + child pod header (8) + i32 (4)
+        SPA_TYPE_CHOICE,
+        SPA_CHOICE_FLAGS,
+        0,
+        4,
+        SPA_TYPE_INT,
+        (1 << SPA_DATA_MEM_FD) | (1 << SPA_DATA_MEM_PTR),
+        0, // pad to 8-byte boundary
+    ];
     pod[0] = ((pod.len() - 2) * 4) as u32;
     pod
 }
@@ -548,10 +441,7 @@ extern "C" fn on_pw_param_changed(user_data: *mut c_void, id: u32, param: *const
         ctx.height.store(h, Ordering::Release);
     }
 
-    let w = ctx.width.load(Ordering::Acquire).max(16);
-    let h = ctx.height.load(Ordering::Acquire).max(16);
-    let fmt = ctx.spa_format.load(Ordering::Acquire);
-    let buf_pod = build_video_buffers_param_pod(w, h, fmt);
+    let buf_pod = build_video_buffers_param_pod();
     let ptrs = [buf_pod.as_ptr().cast::<c_void>()];
     unsafe {
         let _ = (ctx.update_params_fn)(ctx.stream, ptrs.as_ptr(), 1);
@@ -559,8 +449,8 @@ extern "C" fn on_pw_param_changed(user_data: *mut c_void, id: u32, param: *const
 }
 
 /// Builds a valid 8-byte-aligned SPA Pod `EnumFormat` announcing raw video formats
-/// (`BGRx`, `BGRA`, `RGBx`, `RGBA`, `NV12`), size range, and framerate range for `pw_stream_connect`.
-fn build_video_enum_format_pod() -> Vec<u32> {
+/// (`BGRx`, `BGRA`, `RGBx`, `RGBA`), size range, and framerate range for `pw_stream_connect`.
+fn build_video_enum_format_pod(fps: u32) -> Vec<u32> {
     let mut pod: Vec<u32> = Vec::with_capacity(64);
     // Outer Object header: size (patched at end), type = SPA_TYPE_OBJECT (15)
     pod.push(0);
@@ -585,14 +475,13 @@ fn build_video_enum_format_pod() -> Vec<u32> {
     pod.push(SPA_MEDIA_SUBTYPE_RAW);
     pod.push(0);
 
-    // Property 3: video format choice enum (default BGRx + BGRA, RGBx, RGBA, NV12)
+    // Property 3: video format choice enum (default BGRx + BGRA, RGBx, RGBA)
     let formats = [
         SPA_VIDEO_FORMAT_BGRX,
         SPA_VIDEO_FORMAT_BGRX,
         SPA_VIDEO_FORMAT_BGRA,
         SPA_VIDEO_FORMAT_RGBX,
         SPA_VIDEO_FORMAT_RGBA,
-        SPA_VIDEO_FORMAT_NV12,
     ];
     let choice_body_bytes = (4 * 2 + 4 * 2 + formats.len() * 4) as u32;
     pod.push(SPA_FORMAT_VIDEO_FORMAT);
@@ -624,7 +513,7 @@ fn build_video_enum_format_pod() -> Vec<u32> {
     pod.push(8192);
     pod.push(8192);
 
-    // Property 5: video framerate range (default 60/1, min 0/1, max 240/1)
+    // Property 5: video framerate range (min 0/1, max 480/1)
     pod.push(SPA_FORMAT_VIDEO_FRAMERATE);
     pod.push(0);
     pod.push(40); // choice header (8) + child header (8) + 3 * SpaFraction (24)
@@ -633,19 +522,25 @@ fn build_video_enum_format_pod() -> Vec<u32> {
     pod.push(0);
     pod.push(8); // sizeof(SpaFraction)
     pod.push(SPA_TYPE_FRACTION);
-    pod.push(60);
-    pod.push(1);
+    pod.extend_from_slice(&[fps, 1, 0, 1, 480, 1]);
+
+    // Property 6: at most twice as many pictures as needed, also on a 240 Hz screen.
+    pod.push(SPA_FORMAT_VIDEO_MAX_FRAMERATE);
     pod.push(0);
-    pod.push(1);
-    pod.push(240);
-    pod.push(1);
+    pod.push(40);
+    pod.push(SPA_TYPE_CHOICE);
+    pod.push(SPA_CHOICE_RANGE);
+    pod.push(0);
+    pod.push(8);
+    pod.push(SPA_TYPE_FRACTION);
+    pod.extend_from_slice(&[fps * 2, 1, 1, 1, fps * 2, 1]);
 
     let body_bytes = ((pod.len() - 2) * 4) as u32;
     pod[0] = body_bytes;
     pod
 }
 
-/// Real PipeWire Wayland ScreenCast video stream receiving DMA-BUF / MemFd frames cleanly.
+/// Pictures of the screen or window that the user picked in the desktop's own dialog.
 pub struct PipeWireVideoStream {
     api: PwApi,
     _portal: PortalScreenCastSession,
@@ -662,7 +557,7 @@ pub struct PipeWireVideoStream {
 unsafe impl Send for PipeWireVideoStream {}
 
 impl PipeWireVideoStream {
-    pub fn start(portal: PortalScreenCastSession) -> CaptureResult<Self> {
+    pub fn start(mut portal: PortalScreenCastSession, fps: u32) -> CaptureResult<Self> {
         let api = PwApi::load()?;
         unsafe {
             (api.pw_init)(ptr::null_mut(), ptr::null_mut());
@@ -681,21 +576,11 @@ impl PipeWireVideoStream {
             return Err(CaptureError::InitFailed("pw_context_new failed".into()));
         }
 
-        let dup_fd = unsafe { libc::dup(portal.pw_fd.as_raw_fd()) };
-        if dup_fd < 0 {
-            unsafe {
-                (api.pw_context_destroy)(context);
-                (api.pw_thread_loop_destroy)(thread_loop);
-            }
-            return Err(CaptureError::InitFailed(
-                "dup(OpenPipeWireRemote fd) failed".into(),
-            ));
-        }
-
-        let core = unsafe { (api.pw_context_connect_fd)(context, dup_fd, ptr::null_mut(), 0) };
+        // PipeWire closes the file by itself, also when this fails.
+        let remote = portal.pw_fd.take().map_or(-1, IntoRawFd::into_raw_fd);
+        let core = unsafe { (api.pw_context_connect_fd)(context, remote, ptr::null_mut(), 0) };
         if core.is_null() {
             unsafe {
-                libc::close(dup_fd);
                 (api.pw_context_destroy)(context);
                 (api.pw_thread_loop_destroy)(thread_loop);
             }
@@ -710,6 +595,9 @@ impl PipeWireVideoStream {
         let v_cat = CString::new("Capture").unwrap_or_default();
         let k_role = CString::new("media.role").unwrap_or_default();
         let v_role = CString::new("Screen").unwrap_or_default();
+        // Never go on with another source, such as a webcam, when the picked one is gone.
+        let k_stay = CString::new("node.dont-reconnect").unwrap_or_default();
+        let v_stay = CString::new("true").unwrap_or_default();
         let props = unsafe {
             (api.pw_properties_new)(
                 k_type.as_ptr(),
@@ -718,6 +606,8 @@ impl PipeWireVideoStream {
                 v_cat.as_ptr(),
                 k_role.as_ptr(),
                 v_role.as_ptr(),
+                k_stay.as_ptr(),
+                v_stay.as_ptr(),
                 ptr::null::<c_char>(),
             )
         };
@@ -765,7 +655,7 @@ impl PipeWireVideoStream {
         let mut listener_hook = Box::new([0u64; 8]);
         let ctx_ptr = (cb_ctx.as_ref() as *const PwVideoCallbackCtx) as *mut c_void;
 
-        let format_pod = build_video_enum_format_pod();
+        let format_pod = build_video_enum_format_pod(fps);
         let param_ptrs = [format_pod.as_ptr().cast::<c_void>()];
 
         unsafe {
@@ -779,7 +669,7 @@ impl PipeWireVideoStream {
                 stream,
                 PW_DIRECTION_INPUT,
                 portal.node_id,
-                PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS,
+                PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
                 param_ptrs.as_ptr(),
                 1,
             );
@@ -804,14 +694,16 @@ impl PipeWireVideoStream {
             }
         }
 
-        debug!(
-            node_id = portal.node_id,
-            width = portal.width,
-            height = portal.height,
-            "Started PipeWire DMA-BUF/MemFd video capture stream"
-        );
-
-        Ok(Self {
+        // The portal reports the size without the screen's scaling. The first picture has the real one.
+        let failed = {
+            let mut slot = cb_ctx.mailbox.lock();
+            let empty = |slot: &mut PwVideoSlot| slot.frame.is_none() && !slot.closed;
+            cb_ctx
+                .condvar
+                .wait_while_for(&mut slot, empty, Duration::from_secs(5));
+            slot.closed.then(|| slot.error.take().unwrap_or_default())
+        };
+        let stream = Self {
             api,
             _portal: portal,
             thread_loop,
@@ -822,8 +714,18 @@ impl PipeWireVideoStream {
             _events: events,
             cb_ctx,
             stopped: false,
-        })
+        };
+        if let Some(reason) = failed {
+            return Err(CaptureError::InitFailed(reason));
+        }
+        debug!(size = ?stream.dimensions(), "Started PipeWire screen capture");
+        Ok(stream)
     }
+}
+
+/// The desktop only ends a running stream when the user wants it, or their window is gone.
+fn sharing_stopped() -> CaptureError {
+    CaptureError::Declined("Screen sharing was stopped".into())
 }
 
 impl CaptureStream for PipeWireVideoStream {
@@ -843,11 +745,7 @@ impl CaptureStream for PipeWireVideoStream {
             return Ok(frame);
         }
         if slot.closed {
-            return Err(CaptureError::StreamInterrupted(
-                slot.error
-                    .clone()
-                    .unwrap_or_else(|| "PipeWire stream closed".into()),
-            ));
+            return Err(sharing_stopped());
         }
         if timeout_ms == 0 {
             return Err(CaptureError::Timeout);
@@ -860,11 +758,7 @@ impl CaptureStream for PipeWireVideoStream {
             return Ok(frame);
         }
         if slot.closed {
-            return Err(CaptureError::StreamInterrupted(
-                slot.error
-                    .clone()
-                    .unwrap_or_else(|| "PipeWire stream closed".into()),
-            ));
+            return Err(sharing_stopped());
         }
         Err(CaptureError::Timeout)
     }
@@ -925,12 +819,12 @@ mod tests {
 
     #[test]
     fn builds_aligned_enum_format_and_buffers_pods() {
-        let enum_pod = build_video_enum_format_pod();
+        let enum_pod = build_video_enum_format_pod(60);
         assert_eq!(enum_pod[1], SPA_TYPE_OBJECT);
         assert_eq!(enum_pod[0] as usize, (enum_pod.len() - 2) * 4);
         assert!(enum_pod.len().is_multiple_of(2));
 
-        let buf_pod = build_video_buffers_param_pod(1920, 1080, SPA_VIDEO_FORMAT_BGRX);
+        let buf_pod = build_video_buffers_param_pod();
         assert_eq!(buf_pod[1], SPA_TYPE_OBJECT);
         assert_eq!(buf_pod[3], SPA_PARAM_BUFFERS);
         assert_eq!(buf_pod[0] as usize, (buf_pod.len() - 2) * 4);

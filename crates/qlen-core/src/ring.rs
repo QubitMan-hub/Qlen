@@ -151,24 +151,27 @@ impl EncodedPacketRing {
             None => i64::MIN,
         };
 
-        let mut chosen_kf_idx: Option<usize> = None;
-        let mut earliest_kf_idx: Option<usize> = None;
+        // The memory limit drops the oldest packets first. That can be the sound of a keyframe that
+        // is still there, so a clip starts where every audio track has its sound.
+        let mut tracks_seen = [false; 256];
+        let sound_from = self
+            .packets
+            .iter()
+            .filter(|p| p.media == MediaKind::Audio)
+            .filter(|p| !std::mem::replace(&mut tracks_seen[usize::from(p.track_id)], true))
+            .map(|p| p.pts_us)
+            .max()
+            .unwrap_or(i64::MIN);
 
-        for (idx, pkt) in self.packets.iter().enumerate() {
-            if pkt.is_video_keyframe() {
-                if earliest_kf_idx.is_none() {
-                    earliest_kf_idx = Some(idx);
-                }
-                if pkt.pts_us <= target_start_pts {
-                    chosen_kf_idx = Some(idx);
-                }
-            }
-        }
-
-        let start_idx = chosen_kf_idx
-            .or(earliest_kf_idx)
-            .ok_or(CoreError::NoKeyframeInRing)?;
-        let origin_pts_us = self.packets[start_idx].pts_us;
+        let keyframes = || self.packets.iter().filter(|p| p.is_video_keyframe());
+        let with_sound = || keyframes().filter(|p| p.pts_us.saturating_add(21_333) >= sound_from);
+        let origin_pts_us = with_sound()
+            .take_while(|p| p.pts_us <= target_start_pts)
+            .last()
+            .or_else(|| with_sound().next())
+            .or_else(|| keyframes().next())
+            .ok_or(CoreError::NoKeyframeInRing)?
+            .pts_us;
 
         // Not only what is stored after the keyframe: the encoder returns a picture later than the
         // sound of the same moment.
@@ -268,6 +271,24 @@ mod tests {
             .map(|p| p.pts_us)
             .collect();
         assert_eq!(sound, [0, 14_000, 35_000, 57_000]);
+    }
+
+    #[test]
+    fn a_clip_never_starts_where_the_memory_limit_already_dropped_the_sound() {
+        let mut ring = EncodedPacketRing::with_limits(10_000_000, 64 * 1024);
+        for start_ms in [0, 1_000] {
+            for pts_ms in [0, 21, 43, 64, 85, 107] {
+                ring.push(make_audio(start_ms + pts_ms, 1_000));
+            }
+            ring.push(make_video(start_ms + 50, true, 24_000));
+            ring.push(make_video(start_ms + 67, false, 5_000));
+        }
+        let stats = ring.stats();
+        assert_eq!((stats.keyframe_count, stats.evicted_packets), (2, 5));
+        let snap = ring.snapshot_replay(None).expect("snapshot");
+        assert_eq!(snap.origin_pts_us, 1_050_000);
+        let sound = snap.packets.iter().find(|p| p.media == MediaKind::Audio);
+        assert_eq!(sound.expect("sound").pts_us, 0);
     }
 
     #[test]

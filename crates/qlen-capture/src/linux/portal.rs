@@ -4,34 +4,22 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use qlen_core::{atomic_write_json, default_config_path, load_or_init_config, save_config_atomic};
+use qlen_core::atomic_write_json;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath, OwnedValue, Value};
 
-use crate::{CaptureError, CaptureResult, CaptureTarget};
+use crate::{CaptureError, CaptureResult};
 
-/// Zero-copy Linux DMA-BUF GPU frame handle passed from PipeWire or `qlen-kms-helper` to VA-API/NVENC.
-pub struct LinuxGpuFrame {
-    pub dmabuf_fd: Option<OwnedFd>,
-    pub width: u32,
-    pub height: u32,
-    pub fourcc: u32,
-    pub modifier: u64,
-    pub stride: u32,
-}
-
-/// Persisted `xdg-desktop-portal` ScreenCast restore token (`persist_mode = 2`) so Wayland
-/// users are never nagged with repeated permission dialogs on background Instant Replay startup.
+/// Remembers what the user picked, so that the desktop does not ask again at every start.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PortalRestoreTokenStore {
-    pub persist_mode: u32,
     pub restore_token: Option<String>,
 }
 
 impl PortalRestoreTokenStore {
-    pub fn default_path() -> PathBuf {
+    fn default_path() -> PathBuf {
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
@@ -39,44 +27,17 @@ impl PortalRestoreTokenStore {
         base.join("qlen").join("portal_restore_token.json")
     }
 
-    pub fn load(path: &Path) -> Self {
-        if let Some(store) = fs::read_to_string(path)
+    fn load(path: &Path) -> Self {
+        fs::read_to_string(path)
             .ok()
-            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
-        {
-            if store.restore_token.is_some() {
-                return store;
-            }
-        }
-        // Also check persisted `portal_restore_token` in main AppConfig.
-        if let Ok(outcome) = load_or_init_config(&default_config_path()) {
-            let cfg = outcome.into_config();
-            if cfg.portal_restore_token.is_some() {
-                return Self {
-                    persist_mode: 2,
-                    restore_token: cfg.portal_restore_token,
-                };
-            }
-        }
-        Self {
-            persist_mode: 2,
-            restore_token: None,
-        }
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
     }
+}
 
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        atomic_write_json(path, self).map_err(|e| e.to_string())?;
-        // Mirror token into AppConfig so users backing up `config.json` keep Wayland persistence.
-        let cfg_path = default_config_path();
-        if let Ok(outcome) = load_or_init_config(&cfg_path) {
-            let mut cfg = outcome.into_config();
-            if cfg.portal_restore_token != self.restore_token {
-                cfg.portal_restore_token = self.restore_token.clone();
-                let _ = save_config_atomic(&cfg_path, &cfg);
-            }
-        }
-        Ok(())
-    }
+/// Makes the desktop ask again which screen or window to record.
+pub fn forget_picked_screen() {
+    let _ = fs::remove_file(PortalRestoreTokenStore::default_path());
 }
 
 /// Active `xdg-desktop-portal` ScreenCast session holding the D-Bus session lifetime and
@@ -85,8 +46,8 @@ pub struct PortalScreenCastSession {
     pub node_id: u32,
     pub width: u32,
     pub height: u32,
-    pub pw_fd: OwnedFd,
-    pub restore_token: Option<String>,
+    /// Taken by the stream that uses it.
+    pub pw_fd: Option<OwnedFd>,
     session_handle: OwnedObjectPath,
     conn: Connection,
 }
@@ -146,21 +107,19 @@ fn await_portal_response(
         .deserialize()
         .map_err(|e| CaptureError::InitFailed(format!("Portal Response decode failed: {e}")))?;
 
-    if code != 0 {
-        return Err(CaptureError::InitFailed(format!(
-            "xdg-desktop-portal ScreenCast request cancelled or denied (response code {code})"
-        )));
+    match code {
+        0 => Ok(results),
+        1 => Err(CaptureError::Declined("No screen was picked".into())),
+        _ => Err(CaptureError::InitFailed(
+            "the desktop did not share a screen".into(),
+        )),
     }
-    Ok(results)
 }
 
 /// Runs the complete `org.freedesktop.portal.ScreenCast` workflow over D-Bus:
 /// `CreateSession` -> `SelectSources` (with `persist_mode = 2` + saved `restore_token`) ->
 /// `Start` (persisting new `restore_token`) -> `OpenPipeWireRemote` -> returns authorized PipeWire fd.
-pub fn open_screencast_session(
-    target: &CaptureTarget,
-    capture_cursor: bool,
-) -> CaptureResult<PortalScreenCastSession> {
+pub fn open_screencast_session(capture_cursor: bool) -> CaptureResult<PortalScreenCastSession> {
     let conn = Connection::session().map_err(|e| {
         CaptureError::InitFailed(format!(
             "Could not connect to D-Bus session bus for xdg-desktop-portal: {e}"
@@ -203,10 +162,7 @@ pub fn open_screencast_session(
 
     let select_tok = next_token("select");
     let select_req_path = format!("/org/freedesktop/portal/desktop/request/{sender}/{select_tok}");
-    let source_types: u32 = match target {
-        CaptureTarget::WindowId(_) => 2, // WINDOW
-        _ => 1 | 2,                      // MONITOR | WINDOW
-    };
+    let source_types: u32 = 1 | 2; // MONITOR | WINDOW
     let cursor_mode: u32 = if capture_cursor { 2 } else { 1 }; // 2=embedded, 1=hidden
 
     let _select_res = await_portal_response(&conn, &select_req_path, || {
@@ -240,10 +196,9 @@ pub fn open_screencast_session(
         .filter(|s| !s.is_empty());
     if let Some(ref tok) = new_token {
         let updated = PortalRestoreTokenStore {
-            persist_mode: 2,
             restore_token: Some(tok.clone()),
         };
-        if let Err(err) = updated.save(&token_path) {
+        if let Err(err) = atomic_write_json(&token_path, &updated) {
             warn!(error = %err, "Failed persisting Wayland ScreenCast restore_token");
         }
     }
@@ -274,7 +229,6 @@ pub fn open_screencast_session(
     let zfd: ZOwnedFd = sc_proxy
         .call("OpenPipeWireRemote", &(&session_handle, empty_opts))
         .map_err(|e| CaptureError::InitFailed(format!("OpenPipeWireRemote failed: {e}")))?;
-    let pw_fd: OwnedFd = zfd.into();
 
     info!(
         node_id,
@@ -288,8 +242,7 @@ pub fn open_screencast_session(
         node_id,
         width,
         height,
-        pw_fd,
-        restore_token: new_token,
+        pw_fd: Some(zfd.into()),
         session_handle,
         conn,
     })
@@ -300,26 +253,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn persists_portal_restore_token_atomically() {
+    fn remembers_what_the_user_picked() {
         let dir = std::env::temp_dir().join(format!("qlen_portal_test_{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
         let path = dir.join("portal_restore_token.json");
-        let _ = fs::remove_file(&path);
+        assert_eq!(PortalRestoreTokenStore::load(&path).restore_token, None);
 
-        let initial = PortalRestoreTokenStore::load(&path);
-        assert_eq!(initial.persist_mode, 2);
-
-        let updated = PortalRestoreTokenStore {
-            persist_mode: 2,
-            restore_token: Some("tok-wayland-abc123".into()),
-        };
-        updated.save(&path).expect("save portal restore token");
-
-        let reloaded = PortalRestoreTokenStore::load(&path);
-        assert_eq!(
-            reloaded.restore_token.as_deref(),
-            Some("tok-wayland-abc123")
-        );
+        // As older versions wrote it.
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"persist_mode":2,"restore_token":"abc"}"#).unwrap();
+        let loaded = PortalRestoreTokenStore::load(&path);
+        assert_eq!(loaded.restore_token.as_deref(), Some("abc"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

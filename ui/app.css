@@ -385,7 +385,7 @@ button {
   transition: opacity var(--qlen-dur-fast) var(--qlen-ease-out);
 }
 .viewer-view.is-idle > :not(.stage, .toast),
-.viewer-view.is-idle .stage .play-overlay { opacity: 0; }
+.viewer-view.is-idle .stage .play-overlay { opacity: 0; pointer-events: none; }
 .viewer-view.is-idle .stage { cursor: none; }
 
 .viewer-header {

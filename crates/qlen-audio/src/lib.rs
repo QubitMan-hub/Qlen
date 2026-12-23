@@ -19,13 +19,7 @@ pub use dsp::{
 /// Audio backend and DSP errors.
 #[derive(Debug, Error)]
 pub enum AudioError {
-    #[error("audio backend not yet implemented on this platform ({0})")]
-    UnsupportedPlatform(&'static str),
-
-    #[error("audio device invalidated; reconnect required")]
-    DeviceInvalidated,
-
-    #[error("audio initialization failed: {0}")]
+    #[error("{0}")]
     InitFailed(String),
 }
 
@@ -75,7 +69,7 @@ pub enum AudioSourceSpec {
     SystemLoopback,
     /// Specific playback endpoint loopback by OS device ID.
     LoopbackDevice(String),
-    /// Per-app isolated audio loopback by process ID (Win10 2004+ / macOS SCK / Linux PipeWire).
+    /// Per-app isolated audio loopback by process ID (Win10 2004+ / macOS).
     ProcessLoopback { pid: u32, include_tree: bool },
     /// Only this app's audio (`include`), or everything except it. Found by process name, so the
     /// app may start later or restart while the stream runs.
@@ -110,6 +104,10 @@ pub struct AudioPacketPcm {
 /// Running OS audio capture stream yielding normalized 48 kHz stereo `f32` chunks.
 pub trait AudioCaptureStream: Send {
     fn drain_packets(&mut self) -> Vec<AudioPacketPcm>;
+    /// True once a per-app stream had to switch to everything the PC plays.
+    fn records_all_apps(&self) -> bool {
+        false
+    }
     fn stop(&mut self);
 }
 
@@ -147,50 +145,6 @@ pub trait AudioBackend: Send + Sync {
     ) -> AudioResult<Box<dyn AudioEncoder>>;
 }
 
-#[derive(Debug, Default)]
-pub struct StubAudioBackend;
-
-impl AudioBackend for StubAudioBackend {
-    fn name(&self) -> &'static str {
-        #[cfg(target_os = "macos")]
-        {
-            "macos-coreaudio-sck-stub"
-        }
-        #[cfg(target_os = "linux")]
-        {
-            "linux-pipewire-stub"
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            "unsupported-audio-stub"
-        }
-    }
-
-    fn list_devices(&self) -> AudioResult<Vec<AudioDeviceInfo>> {
-        Err(AudioError::UnsupportedPlatform(std::env::consts::OS))
-    }
-
-    fn start_capture(
-        &self,
-        _source: AudioSourceSpec,
-        _xlr_auto_center: bool,
-        _mic_gate_enabled: bool,
-        _clean_mic_rnnoise: bool,
-    ) -> AudioResult<Box<dyn AudioCaptureStream>> {
-        Err(AudioError::UnsupportedPlatform(std::env::consts::OS))
-    }
-
-    fn create_aac_encoder(
-        &self,
-        _track_id: u8,
-        _track_name: &str,
-        _sample_rate: u32,
-        _bitrate_bps: u32,
-    ) -> AudioResult<Box<dyn AudioEncoder>> {
-        Err(AudioError::UnsupportedPlatform(std::env::consts::OS))
-    }
-}
-
 pub fn default_backend() -> Box<dyn AudioBackend> {
     #[cfg(target_os = "windows")]
     {
@@ -203,9 +157,5 @@ pub fn default_backend() -> Box<dyn AudioBackend> {
     #[cfg(target_os = "linux")]
     {
         Box::new(linux::LinuxAudioBackend)
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    {
-        Box::new(StubAudioBackend)
     }
 }

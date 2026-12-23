@@ -33,6 +33,7 @@ pub enum AudioCodec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PixelFormat {
     Bgra8Unorm,
+    Rgba8Unorm,
     Nv12,
     Rgba16Float,
     Rgb10A2Unorm,

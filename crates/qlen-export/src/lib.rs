@@ -6,7 +6,6 @@ pub mod win_transcode;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use share::{
@@ -66,23 +65,19 @@ impl ExportJob {
     }
 }
 
-/// 1-click export target presets (Lossless-first + Discord 10/50 MB + YouTube).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// File size limits to fit a clip into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportPreset {
     Discord10Mb,
     Discord50Mb,
-    Original,
-    YouTube,
 }
 
 impl ExportPreset {
-    /// Target maximum output size in bytes (leaving safety headroom for MP4 container overhead).
-    pub fn target_max_bytes(self) -> Option<u64> {
+    /// Largest file in bytes, a little under the limit.
+    pub fn target_max_bytes(self) -> u64 {
         match self {
-            Self::Discord10Mb => Some(9_600_000),
-            Self::Discord50Mb => Some(48_500_000),
-            Self::Original | Self::YouTube => None,
+            Self::Discord10Mb => 9_600_000,
+            Self::Discord50Mb => 48_500_000,
         }
     }
 }
@@ -90,7 +85,7 @@ impl ExportPreset {
 /// Output of the smart bitrate planner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportPlan {
-    /// Source already fits target size or Original/YouTube mode -> instant lossless stream copy!
+    /// The clip already fits.
     LosslessStreamCopy,
     /// Transcode with hardware encoder to hit target file size cleanly.
     HardwareTranscode {
@@ -114,10 +109,7 @@ pub fn plan_export(
         return Err(ExportError::ZeroDuration);
     }
 
-    let Some(max_bytes) = preset.target_max_bytes() else {
-        return Ok(ExportPlan::LosslessStreamCopy);
-    };
-
+    let max_bytes = preset.target_max_bytes();
     if source_bytes > 0 && source_bytes <= max_bytes {
         return Ok(ExportPlan::LosslessStreamCopy);
     }
@@ -134,15 +126,11 @@ pub fn plan_export(
         )));
     }
 
-    let audio_bitrate_kbps: u32 = if total_kbps >= 1_500.0 {
-        128
-    } else if total_kbps >= 600.0 {
-        96
-    } else {
-        64
-    };
+    // 96 is the least that the Windows AAC encoder accepts.
+    let audio_bitrate_kbps: u32 = if total_kbps >= 1_500.0 { 128 } else { 96 };
 
-    let video_bitrate_kbps = (total_kbps as u32).saturating_sub(audio_bitrate_kbps);
+    // Nobody sees more than 50 Mbps in a chat, and encoders refuse the rates of a very short clip.
+    let video_bitrate_kbps = (total_kbps.min(50_000.0) as u32).saturating_sub(audio_bitrate_kbps);
 
     let target_height = if video_bitrate_kbps < 700 && source_height > 480 {
         Some(480)
@@ -195,6 +183,20 @@ mod tests {
             plan,
             ExportPlan::HardwareTranscode {
                 target_height: Some(480),
+                audio_bitrate_kbps: 96,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_very_short_clip_gets_a_bitrate_that_encoders_accept() {
+        let plan = plan_export(ExportPreset::Discord50Mb, 90_000_000, 0.01, 1080).expect("plan");
+        assert!(matches!(
+            plan,
+            ExportPlan::HardwareTranscode {
+                video_bitrate_kbps: 40_000..=50_000,
+                target_height: None,
                 ..
             }
         ));

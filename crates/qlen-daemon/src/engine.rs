@@ -14,14 +14,14 @@ use qlen_audio::{
     AudioSourceSpec, SoftKneeLimiter, TARGET_SAMPLE_RATE,
 };
 use qlen_capture::{
-    default_backend as default_capture_backend, CaptureBackend, CaptureError, CaptureSessionConfig,
-    CaptureTarget, CapturedFrame, WindowInfo,
+    default_backend as default_capture_backend, desktop_picks_screen, CaptureBackend, CaptureError,
+    CaptureSessionConfig, CaptureTarget, CapturedFrame, WindowInfo,
 };
 use qlen_core::{
     shared_monotonic_us, sidecar_path_for_clip, write_fast_start_mp4_to_path,
     ActiveSessionRegistry, AppConfig, AudioTrackConfig, CaptureModeKind, CaptureTargetConfig,
-    ClipSidecar, EncodedPacket, EncodedPacketRing, Fmp4Writer, MarkerKind, MediaKind, MicInputMode,
-    RecorderState, TimelineMarker, VideoCodec, VideoTrackConfig,
+    ClipSidecar, EncodedPacket, EncodedPacketRing, Fmp4Writer, HdrMode, MarkerKind, MediaKind,
+    MicInputMode, RecorderState, TimelineMarker, VideoCodec, VideoTrackConfig,
 };
 use qlen_encode::{default_backend as default_encode_backend, VideoEncoderConfig};
 use qlen_export::share::{audio_tracks_in_mix, unique_sibling_path, FULL_MIX_TRACK_NAME};
@@ -50,6 +50,9 @@ pub struct LiveEngineStatus {
     pub markers_in_session: usize,
     pub last_error: Option<String>,
     pub encoder_name: Option<String>,
+    /// The chosen codec, when this PC could not encode it and Qlen records H.264 instead.
+    #[serde(default)]
+    pub codec_fallback: Option<VideoCodec>,
     pub capture_dimensions: Option<(u32, u32)>,
 }
 
@@ -64,6 +67,7 @@ impl Default for LiveEngineStatus {
             markers_in_session: 0,
             last_error: None,
             encoder_name: None,
+            codec_fallback: None,
             capture_dimensions: None,
         }
     }
@@ -250,6 +254,21 @@ impl LiveCaptureEngine {
         self.ask(2, |reply| EngineCommand::AddMarker { label, reply })
     }
 
+    /// Starts over, so that the desktop asks again which screen or window to record.
+    pub fn pick_screen_again(&self, config: &AppConfig) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock();
+        if self.status.lock().state == RecorderState::Recording {
+            return Err("Stop the recording first".to_string());
+        }
+        self.stop_worker();
+        qlen_capture::forget_picked_screen();
+        if config.instant_replay_enabled {
+            self.ensure_worker_started(config)?;
+        }
+        self.emit_status();
+        Ok(())
+    }
+
     /// Hot-reloads configuration immediately without restarting the daemon.
     pub fn apply_config(&self, config: &AppConfig) {
         let _lifecycle = self.lifecycle.lock();
@@ -300,7 +319,16 @@ impl LiveCaptureEngine {
         if let Some(handle) = taken {
             handle.stop_flag.store(true, Ordering::SeqCst);
             let _ = handle.tx.send(EngineCommand::StopWorker);
-            let _ = handle.join.join();
+            // A graphics driver that hangs must not hang Qlen too.
+            let deadline = Instant::now() + STOP_TIMEOUT;
+            while !handle.join.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            if handle.join.is_finished() {
+                let _ = handle.join.join();
+            } else {
+                warn!("The capture engine did not stop");
+            }
         }
         *self.status.lock() = LiveEngineStatus::default();
     }
@@ -323,20 +351,22 @@ impl LiveCaptureEngine {
             status: Arc::clone(&self.status),
             active_sessions: Arc::clone(&self.active_sessions),
             state_listener: self.state_listener.lock().clone(),
+            writers: Mutex::default(),
         };
         let join = thread::Builder::new()
             .name("qlen-capture-engine".into())
-            .spawn(move || capture_engine_worker(&ctx, &cmd_rx, init_tx))
+            .spawn(move || {
+                capture_engine_worker(&ctx, &cmd_rx, init_tx);
+                // Quitting must not cut off a file that is still being written.
+                for writer in ctx.writers.into_inner() {
+                    let _ = writer.join();
+                }
+            })
             .map_err(|e| format!("failed to spawn capture engine thread: {e}"))?;
 
-        // On Linux Wayland first-run, xdg-desktop-portal displays an interactive picker that can
-        // take >6s for the user to approve; poll in short slices without blocking shutdown.
-        let init_timeout =
-            if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                Duration::from_secs(90)
-            } else {
-                Duration::from_secs(8)
-            };
+        // Picking a screen in the desktop's own dialog takes the user longer. Waits in short slices,
+        // so that Qlen can still quit.
+        let init_timeout = Duration::from_secs(if desktop_picks_screen() { 90 } else { 8 });
         let deadline = Instant::now() + init_timeout;
         let started = loop {
             match init_rx.recv_timeout(Duration::from_millis(200)) {
@@ -344,16 +374,28 @@ impl LiveCaptureEngine {
                 Err(mpsc::RecvTimeoutError::Timeout)
                     if !self.shutting_down.load(Ordering::Relaxed) && Instant::now() < deadline => {
                 }
-                Err(_) => {
-                    // Do not block in `join()` if a desktop portal call is still open. The worker
-                    // exits by itself when the call returns, and publishes nothing by then.
+                Err(_) if self.shutting_down.load(Ordering::Relaxed) => {
+                    // Do not wait for a desktop portal call that is still open. The worker exits by
+                    // itself when the call returns, and publishes nothing by then.
                     stop_flag.store(true, Ordering::SeqCst);
-                    let err = "capture engine initialization timed out".to_string();
+                    return Err("Qlen is shutting down".to_string());
+                }
+                Err(_) => {
+                    let err = "Screen capture takes long to start".to_string();
                     {
                         let mut st = self.status.lock();
+                        if let Ok(res) = init_rx.try_recv() {
+                            break res;
+                        }
+                        drop(init_rx);
                         st.state = RecorderState::Error;
                         st.last_error = Some(err.clone());
                     }
+                    // With replay on, the worker goes on: a PC that just booted can be this slow.
+                    if config.instant_replay_enabled {
+                        break Err(err);
+                    }
+                    stop_flag.store(true, Ordering::SeqCst);
                     self.emit_status();
                     return Err(err);
                 }
@@ -391,9 +433,17 @@ struct WorkerContext {
     status: Arc<Mutex<LiveEngineStatus>>,
     active_sessions: Arc<ActiveSessionRegistry>,
     state_listener: Option<StateListener>,
+    /// Threads that still write a file. The worker waits for them before it ends.
+    writers: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 impl WorkerContext {
+    fn add_writer(&self, writer: thread::JoinHandle<()>) {
+        let mut writers = self.writers.lock();
+        writers.retain(|w| !w.is_finished());
+        writers.push(writer);
+    }
+
     fn stopping(&self) -> bool {
         self.stop_flag.load(Ordering::Relaxed)
     }
@@ -422,7 +472,18 @@ enum SessionEnd {
     Stopped,
     /// The chosen window is not open. Not a fault, just wait for it.
     WaitingForWindow(String),
+    /// The user does not want to share the screen. Wait until they start a recording.
+    Declined(String),
     Failed(String),
+}
+
+impl SessionEnd {
+    fn from_capture(what: &str, err: &CaptureError) -> Self {
+        match err {
+            CaptureError::Declined(reason) => Self::Declined(reason.clone()),
+            _ => Self::Failed(format!("{what}: {err}")),
+        }
+    }
 }
 
 struct StartRequest {
@@ -447,18 +508,18 @@ fn capture_engine_worker(
     cmd_rx: &mpsc::Receiver<EngineCommand>,
     init_tx: mpsc::SyncSender<Result<(), String>>,
 ) {
-    #[cfg(target_os = "windows")]
-    let _com_guard = ComMtaGuard::enter();
-
     let mut init_tx = Some(init_tx);
     let mut pending: Option<StartRequest> = None;
     let mut failures = 0u32;
     loop {
         let session_start = Instant::now();
         let end = run_capture_session(ctx, cmd_rx, &mut init_tx, &mut pending);
+        let declined = matches!(end, SessionEnd::Declined(_));
         let (state, reason) = match end {
             SessionEnd::Stopped => return release_unused_memory(),
-            SessionEnd::WaitingForWindow(reason) => (RecorderState::Idle, reason),
+            SessionEnd::WaitingForWindow(reason) | SessionEnd::Declined(reason) => {
+                (RecorderState::Idle, reason)
+            }
             SessionEnd::Failed(reason) => (RecorderState::Error, reason),
         };
         if let Some(req) = pending.take() {
@@ -481,14 +542,17 @@ fn capture_engine_worker(
             });
         }
         // A failed first start is reported by the caller that waits for it.
-        match init_tx.take() {
-            Some(tx) => {
-                let _ = tx.send(Err(reason.clone()));
-            }
-            None if is_news => ctx.notify(),
-            None => {}
+        let heard = init_tx
+            .take()
+            .is_some_and(|tx| tx.send(Err(reason.clone())).is_ok());
+        if is_news && !heard {
+            ctx.notify();
         }
-        if !ctx.cfg.instant_replay_enabled {
+        // The number of a closed window never comes back, except for another window.
+        let gone = declined
+            || matches!(&ctx.cfg.capture_target,
+            CaptureTargetConfig::Window { title_hint } if is_window_number(title_hint));
+        if !ctx.cfg.instant_replay_enabled || (gone && state == RecorderState::Idle) {
             return;
         }
 
@@ -527,6 +591,9 @@ fn capture_engine_worker(
         }
     }
 }
+
+/// Long enough to write the rest of a recording to a slow drive.
+const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 
 const MIN_FREE_TO_START_BYTES: u64 = 500 * 1024 * 1024;
 const MIN_FREE_WHILE_RECORDING_BYTES: u64 = 200 * 1024 * 1024;
@@ -603,7 +670,7 @@ impl RecordingFile {
         path: PathBuf,
         info: SessionInfo,
         active_sessions: Arc<ActiveSessionRegistry>,
-    ) -> std::io::Result<Self> {
+    ) -> std::io::Result<(Self, thread::JoinHandle<()>)> {
         let (tx, rx) = mpsc::channel();
         let file = Self {
             tx,
@@ -611,7 +678,7 @@ impl RecordingFile {
             error: Arc::default(),
         };
         let (unwritten, error) = (Arc::clone(&file.unwritten), Arc::clone(&file.error));
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("qlen-recording".into())
             .spawn(move || {
                 let _active = path.parent().map(|dir| active_sessions.register(dir));
@@ -640,7 +707,7 @@ impl RecordingFile {
                     }
                 }
             })?;
-        Ok(file)
+        Ok((file, thread))
     }
 
     fn push(&self, packet: EncodedPacket) -> Result<(), String> {
@@ -676,6 +743,11 @@ fn finish_recording(
     let duration_ms = writer
         .finalize()
         .map_err(|e| format!("Cannot finish the recording: {e}"))?;
+    if duration_ms == 0 {
+        // Stopped before the first picture came out of the encoder.
+        let _ = fs::remove_file(&path);
+        return Err("The recording was too short to save".into());
+    }
     write_sidecar_for_output(&path, duration_ms, vcfg, info, markers);
     info!(path = %path.display(), duration_ms, "Finalized crash-safe recording");
     Ok(SavedMediaInfo {
@@ -721,33 +793,6 @@ impl PacketSink {
     }
 }
 
-#[cfg(target_os = "windows")]
-struct ComMtaGuard {
-    should_uninit: bool,
-}
-
-#[cfg(target_os = "windows")]
-impl ComMtaGuard {
-    fn enter() -> Self {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Self {
-            should_uninit: hr.is_ok(),
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl Drop for ComMtaGuard {
-    fn drop(&mut self) {
-        if self.should_uninit {
-            unsafe {
-                windows::Win32::System::Com::CoUninitialize();
-            }
-        }
-    }
-}
-
 struct AudioTrackPipeline {
     stream: Box<dyn AudioCaptureStream>,
     encoder: Box<dyn AudioEncoder>,
@@ -756,6 +801,8 @@ struct AudioTrackPipeline {
     /// Samples encoded so far. This alone decides where the next sample lands on the timeline.
     frames: i64,
     in_mix: bool,
+    /// Another track of the mix has this sound too right now.
+    doubled: bool,
 }
 
 /// The "Full Mix" track: everything the viewer should hear, in one track that every player plays.
@@ -830,6 +877,7 @@ impl AudioRig {
                             limiter: limit.then(SoftKneeLimiter::default),
                             frames: 0,
                             in_mix: false,
+                            doubled: false,
                         });
                     }
                     Err(err) => warn!(track = name, error = %err, "Audio encoder failed to start"),
@@ -954,6 +1002,11 @@ impl AudioRig {
         // Large enough for one silent video frame at 15 fps.
         static SILENCE: [f32; 4096 * 2] = [0.0; 4096 * 2];
         let Self { tracks, mix } = self;
+        // Then the first track already holds the voice chat, and the mix must not get it twice.
+        let all_apps = tracks.first().is_some_and(|t| t.stream.records_all_apps());
+        for track in tracks.iter_mut().filter(|t| t.name.starts_with("Comms: ")) {
+            track.doubled = all_apps;
+        }
         for track in tracks.iter_mut() {
             for mut chunk in track.stream.drain_packets() {
                 if let Some(limiter) = &mut track.limiter {
@@ -983,7 +1036,7 @@ impl AudioRig {
             // >= 120 ms, so late Bluetooth/Sonar/WASAPI bursts never get false silence.
             let step = (TARGET_SAMPLE_RATE / 60) as usize;
             let mut fills = 0;
-            while fills < 8
+            while fills < 64
                 && should_inject_silence(
                     frames_to_us(track.frames),
                     video_pts_us,
@@ -1035,7 +1088,7 @@ impl AudioTrackPipeline {
         if stereo.is_empty() {
             return;
         }
-        if let Some(mix) = mix.as_mut().filter(|_| self.in_mix) {
+        if let Some(mix) = mix.as_mut().filter(|_| self.in_mix && !self.doubled) {
             mix.add(self.frames, stereo);
         }
         if let Ok(packets) = self
@@ -1086,12 +1139,14 @@ fn app_loopback_spec(app: &str, _pid: Option<u32>, include: bool) -> Option<Audi
     })
 }
 
+/// Leaving one app out only works on Windows.
 #[cfg(not(target_os = "windows"))]
 fn app_loopback_spec(_app: &str, pid: Option<u32>, include: bool) -> Option<AudioSourceSpec> {
-    Some(AudioSourceSpec::ProcessLoopback {
-        pid: pid?,
-        include_tree: include,
-    })
+    pid.filter(|_| include)
+        .map(|pid| AudioSourceSpec::ProcessLoopback {
+            pid,
+            include_tree: true,
+        })
 }
 
 /// Whether the encoder is fast enough to make up for a stall.
@@ -1150,8 +1205,13 @@ fn run_capture_session(
     let enc_backend = default_encode_backend();
     let aud_backend = default_audio_backend();
 
+    let wanted = if desktop_picks_screen() {
+        &CaptureTargetConfig::PrimaryMonitor
+    } else {
+        &cfg.capture_target
+    };
     let (target, capture_mode, target_pid, target_title) =
-        match resolve_capture_target(&*cap_backend, &cfg.capture_target) {
+        match resolve_capture_target(&*cap_backend, wanted) {
             Ok(t) => t,
             Err(reason) => return SessionEnd::WaitingForWindow(reason),
         };
@@ -1161,11 +1221,10 @@ fn run_capture_session(
         target,
         fps,
         capture_cursor: cfg.capture_cursor,
-        draw_border: false,
         hdr_mode: cfg.hdr_mode,
     }) {
         Ok(s) => s,
-        Err(err) => return SessionEnd::Failed(format!("Screen capture failed to start: {err}")),
+        Err(err) => return SessionEnd::from_capture("Screen capture failed to start", &err),
     };
     let (width, height) = stream.dimensions();
 
@@ -1174,7 +1233,7 @@ fn run_capture_session(
         Ok(f) => f,
         Err(err) => {
             stream.stop();
-            return SessionEnd::Failed(format!("No picture from the screen: {err}"));
+            return SessionEnd::from_capture("No picture from the screen", &err);
         }
     };
     latest_frame.pts_us = 0;
@@ -1190,7 +1249,13 @@ fn run_capture_session(
                 codec,
                 bitrate_bps: cfg.video_kbps(codec, width, height) * 1_000,
                 keyframe_interval_secs: cfg.keyframe_interval_secs.clamp(1, 5),
-                hdr_mode: cfg.hdr_mode,
+                // Windows looks at every frame. Elsewhere the clip gets its colours here, and must
+                // not say HDR when the screen is not.
+                hdr_mode: if cfg!(windows) || latest_frame.color_space.is_hdr() {
+                    cfg.hdr_mode
+                } else {
+                    HdrMode::ToneMapSdr
+                },
             })
             .map_err(|e| e.to_string())?;
         let packets = enc.encode(&latest_frame, true).map_err(|e| e.to_string())?;
@@ -1211,6 +1276,7 @@ fn run_capture_session(
         }
     };
     let encoder_name = encoder.capability().display_name.clone();
+    let codec_fallback = (encoder.capability().codec != cfg.video_codec).then_some(cfg.video_codec);
 
     let mut audio = AudioRig::start(cfg, &*cap_backend, &*aud_backend, target_pid);
     audio.discard_backlog();
@@ -1237,20 +1303,21 @@ fn run_capture_session(
     };
     sink.push(warmup_packets);
 
+    let mut heard = false;
     ctx.update_status(|st| {
+        // In one step, so a start that is given up right now cannot overwrite this status.
+        heard = init_tx.take().is_some_and(|tx| tx.send(Ok(())).is_ok());
         *st = LiveEngineStatus {
             state: RecorderState::Buffering,
             encoder_name: Some(encoder_name.clone()),
+            codec_fallback,
             capture_dimensions: Some((width, height)),
             ..Default::default()
         };
     });
-    match init_tx.take() {
-        Some(tx) => {
-            let _ = tx.send(Ok(()));
-        }
-        // A restart: nobody is waiting, so tell the tray.
-        None => ctx.notify(),
+    // After a restart, or a start that took long, nobody is waiting: tell the tray.
+    if !heard {
+        ctx.notify();
     }
     info!(
         encoder = %encoder_name,
@@ -1266,6 +1333,7 @@ fn run_capture_session(
     let keyframe_interval_frames =
         u64::from(fps) * u64::from(cfg.keyframe_interval_secs.clamp(1, 5));
     let mut frame_idx: u64 = 1;
+    let mut next_keyframe = keyframe_interval_frames;
     let mut last_video_pts_us: i64 = 0;
     // Starting an encoder can take over a second. That time is not part of the video.
     let base_pts_us = shared_monotonic_us();
@@ -1318,7 +1386,10 @@ fn run_capture_session(
                                 session_info.clone(),
                                 Arc::clone(&ctx.active_sessions),
                             ) {
-                                Ok(file) => file,
+                                Ok((file, writer)) => {
+                                    ctx.add_writer(writer);
+                                    file
+                                }
                                 Err(e) => {
                                     let _ = reply.send(Err(format!("Cannot record: {e}")));
                                     continue;
@@ -1435,8 +1506,9 @@ fn run_capture_session(
                                 }));
                             });
                     // The reply channel went into the closure, so the caller gets an error too.
-                    if let Err(e) = spawn_res {
-                        warn!(error = %e, "Failed to spawn replay mux worker thread");
+                    match spawn_res {
+                        Ok(writer) => ctx.add_writer(writer),
+                        Err(e) => warn!(error = %e, "Failed to spawn replay mux worker thread"),
                     }
                 }
                 EngineCommand::AddMarker { label, reply } => {
@@ -1479,7 +1551,7 @@ fn run_capture_session(
                 break if capture_mode == CaptureModeKind::Window {
                     SessionEnd::WaitingForWindow("The captured window was closed".into())
                 } else {
-                    SessionEnd::Failed(format!("The display changed: {err}"))
+                    SessionEnd::from_capture("The display changed", &err)
                 };
             }
         }
@@ -1513,8 +1585,11 @@ fn run_capture_session(
         }
         last_video_pts_us = rel_pts_us;
         latest_frame.pts_us = rel_pts_us;
-        let force_kf = force_next_keyframe || frame_idx.is_multiple_of(keyframe_interval_frames);
+        let force_kf = force_next_keyframe || frame_idx >= next_keyframe;
         force_next_keyframe = false;
+        if force_kf {
+            next_keyframe = frame_idx + keyframe_interval_frames;
+        }
         frame_idx = frame_idx.saturating_add(1);
 
         let encode_started = Instant::now();
@@ -1579,14 +1654,13 @@ fn run_capture_session(
                 }
                 // Replay lives in memory, so it goes on.
                 ctx.update_status(|st| {
-                    st.state = RecorderState::Error;
+                    st.state = RecorderState::Buffering;
                     st.elapsed_secs = 0;
                     st.active_output_path = None;
                     st.markers_in_session = 0;
                     st.last_error = Some(reason);
                 });
                 ctx.notify();
-                ctx.update_status(|st| st.state = RecorderState::Buffering);
             }
         }
 
@@ -1658,8 +1732,14 @@ fn run_capture_session(
     match end {
         SessionEnd::Stopped => SessionEnd::Stopped,
         SessionEnd::WaitingForWindow(reason) => SessionEnd::WaitingForWindow(note(reason)),
+        SessionEnd::Declined(reason) => SessionEnd::Declined(note(reason)),
         SessionEnd::Failed(reason) => SessionEnd::Failed(note(reason)),
     }
+}
+
+/// Whether an old config stored the number of a window instead of its app or title.
+fn is_window_number(hint: &str) -> bool {
+    hint.trim().parse::<u64>().is_ok_and(|n| n > 0xFFFF)
 }
 
 /// Finds the window a saved target means. New configs store the process name, which survives
@@ -1706,8 +1786,7 @@ fn resolve_capture_target(
             // Never record the whole screen instead: it can show things meant to stay private.
             let windows = cap_backend.enumerate_windows().map_err(|e| e.to_string())?;
             let Some(w) = pick_window(windows, title_hint) else {
-                let numeric = title_hint.bytes().all(|b| b.is_ascii_digit());
-                return Err(if numeric {
+                return Err(if is_window_number(title_hint) {
                     "The captured window was closed. Pick it again in Settings.".to_string()
                 } else {
                     format!("Waiting for {title_hint} to open")
@@ -2053,6 +2132,50 @@ mod tests {
         }
     }
 
+    struct FakeStream(bool);
+    impl AudioCaptureStream for FakeStream {
+        fn drain_packets(&mut self) -> Vec<qlen_audio::AudioPacketPcm> {
+            Vec::new()
+        }
+        fn records_all_apps(&self) -> bool {
+            self.0
+        }
+        fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn voice_chat_leaves_the_mix_when_per_app_sound_fell_back_to_all_sound() {
+        let doubled = |fell_back| {
+            let track = |name: &str, all_apps| AudioTrackPipeline {
+                stream: Box::new(FakeStream(all_apps)),
+                encoder: Box::new(NoAudio),
+                name: name.into(),
+                limiter: None,
+                frames: 0,
+                in_mix: true,
+                doubled: false,
+            };
+            let mut rig = AudioRig {
+                tracks: vec![
+                    track("Game Audio", fell_back),
+                    track("Comms: Discord", false),
+                    track("Microphone", false),
+                ],
+                mix: None,
+            };
+            let mut sink = PacketSink {
+                ring: EncodedPacketRing::new(5, 32),
+                last_video_pts_us: 0,
+                rec: None,
+                write_error: None,
+            };
+            rig.pump(0, 0, &mut sink);
+            [0, 1, 2].map(|i| rig.tracks[i].doubled)
+        };
+        assert_eq!(doubled(false), [false, false, false]);
+        assert_eq!(doubled(true), [false, true, false]);
+    }
+
     #[test]
     fn replay_memory_covers_the_chosen_length_and_quality() {
         let mut cfg = AppConfig::default();
@@ -2086,8 +2209,9 @@ mod tests {
             capture_mode: CaptureModeKind::Display,
             target_title: None,
         };
-        let file = RecordingFile::spawn(writer, path.clone(), info, Arc::clone(&registry))
-            .expect("thread");
+        let (file, thread) =
+            RecordingFile::spawn(writer, path.clone(), info, Arc::clone(&registry))
+                .expect("thread");
         for i in 0..60 {
             let pts_us = frame_pts_us(i, 60);
             let nal = if i % 30 == 0 { 0x65 } else { 0x41 };
@@ -2111,6 +2235,23 @@ mod tests {
             (path.as_path(), 1_000)
         );
         assert!(sidecar_path_for_clip(&path).exists());
+        thread.join().expect("the thread ends with the file");
+    }
+
+    #[test]
+    fn a_recording_without_a_picture_leaves_no_empty_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rec.mp4");
+        let vcfg = VideoTrackConfig::new_h264(64, 64, 60, 1);
+        let writer = Fmp4Writer::create_with_audio(&path, vcfg.clone(), Vec::new()).expect("file");
+        let info = SessionInfo {
+            fps: 60,
+            track_names: Vec::new(),
+            capture_mode: CaptureModeKind::Display,
+            target_title: None,
+        };
+        assert!(finish_recording(writer, path, &info, &vcfg, &[]).is_err());
+        assert_eq!(fs::read_dir(dir.path()).expect("dir").count(), 0);
     }
 
     #[test]

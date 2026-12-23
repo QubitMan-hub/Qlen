@@ -62,17 +62,18 @@ pub fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
         let mut i = start + sc_len;
         while i < len {
             if let Some((next_start, next_sc_len)) = find_start_code(data, i) {
-                if next_start > i {
-                    nals.push(&data[i..next_start]);
-                }
+                nals.push(&data[i..next_start]);
                 i = next_start + next_sc_len;
             } else {
-                if len > i {
-                    nals.push(&data[i..len]);
-                }
+                nals.push(&data[i..]);
                 break;
             }
         }
+        // Some drivers fill up with zeros. A unit itself never ends with one.
+        for nal in &mut nals {
+            *nal = &nal[..nal.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1)];
+        }
+        nals.retain(|nal| !nal.is_empty());
     } else if !data.is_empty() {
         nals.push(data);
     }
@@ -279,6 +280,8 @@ pub fn write_fast_start_mp4<W: Write>(
             mdat_offset: 0,
         });
     }
+
+    fill_av1_config(&mut effective_video, &raw_video[0].data);
 
     if video_samples.is_empty() {
         return Err(CoreError::Mux(
@@ -685,10 +688,13 @@ fn build_avc1_entry(cfg: &VideoTrackConfig) -> Vec<u8> {
 fn hevc_profile_tier_level(sps: &[u8]) -> Option<[u8; 12]> {
     // Drop emulation prevention bytes (00 00 03) in the part that is read.
     let mut rbsp = Vec::with_capacity(24);
+    let mut zeros = 0;
     for &b in sps.iter().take(32) {
-        if b == 3 && rbsp.ends_with(&[0, 0]) {
+        if b == 3 && zeros == 2 {
+            zeros = 0;
             continue;
         }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
         rbsp.push(b);
     }
     // 2-byte NAL header, then 1 byte with vps id, sub-layer count and nesting flag.
@@ -756,6 +762,80 @@ fn build_hvc1_entry(cfg: &VideoTrackConfig) -> Vec<u8> {
     p.extend_from_slice(&wrap_box(b"hvcC", &hvcc));
     p.extend_from_slice(&build_colr_box(cfg.color_space));
     wrap_box(b"hvc1", &p)
+}
+
+/// Builds the `av1C` header from the first picture, unless the encoder gave one. Some players
+/// refuse a file whose header states a lower level than it needs.
+pub(crate) fn fill_av1_config(cfg: &mut VideoTrackConfig, first_sample: &[u8]) {
+    if cfg.codec == VideoCodec::Av1 && cfg.av1_config.is_none() {
+        cfg.av1_config = av1_config_record(first_sample, cfg.color_space);
+    }
+}
+
+fn av1_config_record(sample: &[u8], color_space: ColorSpace) -> Option<Vec<u8>> {
+    // Walk the units up to the sequence header.
+    let mut rest = sample;
+    let (unit, body) = loop {
+        let header = *rest.first()?;
+        let size_at = if header & 0x04 != 0 { 2 } else { 1 };
+        if header & 0x02 == 0 {
+            return None; // no size field
+        }
+        let mut len = 0usize;
+        let mut body_at = size_at;
+        loop {
+            let byte = *rest.get(body_at)?;
+            len |= usize::from(byte & 0x7F) << (7 * (body_at - size_at));
+            body_at += 1;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            if body_at - size_at == 4 {
+                return None;
+            }
+        }
+        let end = body_at.checked_add(len)?;
+        let unit = rest.get(..end)?;
+        if (header >> 3) & 0x0F == 1 {
+            break (unit, &unit[body_at..]);
+        }
+        rest = &rest[end..];
+    };
+
+    let mut pos = 0usize;
+    let mut bits = |count: usize| {
+        let mut value = 0u32;
+        for _ in 0..count {
+            let byte = *body.get(pos / 8)?;
+            value = (value << 1) | u32::from((byte >> (7 - pos % 8)) & 1);
+            pos += 1;
+        }
+        Some(value)
+    };
+    let profile = bits(3)?;
+    let _still_picture = bits(1)?;
+    let mut tier = 0;
+    let level;
+    if bits(1)? == 1 {
+        level = bits(5)?;
+    } else {
+        if bits(1)? == 1 {
+            return None; // Timing info: no encoder Qlen uses writes it.
+        }
+        let _initial_display_delay = bits(1)?;
+        let _operating_points = bits(5)?;
+        let _operating_point = bits(12)?;
+        level = bits(5)?;
+        if level > 7 {
+            tier = bits(1)?;
+        }
+    }
+    let ten_bit = u32::from(color_space == ColorSpace::Hdr10PqRec2020);
+    // 4:2:0, the only layout Qlen encodes.
+    let layout = (tier << 7) | (ten_bit << 6) | 0x0C;
+    let mut record = vec![0x81, ((profile << 5) | level) as u8, layout as u8, 0x00];
+    record.extend_from_slice(unit);
+    Some(record)
 }
 
 fn build_av01_entry(cfg: &VideoTrackConfig) -> Vec<u8> {
@@ -1110,6 +1190,12 @@ mod tests {
     }
 
     #[test]
+    fn zeros_between_units_are_not_part_of_them() {
+        let data = [0, 0, 1, 8, 7, 0, 0, 0, 0, 0, 0, 0, 1, 5, 0, 9, 0, 0, 0, 1];
+        assert_eq!(split_annex_b_nals(&data), [&[8, 7][..], &[5, 0, 9]]);
+    }
+
+    #[test]
     fn hevc_header_states_the_profile_and_level_of_the_stream() {
         // Main 10, level 5.1, with an emulation prevention byte inside the zeros.
         let sps = [
@@ -1121,6 +1207,37 @@ mod tests {
             Some([0x02, 0x20, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x99])
         );
         assert_eq!(hevc_profile_tier_level(&sps[..8]), None);
+        // A real 3 behind the inserted one stays.
+        let sps = [
+            0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x03, 0x90, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x03, 0x00, 0x99, 0xA0,
+        ];
+        assert_eq!(
+            hevc_profile_tier_level(&sps),
+            Some([0x02, 0x20, 0, 0, 3, 0x90, 0, 0, 0, 0, 0, 0x99])
+        );
+    }
+
+    #[test]
+    fn av1_header_states_the_level_of_the_stream() {
+        // The first bytes that SVT-AV1 writes for 4K60 and for 1440p120 in 10 bits.
+        let uhd = [
+            0x12, 0x00, 0x0A, 0x0C, 0x02, 0x00, 0x00, 0x6A, 0x97, 0x7D, 0xFF, 0x0D, 0xE2, 0x57,
+            0xC8, 0x02, 0x32, 0xD9,
+        ];
+        let header = av1_config_record(&uhd, ColorSpace::SdrRec709).expect("header");
+        assert_eq!(header[..4], [0x81, 0x0D, 0x0C, 0x00]); // level 5.1
+        assert_eq!(header[4..], uhd[2..16]);
+        let hdr = av1_config_record(&uhd, ColorSpace::Hdr10PqRec2020).expect("header");
+        assert_eq!(hdr[2], 0x4C);
+        // Never reads past the end.
+        for cut in 0..16 {
+            assert_eq!(av1_config_record(&uhd[..cut], ColorSpace::SdrRec709), None);
+        }
+        assert_eq!(
+            av1_config_record(&[0x0A, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], ColorSpace::SdrRec709),
+            None
+        );
     }
 
     #[test]

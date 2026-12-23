@@ -30,32 +30,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 
-use crate::{EncodeError, EncodeResult};
+use crate::{fit_picture, EncodeError, EncodeResult};
 
-/// Where the picture goes in the output: centred, with its own proportions. A window that was
-/// resized during a recording gets black bars instead of being stretched. Differences of a pixel
-/// or two come from rounding to even sizes, so the picture then fills the output.
+/// Where the picture goes in the output.
 fn fit_rect(src_w: u32, src_h: u32, out_w: u32, out_h: u32) -> RECT {
-    let (sw, sh, ow, oh) = (
-        u64::from(src_w.max(1)),
-        u64::from(src_h.max(1)),
-        u64::from(out_w),
-        u64::from(out_h),
-    );
-    let (mut w, mut h) = if sw * oh > ow * sh {
-        (ow, (ow * sh / sw) & !1)
-    } else {
-        ((oh * sw / sh) & !1, oh)
-    };
-    if ow - w <= 4 {
-        w = ow;
-    }
-    if oh - h <= 4 {
-        h = oh;
-    }
-    let (w, h) = (w.max(2), h.max(2));
-    // Even offsets keep the colour planes aligned.
-    let (x, y) = (((ow - w) / 2) & !1, ((oh - h) / 2) & !1);
+    let (x, y, w, h) = fit_picture((src_w, src_h), (out_w, out_h));
     RECT {
         left: x as i32,
         top: y as i32,
@@ -164,7 +143,7 @@ cbuffer Params : register(b0) {
     float4 crop;   // offset, size (0..1)
     float4 luma;   // red, green, blue weights, size of one code step
     float4 range;  // luma offset and scale, chroma offset and scale, in code steps
-    float4 texel;  // width of one source pixel
+    float4 texel;  // width of one output pixel, half the width of a source pixel
 };
 
 struct VSOut {
@@ -186,7 +165,7 @@ float4 PSLuma(VSOut inp) : SV_Target {
 }
 
 float4 PSChroma(VSOut inp) : SV_Target {
-    float left = max(inp.uv.x - texel.x, crop.x + texel.x * 0.5);
+    float left = max(inp.uv.x - texel.x, crop.x + texel.y);
     float3 rgb = 0.5 * (srcTex.Sample(linSamp, inp.uv).rgb
                       + srcTex.Sample(linSamp, float2(left, inp.uv.y)).rgb);
     float y = dot(rgb, luma.rgb);
@@ -295,6 +274,8 @@ impl Nv12Shaders {
     ) -> EncodeResult<()> {
         let context = &self.context;
         let (w, h) = (src_w as f32, src_h as f32);
+        let crop_w = (src_rect.right - src_rect.left) as f32 / w;
+        let dst_w = (dst_rect.right - dst_rect.left) as f32;
         // Code steps: 8 bits fill the byte. 10 bits sit in the top of 16.
         let (weights, step, range) = if self.ten_bit {
             let step = 64.0 / 65_535.0;
@@ -307,11 +288,11 @@ impl Nv12Shaders {
         let params = [
             src_rect.left as f32 / w,
             src_rect.top as f32 / h,
-            (src_rect.right - src_rect.left) as f32 / w,
+            crop_w,
             (src_rect.bottom - src_rect.top) as f32 / h,
             weights[0], weights[1], weights[2], step,
             range[0], range[1], range[2], range[3],
-            1.0 / w, 0.0, 0.0, 0.0,
+            crop_w / dst_w, 0.5 / w, 0.0, 0.0,
         ];
 
         let key = src.as_raw() as usize;
@@ -748,6 +729,10 @@ impl GpuNv12Converter {
 
     fn recreate_video_processor(&mut self, src_width: u32, src_height: u32) -> EncodeResult<()> {
         self.input_view_cache.clear();
+        if let Some(shaders) = &mut self.shaders {
+            // These views keep the pictures of the old size in graphics memory.
+            shaders.sources.clear();
+        }
         let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputWidth: src_width.max(16),
@@ -894,8 +879,8 @@ fn compile_hdr_shader_pass(
     let sampler = create_linear_sampler(device)?;
 
     let tex_desc = D3D11_TEXTURE2D_DESC {
-        Width: width.max(16),
-        Height: height.max(16),
+        Width: width,
+        Height: height,
         MipLevels: 1,
         ArraySize: 1,
         Format: out_fmt,
@@ -1002,7 +987,7 @@ pub struct CpuNv12Converter {
     context: ID3D11DeviceContext,
     out_width: u32,
     out_height: u32,
-    staging: Option<(ID3D11Texture2D, u32, u32)>,
+    staging: Option<(ID3D11Texture2D, (u32, u32, DXGI_FORMAT))>,
     nv12_buf: Vec<u8>,
     /// HDR half float to SDR byte, one entry per possible value. Built on the first HDR frame.
     hdr_lut: Vec<u8>,
@@ -1081,11 +1066,8 @@ impl CpuNv12Converter {
         let src_w = src_desc.Width.max(2);
         let src_h = src_desc.Height.max(2);
 
-        let needs_staging = match &self.staging {
-            Some((_, w, h)) => *w != src_w || *h != src_h,
-            None => true,
-        };
-        if needs_staging {
+        let kind = (src_w, src_h, src_desc.Format);
+        if self.staging.as_ref().is_none_or(|(_, k)| *k != kind) {
             let staging_desc = D3D11_TEXTURE2D_DESC {
                 Width: src_w,
                 Height: src_h,
@@ -1111,7 +1093,7 @@ impl CpuNv12Converter {
             }
             let tex =
                 tex.ok_or_else(|| EncodeError::EncodeFailed("null staging texture".into()))?;
-            self.staging = Some((tex, src_w, src_h));
+            self.staging = Some((tex, kind));
         }
 
         let staging_tex = &self
@@ -1285,7 +1267,17 @@ mod tests {
         fmt: DXGI_FORMAT,
         px: &[u8],
     ) -> ID3D11Texture2D {
-        let data = px.repeat((w * h) as usize);
+        repeated_row(device, w, h, fmt, &px.repeat(w as usize))
+    }
+
+    fn repeated_row(
+        device: &ID3D11Device,
+        w: u32,
+        h: u32,
+        fmt: DXGI_FORMAT,
+        row: &[u8],
+    ) -> ID3D11Texture2D {
+        let data = row.repeat(h as usize);
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w,
             Height: h,
@@ -1303,7 +1295,7 @@ mod tests {
         };
         let init = D3D11_SUBRESOURCE_DATA {
             pSysMem: data.as_ptr().cast(),
-            SysMemPitch: w * px.len() as u32,
+            SysMemPitch: row.len() as u32,
             SysMemSlicePitch: 0,
         };
         let mut tex = None;
@@ -1356,6 +1348,12 @@ mod tests {
         let out = conv.convert_to_nv12_bytes(&sdr, None).expect("sdr");
         assert_near(yuv(out, 64, 32, 2, 2), RED_709, 2);
 
+        // Windows can switch HDR on during a recording: another format, the same size.
+        let hdr = solid(&dev, 64, 32, DXGI_FORMAT_R16G16B16A16_FLOAT, &HDR_RED);
+        let out = conv.convert_to_nv12_bytes(&hdr, None).expect("hdr on");
+        let [y, _, v] = yuv(out, 64, 32, 32, 16);
+        assert!(y > 50 && v > 200, "HDR red must stay red: {y} {v}");
+
         let hdr = solid(&dev, 32, 32, DXGI_FORMAT_R16G16B16A16_FLOAT, &HDR_RED);
         let out = conv.convert_to_nv12_bytes(&hdr, None).expect("hdr");
         let [y, u, v] = yuv(out, 64, 32, 32, 16);
@@ -1407,6 +1405,25 @@ mod tests {
         let exact = if conv.shaders.is_some() { 0 } else { 3 };
         assert_near(yuv(&bytes, pitch, 256, 256, 128), RED_709, exact);
         assert_near(yuv(&bytes, pitch, 256, 20, 128), BLACK, exact);
+
+        // A small window made 8 times larger. Red grows by 16 per pixel, and the colour of output
+        // pixel 64 belongs to its middle.
+        if conv.shaders.is_some() {
+            let mut large =
+                GpuNv12Converter::new(dev.clone(), ctx.clone(), (16, 16), (128, 128), false, 2)
+                    .expect("converter");
+            let row: Vec<u8> = (0..16).flat_map(|x| [0, 0, x * 16, 255]).collect();
+            let ramp = repeated_row(&dev, 16, 16, DXGI_FORMAT_B8G8R8A8_UNORM, &row);
+            let nv12 = large
+                .convert_to_nv12(&ramp, ColorSpace::SdrRec709, HdrMode::ToneMapSdr, None)
+                .expect("convert");
+            let (bytes, pitch) = read(&nv12);
+            let red: f32 = (64.5 / 8.0 - 0.5) * 16.0;
+            let [_, _, v] = yuv(&bytes, pitch, 128, 64, 64);
+            let want = 128.0 + 112.0 * red / 255.0;
+            assert!((v as f32 - want).abs() <= 1.0, "got {v}, want {want}");
+        }
+
         // The same picture from the driver's video processor.
         conv.shaders = None;
         let nv12 = conv

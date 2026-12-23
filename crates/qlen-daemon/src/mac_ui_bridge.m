@@ -310,10 +310,8 @@ void qlen_mac_hud_update(uint32_t mode, uint64_t elapsed_secs, const char *messa
                 if (mode != 3) {
                     ctrl.restoreMode = mode;
                     ctrl.restoreElapsed = elapsed_secs;
-                    // Do not let the 1s recording timer cancel an active 2s SavedToast.
-                    if (ctrl.toastTimer != nil && mode == 2) {
-                        return;
-                    }
+                    // A message stays for its 2 seconds. This mode comes back after it.
+                    if (ctrl.toastTimer != nil) return;
                 }
                 [ctrl applyHudMode:mode elapsed:elapsed_secs message:msg];
             }

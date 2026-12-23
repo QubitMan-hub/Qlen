@@ -43,7 +43,10 @@ Got tired of screen recorders turning my PC into a space heater, chewing through
 ## Platforms
 
 - **Windows 10/11 (x64):** Tested on real hardware. This is the main release.
-- **macOS 13+ & Linux (Wayland / X11), experimental:** Native `ScreenCaptureKit`/`VideoToolbox`/`AudioToolbox` and `PipeWire`/`VA-API`/`NVENC` backends build and pass CI, but have not been tested on real hardware yet.
+- **Linux (x86_64 and ARM64), preview:** Records X11 and Wayland screens with VA-API or NVENC, in SDR. Tested on Ubuntu 24.04 inside WSL2 with an Intel GPU, not on a native Linux desktop yet.
+  - Needs `libwebkit2gtk-4.1`, PipeWire, FFmpeg 5 to 8, and the VA-API or NVIDIA driver of your graphics card. Playing clips in Qlen needs `gstreamer1.0-libav`, copying them needs `xclip` or `wl-clipboard`.
+  - Wayland desktops ask once which screen to share. If yours has no global shortcuts, bind `Qlen record` and `Qlen clip` to keys in its keyboard settings.
+- **macOS 13+, preview:** Uses ScreenCaptureKit and VideoToolbox. Builds and passes CI, but has not been tested on a real Mac yet.
 
 <details>
 <summary><b>Build from source</b> (Rust stable)</summary>

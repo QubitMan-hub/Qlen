@@ -129,6 +129,17 @@ struct SckVideoSlot {
     closed: bool,
 }
 
+impl SckVideoSlot {
+    fn end_reason(&self) -> CaptureError {
+        match self.error.as_deref() {
+            // The bridge sends no text when the user pressed "Stop Sharing" in the menu bar.
+            Some("") => CaptureError::Declined("Screen sharing was stopped".into()),
+            Some(error) => CaptureError::StreamInterrupted(error.into()),
+            None => CaptureError::StreamInterrupted("ScreenCaptureKit stream closed".into()),
+        }
+    }
+}
+
 impl SckVideoMailbox {
     fn new() -> Self {
         Self {
@@ -375,11 +386,7 @@ impl CaptureStream for MacCaptureStream {
             return Ok(frame);
         }
         if slot.closed {
-            return Err(CaptureError::StreamInterrupted(
-                slot.error
-                    .clone()
-                    .unwrap_or_else(|| "ScreenCaptureKit stream closed".into()),
-            ));
+            return Err(slot.end_reason());
         }
         if timeout_ms == 0 {
             return Err(CaptureError::Timeout);
@@ -395,11 +402,7 @@ impl CaptureStream for MacCaptureStream {
             return Ok(frame);
         }
         if slot.closed {
-            return Err(CaptureError::StreamInterrupted(
-                slot.error
-                    .clone()
-                    .unwrap_or_else(|| "ScreenCaptureKit stream closed".into()),
-            ));
+            return Err(slot.end_reason());
         }
         if res.timed_out() {
             return Err(CaptureError::Timeout);
@@ -461,7 +464,7 @@ extern "C" fn on_sck_audio_chunk(
 }
 
 /// Driver-free macOS system or per-app audio capture powered by `ScreenCaptureKit`
-/// (`capturesAudio = YES`, `excludesCurrentProcessAudio = YES` — zero BlackHole needed).
+/// (`capturesAudio = YES`, `excludesCurrentProcessAudio = YES`, no virtual audio device needed).
 pub struct MacSckAudioTap {
     handle: *mut c_void,
     mailbox: Box<SckAudioMailbox>,

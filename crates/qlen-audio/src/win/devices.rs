@@ -1,4 +1,5 @@
 use std::mem::size_of;
+use std::sync::Once;
 
 use windows::core::{GUID, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -9,16 +10,18 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoIncrementMTAUsage, CoTaskMemFree, CLSCTX_ALL, STGM_READ,
 };
 
 use crate::dsp::classify_speaker_layout;
 use crate::{AudioDeviceInfo, AudioError, AudioResult};
 
+/// Lets every thread use COM, for as long as Qlen runs. No thread has to start or end it.
 pub fn ensure_com_mta() {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
 }
 
 /// Enumerates active Windows WASAPI playback (loopback) and capture (microphone) endpoints
@@ -111,12 +114,16 @@ pub fn query_native_mix_format(dev: &IMMDevice) -> Option<(u32, u16, u32)> {
     }
 }
 
-pub fn extract_channel_mask(wf: &WAVEFORMATEX) -> u32 {
+/// The longer form of a format, if this driver really sent one.
+pub fn extensible(wf: &WAVEFORMATEX) -> Option<WAVEFORMATEXTENSIBLE> {
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-    if wf.wFormatTag == WAVE_FORMAT_EXTENSIBLE
-        && usize::from(wf.cbSize) >= size_of::<WAVEFORMATEXTENSIBLE>() - size_of::<WAVEFORMATEX>()
-    {
-        let ext = unsafe { &*(wf as *const WAVEFORMATEX).cast::<WAVEFORMATEXTENSIBLE>() };
+    let extra = size_of::<WAVEFORMATEXTENSIBLE>() - size_of::<WAVEFORMATEX>();
+    (wf.wFormatTag == WAVE_FORMAT_EXTENSIBLE && usize::from(wf.cbSize) >= extra)
+        .then(|| unsafe { *(wf as *const WAVEFORMATEX).cast::<WAVEFORMATEXTENSIBLE>() })
+}
+
+pub fn extract_channel_mask(wf: &WAVEFORMATEX) -> u32 {
+    if let Some(ext) = extensible(wf) {
         ext.dwChannelMask
     } else {
         match wf.nChannels {

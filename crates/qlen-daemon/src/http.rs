@@ -15,7 +15,7 @@ use qlen_core::{
     sidecar_path_for_clip, AppConfig, CaptureModeKind, ClipSidecar, MarkerKind, TimelineMarker,
     VideoCodec, DEFAULT_GITHUB_REPO,
 };
-use qlen_encode::default_backend as default_encode_backend;
+use qlen_encode::{default_backend as default_encode_backend, EncoderCapability};
 use qlen_export::{
     execute_share, load_or_probe_sidecar, reveal_in_file_manager, share::unique_sibling_path,
     trim_clip, ExportJob, ShareRequest, ShareTarget,
@@ -27,7 +27,7 @@ use crate::engine::free_disk_bytes;
 use crate::ipc::{DaemonRuntime, IpcCommand};
 use crate::runner::{
     desktop_shortcut_exists, desktop_shortcut_path, desktop_shortcut_supported, pick_folder,
-    set_desktop_shortcut, sync_windows_autostart,
+    set_desktop_shortcut, sync_autostart,
 };
 
 const MAX_HEADER_LINES: usize = 64;
@@ -128,27 +128,26 @@ impl LoopbackHttpServer {
     /// Starts the loopback server in standalone mode (used when UI opens without a running daemon).
     pub fn start(
         token: String,
-        clips_dir: PathBuf,
+        default_clips_dir: PathBuf,
         config_path: PathBuf,
         config: Arc<Mutex<AppConfig>>,
     ) -> std::io::Result<Self> {
         let rt = Arc::new(DaemonRuntime::new_live(
             Arc::clone(&config),
-            clips_dir.clone(),
+            default_clips_dir,
         ));
-        Self::start_with_runtime(token, clips_dir, config_path, config, rt)
+        Self::start_with_runtime(token, config_path, config, rt)
     }
 
     /// Starts the loopback server wired directly to the live `DaemonRuntime` (shared `AppConfig`,
     /// live recording/replay controls, and graceful teardown on auto-update).
     pub fn start_with_runtime(
         token: String,
-        clips_dir: PathBuf,
         config_path: PathBuf,
         config: Arc<Mutex<AppConfig>>,
         runtime: Arc<DaemonRuntime>,
     ) -> std::io::Result<Self> {
-        let _ = fs::create_dir_all(&clips_dir);
+        let _ = fs::create_dir_all(runtime.current_clips_dir());
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
 
@@ -158,7 +157,6 @@ impl LoopbackHttpServer {
         let state = Arc::new(HttpState {
             port,
             token,
-            default_clips_dir: clips_dir,
             config_path,
             config,
             runtime,
@@ -233,7 +231,6 @@ impl Drop for LoopbackHttpServer {
 struct HttpState {
     port: u16,
     token: String,
-    default_clips_dir: PathBuf,
     config_path: PathBuf,
     config: Arc<Mutex<AppConfig>>,
     runtime: Arc<DaemonRuntime>,
@@ -258,16 +255,6 @@ impl ExportLockGuard {
 impl Drop for ExportLockGuard {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::Release);
-    }
-}
-
-impl HttpState {
-    fn current_clips_dir(&self) -> PathBuf {
-        self.config
-            .lock()
-            .output_dir
-            .clone()
-            .unwrap_or_else(|| self.default_clips_dir.clone())
     }
 }
 
@@ -423,7 +410,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
         reader.read_exact(&mut body)?;
     }
 
-    let clips_dir = state.current_clips_dir();
+    let clips_dir = state.runtime.current_clips_dir();
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -446,7 +433,6 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
             let st = state.runtime.live_status();
             let cfg = state.config.lock().clone();
             // Saving, deleting or renaming a file changes this time.
-            let clips_dir = state.runtime.clips_dir.lock().clone();
             let library_changed_ms = std::fs::metadata(clips_dir)
                 .and_then(|dir| dir.modified())
                 .ok()
@@ -466,13 +452,14 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                     "markers_in_session": st.markers_in_session,
                     "last_error": st.last_error,
                     "encoder_name": st.encoder_name,
+                    "codec_fallback": st.codec_fallback,
                     "capture_dimensions": st.capture_dimensions,
                     "instant_replay_enabled": cfg.instant_replay_enabled,
                     "replay_duration_secs": cfg.replay_duration_secs,
                     "capture_target": cfg.capture_target,
                     "hotkeys": cfg.hotkeys,
                     "hotkey_conflicts": *state.runtime.hotkey_conflicts.lock(),
-                    "show_settings": state.runtime.show_settings.swap(false, Ordering::Relaxed),
+                    "show_view": state.runtime.show_view.lock().take(),
                 }),
             )
         }
@@ -501,6 +488,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                 200,
                 cors,
                 &serde_json::json!({
+                    "desktop_picks_screen": qlen_capture::desktop_picks_screen(),
                     "monitors": monitors.into_iter().map(|m| serde_json::json!({
                         "id": m.id, "name": m.name, "width": m.width, "height": m.height,
                         "refresh_hz": m.refresh_hz, "is_primary": m.is_primary, "is_hdr": m.is_hdr
@@ -545,6 +533,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                 cors,
                 &serde_json::json!({
                     "supported": supported,
+                    "app_menu": cfg!(target_os = "linux"),
                     "exists": exists,
                     "dismissed": dismissed,
                     "path": path,
@@ -607,6 +596,20 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                     "path": created_path.or_else(|| desktop_shortcut_path().map(|p| p.display().to_string())),
                 }),
             )
+        }
+        ("POST", "/api/screen/pick") => {
+            let cfg = state.config.lock().clone();
+            match state.runtime.engine().map(|e| e.pick_screen_again(&cfg)) {
+                Some(Err(e)) => write_json_response(
+                    &mut stream,
+                    400,
+                    cors,
+                    &serde_json::json!({ "ok": false, "error": e }),
+                ),
+                _ => {
+                    write_json_response(&mut stream, 200, cors, &serde_json::json!({ "ok": true }))
+                }
+            }
         }
         ("POST", "/api/region/select") => match crate::region::select_screen_region() {
             Ok(Some(reg)) => {
@@ -678,8 +681,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
             Ok(mut new_cfg) => {
                 sanitize_config(&mut new_cfg);
                 let old_cfg = state.config.lock().clone();
-                // The UI may hold an older copy of these two.
-                new_cfg.portal_restore_token = old_cfg.portal_restore_token.clone();
+                // The UI may hold an older copy of this.
                 new_cfg.desktop_shortcut_prompt_dismissed |=
                     old_cfg.desktop_shortcut_prompt_dismissed;
                 if let Err(e) = check_changed_settings(&old_cfg, &new_cfg) {
@@ -698,7 +700,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                         &serde_json::json!({ "error": e.to_string() }),
                     );
                 }
-                sync_windows_autostart(new_cfg.launch_at_startup);
+                sync_autostart(new_cfg.launch_at_startup);
                 state.runtime.apply_updated_config(new_cfg.clone());
                 write_json_response(&mut stream, 200, cors, &new_cfg)
             }
@@ -781,10 +783,9 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
         },
         ("GET", "/api/probe") => {
             let cap = default_capture_backend();
-            let enc = default_encode_backend();
             let aud = default_audio_backend();
             let monitors = cap.enumerate_monitors().unwrap_or_default();
-            let encoders = enc.probe_capabilities().unwrap_or_default();
+            let encoders = video_encoders();
             let audio_devices = aud.list_devices().unwrap_or_default();
             let bt_warning = aud.bluetooth_headset_warning();
             write_json_response(
@@ -802,6 +803,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                     "audio_devices": audio_devices,
                     "bluetooth_warning": bt_warning,
                     "app_audio_supported": app_audio_supported(),
+                    "desktop_picks_screen": qlen_capture::desktop_picks_screen(),
                 }),
             )
         }
@@ -948,8 +950,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                     &serde_json::json!({ "error": err }),
                 );
             }
-            let sc = sidecar_path_for_clip(&path);
-            if sc.exists() {
+            if let Some(sc) = own_sidecar(&path).filter(|sc| sc.exists()) {
                 let _ = trash_or_delete_file(&sc);
             }
             write_json_response(&mut stream, 200, cors, &serde_json::json!({ "ok": true }))
@@ -981,7 +982,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
     }
 }
 
-/// Recording or leaving out a single app needs Windows 11.
+/// Recording a single app needs Windows 11 or macOS.
 fn app_audio_supported() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -989,7 +990,7 @@ fn app_audio_supported() -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        true
+        cfg!(target_os = "macos")
     }
 }
 
@@ -1244,14 +1245,26 @@ pub(crate) fn redact_diagnostics_text(input: &str) -> String {
     out
 }
 
+/// What this PC can encode with. The check starts the graphics driver's encoders, so it is not
+/// repeated once it found any: that could disturb a running recording.
+fn video_encoders() -> Vec<EncoderCapability> {
+    static FOUND: Mutex<Vec<EncoderCapability>> = Mutex::new(Vec::new());
+    let mut found = FOUND.lock();
+    if found.is_empty() {
+        *found = default_encode_backend()
+            .probe_capabilities()
+            .unwrap_or_default();
+    }
+    found.clone()
+}
+
 fn build_redacted_diagnostics_report(state: &HttpState) -> String {
     let st = state.runtime.live_status();
     let cfg = state.config.lock().clone();
     let cap = default_capture_backend();
-    let enc = default_encode_backend();
     let aud = default_audio_backend();
     let monitors = cap.enumerate_monitors().unwrap_or_default();
-    let encoders = enc.probe_capabilities().unwrap_or_default();
+    let encoders = video_encoders();
     let audio_devs = aud.list_devices().unwrap_or_default();
 
     let mut lines = Vec::new();
@@ -1442,6 +1455,12 @@ fn safe_clip_path(dir: &Path, name: &str) -> Option<PathBuf> {
     }
 }
 
+/// A GIF has no sidecar. The one with its name belongs to the clip it was made from.
+fn own_sidecar(clip: &Path) -> Option<PathBuf> {
+    let ext = clip.extension()?;
+    (!ext.eq_ignore_ascii_case("gif")).then(|| sidecar_path_for_clip(clip))
+}
+
 fn trash_or_delete_file(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -1586,6 +1605,14 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_gif_leaves_the_sidecar_of_its_clip() {
+        let sidecar = |name: &str| own_sidecar(Path::new(name));
+        assert_eq!(sidecar("a.gif"), None);
+        assert_eq!(sidecar("a.GIF"), None);
+        assert_eq!(sidecar("a.mp4"), Some(PathBuf::from("a.qlen.json")));
+    }
+
+    #[test]
     fn loopback_http_enforces_token_cors_and_serves_206_range_and_416() {
         let dir = tempdir().expect("tempdir");
         let mp4 = dir.path().join("demo.mp4");
@@ -1611,14 +1638,14 @@ mod tests {
         )
         .expect("mux");
 
-        let cfg = Arc::new(Mutex::new(AppConfig::default()));
-        let rt = Arc::new(DaemonRuntime::new(AppConfig::default()));
+        let mut rt = DaemonRuntime::new(AppConfig::default());
+        rt.default_clips_dir = dir.path().to_path_buf();
+        let cfg = Arc::clone(&rt.config);
         let srv = LoopbackHttpServer::start_with_runtime(
             "secret-tok".into(),
-            dir.path().to_path_buf(),
             dir.path().join("config.json"),
-            cfg,
-            rt,
+            Arc::clone(&cfg),
+            Arc::new(rt),
         )
         .expect("start http");
 
@@ -1638,6 +1665,23 @@ mod tests {
         assert!(clips.starts_with("HTTP/1.1 200"));
         assert!(clips.contains("Access-Control-Allow-Origin: http://127.0.0.1"));
         assert!(clips.contains("demo.mp4"));
+
+        // The window reloads the library when this time changes. It follows the chosen folder, and
+        // goes back to the default one when the user clears it.
+        let library_time = || {
+            let status = http_get(
+                srv.port,
+                "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-tok\r\n\r\n",
+            );
+            let (_, rest) = status.split_once("library_changed_ms\":").expect("time");
+            rest.split(',').next().expect("value").to_string()
+        };
+        let default_time = library_time();
+        assert_ne!(default_time, "null");
+        cfg.lock().output_dir = Some(dir.path().join("no-such-folder"));
+        assert_eq!(library_time(), "null");
+        cfg.lock().output_dir = None;
+        assert_eq!(library_time(), default_time);
 
         // 3. Range 206 + suffix range + 416 out-of-bounds + HEAD.
         let range = http_get(

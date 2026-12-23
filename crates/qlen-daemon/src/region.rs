@@ -71,7 +71,7 @@ pub fn select_screen_region() -> Result<Option<SelectedRegion>, String> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Err("Interactive drag region selection is currently supported on Windows.".to_string())
+        Err("Selecting an area only works on Windows.".to_string())
     }
 }
 

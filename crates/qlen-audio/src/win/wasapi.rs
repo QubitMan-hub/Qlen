@@ -19,7 +19,7 @@ use windows::Win32::Media::Audio::{
     AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
     AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    WAVEFORMATEX,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
@@ -29,7 +29,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 
-use super::devices::{ensure_com_mta, extract_channel_mask};
+use super::devices::{ensure_com_mta, extensible, extract_channel_mask};
 use crate::dsp::{
     AdaptiveMicGate, BurstJitterTracker, ChannelDownmixer, CleanMicDenoiser,
     PhaseContinuousResampler, XlrAutoCenter, TARGET_SAMPLE_RATE,
@@ -64,6 +64,7 @@ impl Default for CaptureDspOptions {
 pub struct WasapiCaptureStream {
     stop_flag: Arc<AtomicBool>,
     queue: Arc<Mutex<Vec<AudioPacketPcm>>>,
+    all_apps: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -87,16 +88,19 @@ impl WasapiCaptureStream {
 
         let stop_clone = Arc::clone(&stop_flag);
         let queue_clone = Arc::clone(&queue);
+        let all_apps = Arc::new(AtomicBool::new(false));
+        let all_apps_clone = Arc::clone(&all_apps);
         let worker = thread::Builder::new()
             .name(format!("qlen-wasapi-{:?}", source.role()))
             .spawn(move || {
-                capture_thread_main(source, dsp, stop_clone, queue_clone);
+                capture_thread_main(source, dsp, stop_clone, queue_clone, &all_apps_clone);
             })
             .map_err(|e| AudioError::InitFailed(format!("spawn audio thread failed: {e}")))?;
 
         Ok(Self {
             stop_flag,
             queue,
+            all_apps,
             worker: Some(worker),
         })
     }
@@ -122,6 +126,10 @@ impl AudioCaptureStream for WasapiCaptureStream {
     fn drain_packets(&mut self) -> Vec<AudioPacketPcm> {
         let mut guard = self.queue.lock();
         std::mem::take(&mut *guard)
+    }
+
+    fn records_all_apps(&self) -> bool {
+        self.all_apps.load(Ordering::Relaxed)
     }
 
     fn stop(&mut self) {
@@ -165,6 +173,7 @@ fn capture_thread_main(
     dsp: CaptureDspOptions,
     stop: Arc<AtomicBool>,
     queue: Arc<Mutex<Vec<AudioPacketPcm>>>,
+    all_apps: &AtomicBool,
 ) {
     ensure_com_mta();
     let is_mic = matches!(
@@ -181,12 +190,13 @@ fn capture_thread_main(
     let mut stereo_scratch = Vec::with_capacity(4096);
     let mut resampled_scratch = Vec::with_capacity(4096);
 
-    let mut source = source;
+    // The app whose own sound cannot be captured. All sound is recorded instead until it restarts.
+    let mut broken: Option<AudioSourceSpec> = None;
     let mut consecutive_open_failures: u32 = 0;
     let mut logged_permission_denied = false;
 
     while !stop.load(Ordering::Relaxed) {
-        let route = current_route(&source);
+        let route = current_route(&source, broken.as_ref());
         let Some(effective_source) = route.source.clone() else {
             // The app is not running yet.
             sleep_interruptible(&stop, ROUTE_CHECK_INTERVAL);
@@ -195,6 +205,7 @@ fn capture_thread_main(
         let active = match open_wasapi_4tier(&effective_source) {
             Ok(c) => {
                 consecutive_open_failures = 0;
+                all_apps.store(broken.is_some(), Ordering::Relaxed);
                 c
             }
             Err(err) => {
@@ -224,10 +235,11 @@ fn capture_thread_main(
                         error = %err,
                         "Per-app process loopback unavailable; falling back to SystemLoopback"
                     );
-                    source = AudioSourceSpec::SystemLoopback;
-                    consecutive_open_failures = 0;
+                    broken = Some(effective_source);
                     continue;
                 }
+                // Nothing opens right now, so the app itself may be fine.
+                broken = None;
 
                 if is_mic && is_perm_denied {
                     if !logged_permission_denied {
@@ -272,11 +284,12 @@ fn capture_thread_main(
 
         let mut invalidated = false;
         let mut last_route_check = Instant::now();
+        let mut waiting: Vec<(AudioPacketPcm, bool)> = Vec::new();
         while !stop.load(Ordering::Relaxed) {
             // Follow the user: another default device, or the chosen app started or closed.
             if last_route_check.elapsed() >= ROUTE_CHECK_INTERVAL {
                 last_route_check = Instant::now();
-                if current_route(&source) != route {
+                if current_route(&source, broken.as_ref()) != route {
                     debug!("Audio route changed; reopening the stream");
                     break;
                 }
@@ -347,22 +360,24 @@ fn capture_thread_main(
                     denoiser.process_in_place(&mut resampled_scratch);
                 }
 
-                let out_frames = resampled_scratch.len() / 2;
-                if out_frames > 0 {
-                    let wall_pts_us = shared_monotonic_us();
-                    let aligned_pts = jitter.align_pts_us(wall_pts_us, out_frames, is_silent);
-                    let mut q = queue.lock();
-                    // Cap backlog at ~2 seconds if consumer stalls so RAM stays strictly bounded.
-                    if q.len() > 256 {
-                        q.drain(..128);
-                    }
-                    q.push(AudioPacketPcm {
-                        pts_us: aligned_pts,
+                if !resampled_scratch.is_empty() {
+                    let packet = AudioPacketPcm {
+                        pts_us: 0,
                         sample_rate: TARGET_SAMPLE_RATE,
                         stereo_f32: resampled_scratch.clone(),
-                    });
+                    };
+                    waiting.push((packet, is_silent));
                 }
             }
+
+            stamp_waiting(&mut jitter, shared_monotonic_us(), &mut waiting);
+            let mut q = queue.lock();
+            // Cap backlog at ~2 seconds if consumer stalls so RAM stays strictly bounded.
+            if q.len() > 256 {
+                q.drain(..128);
+            }
+            q.extend(waiting.drain(..).map(|(packet, _)| packet));
+            drop(q);
 
             if invalidated {
                 break;
@@ -373,6 +388,22 @@ fn capture_thread_main(
         if invalidated && !stop.load(Ordering::Relaxed) {
             sleep_interruptible(&stop, Duration::from_millis(250));
         }
+    }
+}
+
+/// Sets the times of packets that were all waiting at `now_us`. After a stall of this thread the
+/// first ones are old, and how much sound waits behind them tells how old.
+fn stamp_waiting(
+    jitter: &mut BurstJitterTracker,
+    now_us: i64,
+    waiting: &mut [(AudioPacketPcm, bool)],
+) {
+    let mut behind: usize = waiting.iter().map(|(p, _)| p.stereo_f32.len() / 2).sum();
+    for (packet, is_silent) in waiting {
+        let frames = packet.stereo_f32.len() / 2;
+        behind -= frames;
+        let arrived_us = now_us - (behind as i64 * 1_000_000) / i64::from(TARGET_SAMPLE_RATE);
+        packet.pts_us = jitter.align_pts_us(arrived_us, frames, *is_silent);
     }
 }
 
@@ -387,8 +418,8 @@ struct Route {
     default_device: Option<String>,
 }
 
-fn current_route(source: &AudioSourceSpec) -> Route {
-    let source = match source {
+fn current_route(source: &AudioSourceSpec, broken: Option<&AudioSourceSpec>) -> Route {
+    let mut source = match source {
         AudioSourceSpec::AppLoopback {
             process_name,
             include,
@@ -403,6 +434,9 @@ fn current_route(source: &AudioSourceSpec) -> Route {
         },
         other => Some(other.clone()),
     };
+    if broken.is_some() && source.as_ref() == broken {
+        source = Some(AudioSourceSpec::SystemLoopback);
+    }
     let flow = match source {
         Some(AudioSourceSpec::SystemLoopback) => Some(eRender),
         Some(AudioSourceSpec::DefaultMic) => Some(eCapture),
@@ -823,16 +857,11 @@ const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
 
 fn is_ieee_float_format(wf: &WAVEFORMATEX) -> bool {
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-    if wf.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
-        return true;
-    }
-    if wf.wFormatTag == WAVE_FORMAT_EXTENSIBLE {
-        let ext = unsafe { &*(wf as *const WAVEFORMATEX).cast::<WAVEFORMATEXTENSIBLE>() };
-        let subformat = ext.SubFormat;
-        return subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-    }
-    false
+    wf.wFormatTag == WAVE_FORMAT_IEEE_FLOAT
+        || extensible(wf).is_some_and(|ext| {
+            let subformat = ext.SubFormat;
+            subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+        })
 }
 
 fn decode_pcm_to_f32(
@@ -899,15 +928,48 @@ mod tests {
         let name = me.file_name().expect("name").to_string_lossy();
         assert!(find_process(&name).is_some());
         assert_eq!(find_process("no-such-app-for-qlen-test"), None);
-        let missing = |include| {
-            current_route(&AudioSourceSpec::AppLoopback {
-                process_name: "no-such-app-for-qlen-test".into(),
+        let route = |process_name: &str, include, broken: Option<&AudioSourceSpec>| {
+            let process_name = process_name.to_string();
+            let source = AudioSourceSpec::AppLoopback {
+                process_name,
                 include,
-            })
-            .source
+            };
+            current_route(&source, broken).source
         };
-        assert_eq!(missing(true), None);
-        assert_eq!(missing(false), Some(AudioSourceSpec::SystemLoopback));
+        let missing = "no-such-app-for-qlen-test";
+        let all_sound = Some(AudioSourceSpec::SystemLoopback);
+        assert_eq!(route(missing, true, None), None);
+        assert_eq!(route(missing, false, None), all_sound);
+        // An app that cannot be left out gives all sound, but only until it has a new process id.
+        let app = route(&name, false, None).expect("this test runs");
+        assert_eq!(route(&name, false, Some(&app)), all_sound);
+        let before_restart = AudioSourceSpec::ProcessLoopback {
+            pid: 4,
+            include_tree: false,
+        };
+        assert_eq!(route(&name, false, Some(&before_restart)), Some(app));
+    }
+
+    #[test]
+    fn sound_that_waited_during_a_stall_keeps_its_place() {
+        let mut jitter = BurstJitterTracker::new(TARGET_SAMPLE_RATE);
+        let mut last = None;
+        // 10 ms packets. The thread stalls once, and 9 packets wait for it.
+        for (now_ms, count) in [(10, 1), (20, 1), (115, 9), (120, 1), (130, 1)] {
+            let packet = AudioPacketPcm {
+                pts_us: 0,
+                sample_rate: TARGET_SAMPLE_RATE,
+                stereo_f32: vec![0.5; 480 * 2],
+            };
+            let mut waiting = vec![(packet, false); count];
+            stamp_waiting(&mut jitter, now_ms * 1_000, &mut waiting);
+            for (packet, _) in waiting {
+                if let Some(last) = last.replace(packet.pts_us) {
+                    let step: i64 = packet.pts_us - last;
+                    assert!((9_900..=10_100).contains(&step), "{step} us at {now_ms} ms");
+                }
+            }
+        }
     }
 
     #[test]

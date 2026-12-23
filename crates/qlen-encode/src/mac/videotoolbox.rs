@@ -51,6 +51,12 @@ impl CMTime {
         }
     }
 
+    /// `None` if the time is not known.
+    fn to_us(self) -> Option<i64> {
+        (self.timescale > 0)
+            .then(|| (i128::from(self.value) * 1_000_000 / i128::from(self.timescale)) as i64)
+    }
+
     fn invalid() -> Self {
         Self {
             value: 0,
@@ -774,16 +780,11 @@ extern "C" fn vt_output_callback(
 
     let pts = unsafe { CMSampleBufferGetPresentationTimeStamp(sample_buffer) };
     let dur = unsafe { CMSampleBufferGetDuration(sample_buffer) };
-    let pts_us = if pts.timescale > 0 {
-        (pts.value * 1_000_000) / i64::from(pts.timescale)
-    } else {
-        0
-    };
-    let dur_us = if dur.timescale > 0 && dur.value > 0 {
-        ((dur.value * 1_000_000) / i64::from(dur.timescale)).max(1) as u32
-    } else {
-        state.default_dur_us
-    };
+    let pts_us = pts.to_us().unwrap_or(0);
+    let dur_us = dur
+        .to_us()
+        .filter(|&us| us > 0)
+        .map_or(state.default_dur_us, |us| us as u32);
 
     let format = match state.codec {
         VideoCodec::H264 | VideoCodec::Hevc => BitstreamFormat::LengthPrefixed4,
@@ -800,4 +801,20 @@ extern "C" fn vt_output_callback(
         format,
         data: Bytes::from(buf),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_in_nanoseconds_stay_right_after_hours() {
+        let time = CMTime {
+            value: 36_000_000_000_000,
+            timescale: 1_000_000_000,
+            ..CMTime::invalid()
+        };
+        assert_eq!(time.to_us(), Some(36_000_000_000));
+        assert_eq!(CMTime::invalid().to_us(), None);
+    }
 }

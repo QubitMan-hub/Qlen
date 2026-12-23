@@ -218,7 +218,6 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
         target,
         fps: 60,
         capture_cursor: true,
-        draw_border: false,
         hdr_mode: HdrMode::ToneMapSdr,
     }) {
         Ok(s) => s,
@@ -463,7 +462,7 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
         for pkt in &snap.packets {
             fw.push_packet(pkt.clone()).map_err(|e| e.to_string())?;
         }
-        fw.flush_pending_gop().map_err(|e| e.to_string())?;
+        fw.flush_pending_gop(None).map_err(|e| e.to_string())?;
         drop(fw); // Simulate unfinalized crash exit!
         let rep = repair_fmp4_in_place(&fmp4_path).map_err(|e| e.to_string())?;
         Ok(rep.duration_ms)

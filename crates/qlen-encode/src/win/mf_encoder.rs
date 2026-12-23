@@ -62,8 +62,43 @@ enum Nv12InputPath {
     },
 }
 
-struct ActiveMftPipeline {
+/// Hardware encoders keep their threads and driver memory until they are told to shut down, also
+/// when setting one up fails halfway.
+struct MftShutdown {
     activate: IMFActivate,
+    transform: IMFTransform,
+}
+
+impl Drop for MftShutdown {
+    fn drop(&mut self) {
+        unsafe {
+            if let Ok(encoder) = self.transform.cast::<IMFShutdown>() {
+                let _ = encoder.Shutdown();
+            }
+            let _ = self.activate.ShutdownObject();
+        }
+    }
+}
+
+/// More pictures than any encoder looks ahead. A driver that still returns nothing is stuck.
+const MAX_IN_FLIGHT: usize = 35;
+
+/// Finds an output type the encoder takes and says if it is a 10-bit one. `set` gets 10 bits yes
+/// or no, and colour tags yes or no: some drivers refuse types with colour tags.
+fn negotiate_output<E>(
+    want_10bit: bool,
+    mut set: impl FnMut(bool, bool) -> Result<(), E>,
+) -> Result<bool, E> {
+    if want_10bit && (set(true, true).is_ok() || set(true, false).is_ok()) {
+        return Ok(true);
+    }
+    set(false, true)
+        .or_else(|_| set(false, false))
+        .map(|()| false)
+}
+
+struct ActiveMftPipeline {
+    _shutdown: MftShutdown,
     transform: IMFTransform,
     codec_api: Option<ICodecAPI>,
     event_gen: Option<IMFMediaEventGenerator>,
@@ -287,6 +322,10 @@ impl WinMfVideoEncoder {
                 .ActivateObject()
                 .map_err(|e| EncodeError::InitFailed(format!("ActivateObject(MFT) failed: {e}")))?
         };
+        let shutdown = MftShutdown {
+            activate: activate.clone(),
+            transform: transform.clone(),
+        };
 
         // Check if this MFT is asynchronous (Intel QSV, NVENC, AMF all are!) and unlock it.
         let is_async = unsafe {
@@ -406,8 +445,6 @@ impl WinMfVideoEncoder {
                 };
             }
         };
-        tag_colors(&out_mt, Some(want_10bit_hdr));
-
         unsafe {
             out_mt
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
@@ -439,6 +476,7 @@ impl WinMfVideoEncoder {
                 } else {
                     eAVEncH264VProfile_Base.0 as u32
                 };
+                tag_colors(&out_mt, Some(false));
                 let _ = out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, preferred);
                 if transform
                     .SetOutputType(output_stream_id, &out_mt, 0)
@@ -457,24 +495,21 @@ impl WinMfVideoEncoder {
                             .map_err(mf_err("SetOutputType"))?;
                     }
                 }
-            } else {
-                if want_10bit_hdr && self.config.codec == VideoCodec::Hevc {
-                    let _ = out_mt.SetUINT32(
-                        &MF_MT_MPEG2_PROFILE,
-                        eAVEncH265VProfile_Main_420_10.0 as u32,
-                    );
-                }
-                if transform
-                    .SetOutputType(output_stream_id, &out_mt, 0)
-                    .is_err()
-                {
-                    tag_colors(&out_mt, None);
-                    transform
-                        .SetOutputType(output_stream_id, &out_mt, 0)
-                        .map_err(mf_err("SetOutputType"))?;
-                }
             }
         }
+        // HEVC and AV1. Their encoders may have no 10 bits: the file then holds SDR.
+        let set_output = |ten_bit: bool, tagged: bool| unsafe {
+            if ten_bit && self.config.codec == VideoCodec::Hevc {
+                let profile = eAVEncH265VProfile_Main_420_10.0 as u32;
+                let _ = out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, profile);
+            } else {
+                let _ = out_mt.DeleteItem(&MF_MT_MPEG2_PROFILE);
+            }
+            tag_colors(&out_mt, tagged.then_some(ten_bit));
+            transform.SetOutputType(output_stream_id, &out_mt, 0)
+        };
+        let ten_bit_output = self.config.codec != VideoCodec::H264
+            && negotiate_output(want_10bit_hdr, set_output).map_err(mf_err("SetOutputType"))?;
 
         // Configure input uncompressed media type (NV12).
         let in_mt = unsafe {
@@ -500,17 +535,16 @@ impl WinMfVideoEncoder {
                 .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, par)
                 .map_err(mf_err("in par"))?;
 
-            if want_10bit_hdr {
+            if ten_bit_output {
                 let _ = in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_P010);
-                tag_colors(&in_mt, Some(true));
-                if transform.SetInputType(input_stream_id, &in_mt, 0).is_ok() {
-                    using_10bit_p010 = true;
+                using_10bit_p010 = [Some(true), None].into_iter().any(|tags| {
+                    tag_colors(&in_mt, tags);
+                    transform.SetInputType(input_stream_id, &in_mt, 0).is_ok()
+                });
+                if using_10bit_p010 {
                     self.track_config.color_space = ColorSpace::Hdr10PqRec2020;
                 } else {
-                    // This encoder has no 10 bits after all: the file will hold SDR.
-                    let _ = out_mt.DeleteItem(&MF_MT_MPEG2_PROFILE);
-                    tag_colors(&out_mt, Some(false));
-                    let _ = transform.SetOutputType(output_stream_id, &out_mt, 0);
+                    negotiate_output(false, set_output).map_err(mf_err("SetOutputType(SDR)"))?;
                 }
             }
             if !using_10bit_p010 {
@@ -638,7 +672,7 @@ impl WinMfVideoEncoder {
         );
 
         Ok(ActiveMftPipeline {
-            activate: activate.clone(),
+            _shutdown: shutdown,
             transform,
             codec_api,
             event_gen,
@@ -654,18 +688,6 @@ impl WinMfVideoEncoder {
             in_flight: VecDeque::new(),
             max_in_flight: NV12_POOL_SIZE - 1,
         })
-    }
-}
-
-impl Drop for ActiveMftPipeline {
-    /// Hardware encoders keep their threads and driver memory until they are told to shut down.
-    fn drop(&mut self) {
-        unsafe {
-            if let Ok(encoder) = self.transform.cast::<IMFShutdown>() {
-                let _ = encoder.Shutdown();
-            }
-            let _ = self.activate.ShutdownObject();
-        }
     }
 }
 
@@ -747,7 +769,10 @@ impl VideoEncoder for WinMfVideoEncoder {
                     }
                     Err(_) => {
                         if std::time::Instant::now() >= wait_deadline {
-                            if pipe.pending_need_inputs > 0 && pipe.last_output_pts_us.is_none() {
+                            if pipe.pending_need_inputs > 0
+                                && pipe.last_output_pts_us.is_none()
+                                && pipe.max_in_flight < MAX_IN_FLIGHT
+                            {
                                 // This encoder returns nothing before it has more frames.
                                 pipe.max_in_flight += 4;
                                 if let Nv12InputPath::ZeroCopyGpu { converter, .. } =
@@ -842,15 +867,25 @@ impl VideoEncoder for WinMfVideoEncoder {
                         {
                             emitted.push(pkt);
                         }
-                        if unsafe {
+                        match unsafe {
                             pipe.transform
                                 .ProcessInput(pipe.input_stream_id, &sample, 0)
-                        }
-                        .is_ok()
-                        {
-                            pipe.in_flight.push_back(frame.pts_us);
-                            pipe.pending_need_inputs -= 1;
-                            self.frames_submitted += 1;
+                        } {
+                            Ok(()) => {
+                                pipe.in_flight.push_back(frame.pts_us);
+                                pipe.pending_need_inputs -= 1;
+                                self.frames_submitted += 1;
+                            }
+                            // This frame is dropped. The caller restarts an encoder that stays
+                            // stuck.
+                            Err(e) if emitted.is_empty() => {
+                                return Err(format_device_or_mf_err(
+                                    "ProcessInput(async-retry)",
+                                    e,
+                                    &gpu_frame.device,
+                                ));
+                            }
+                            Err(_) => {}
                         }
                     }
                     Err(e) => {
@@ -1396,6 +1431,27 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 
     use super::*;
+
+    #[test]
+    fn an_encoder_without_ten_bits_or_colour_tags_still_starts() {
+        // What each driver accepts, what the user wants, and what must come out.
+        let run = |accepts: fn(bool, bool) -> bool, want_10bit| {
+            let mut last = None;
+            let result = negotiate_output(want_10bit, |ten_bit, tagged| {
+                last = Some((ten_bit, tagged));
+                accepts(ten_bit, tagged).then_some(()).ok_or(())
+            });
+            (result, last)
+        };
+        assert_eq!(run(|_, _| true, true), (Ok(true), Some((true, true))));
+        assert_eq!(run(|_, _| true, false), (Ok(false), Some((false, true))));
+        assert_eq!(run(|_, tags| !tags, true), (Ok(true), Some((true, false))));
+        let eight_bit_only = |ten_bit: bool, _: bool| !ten_bit;
+        assert_eq!(run(eight_bit_only, true), (Ok(false), Some((false, true))));
+        let neither = |ten_bit: bool, tags: bool| !ten_bit && !tags;
+        assert_eq!(run(neither, true), (Ok(false), Some((false, false))));
+        assert_eq!(run(|_, _| false, true).0, Err(()));
+    }
 
     fn create_warp_bgra_texture(
         device: &ID3D11Device,

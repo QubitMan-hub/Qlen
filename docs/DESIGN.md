@@ -13,7 +13,6 @@ Qlen is a zero-copy, bloat-free screen and game recorder. Its visual language fo
   - **Recording:** `#FF3B30` (vermilion signal red)
 - **Canonical assets:**
   - `assets/icons/qlen-app.svg` (512x512 rounded-square desktop icon)
-  - `assets/icons/qlen-mark.svg` (transparent mark for docs)
   - `assets/icons/qlen-tray-idle.svg` / `qlen-tray-armed.svg` / `qlen-tray-rec.svg` (system tray icons, with `-light` versions for light taskbars)
   - `assets/icons/qlen.ico` & `assets/icons/png/` (raster exports for Windows/macOS/Linux installers)
 
@@ -32,7 +31,6 @@ All UI surfaces and native components MUST import or mirror `ui/tokens.css`. Nev
 | `--qlen-bg-active` | `#252A36` | Active tab, selected clip card |
 | `--qlen-border-subtle` | `rgba(255,255,255,0.06)` | Hairline dividers |
 | `--qlen-border-default` | `rgba(255,255,255,0.10)` | Card edges, input borders, pill borders |
-| `--qlen-rim-top` | `rgba(255,255,255,0.16)` | 1px top-edge light catch on elevated pills/icons |
 | `--qlen-text-primary` | `#F4F4F5` | Headings, active labels, timestamps |
 | `--qlen-text-secondary` | `#A1A1AA` | Metadata (resolution, FPS, duration, size) |
 | `--qlen-text-muted` | `#8C8C96` | Hotkey hints, secondary captions |

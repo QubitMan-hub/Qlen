@@ -1,9 +1,9 @@
+mod nv12;
 pub mod nvenc;
 pub mod vaapi;
 
 use crate::{
-    probe_with_single_retry, EncodeBackend, EncodeError, EncodeResult, EncoderCapability,
-    VideoEncoder, VideoEncoderConfig,
+    EncodeBackend, EncodeError, EncodeResult, EncoderCapability, VideoEncoder, VideoEncoderConfig,
 };
 
 /// Native Linux hardware video encoder backend (real VA-API Intel/AMD + real NVIDIA NVENC).
@@ -12,7 +12,9 @@ pub struct LinuxEncodeBackend;
 
 impl EncodeBackend for LinuxEncodeBackend {
     fn probe_capabilities(&self) -> EncodeResult<Vec<EncoderCapability>> {
-        probe_with_single_retry(probe_linux_hw_encoders)
+        let mut caps = nvenc::probe_nvenc_encoders();
+        caps.extend(vaapi::probe_vaapi_encoders());
+        Ok(caps)
     }
 
     fn create_encoder(&self, config: VideoEncoderConfig) -> EncodeResult<Box<dyn VideoEncoder>> {
@@ -25,23 +27,15 @@ impl EncodeBackend for LinuxEncodeBackend {
         }
 
         // 2. Otherwise use a genuinely verified VA-API render node & entrypoint.
-        let va_matches = vaapi::probe_vaapi_matches();
-        if let Some(matched) = va_matches
-            .into_iter()
-            .find(|m| m.capability.codec == config.codec)
-        {
-            let enc = vaapi::VaapiVideoEncoder::new(config, matched)?;
-            return Ok(Box::new(enc));
+        let mut error = EncodeError::NoEncoderAvailable(config.codec);
+        for matched in vaapi::probe_vaapi_matches() {
+            if matched.capability.codec == config.codec {
+                match vaapi::VaapiVideoEncoder::new(config.clone(), matched) {
+                    Ok(enc) => return Ok(Box::new(enc)),
+                    Err(err) => error = err,
+                }
+            }
         }
-
-        Err(EncodeError::NoEncoderAvailable(config.codec))
+        Err(error)
     }
-}
-
-/// Honestly queries real Linux hardware encoder capabilities via NVIDIA NVENC (`nvEncGetEncodeGUIDs`)
-/// and VA-API (`vaQueryConfigProfiles` + `vaQueryConfigEntrypoints`).
-pub fn probe_linux_hw_encoders() -> EncodeResult<Vec<EncoderCapability>> {
-    let mut caps = nvenc::probe_nvenc_encoders();
-    caps.extend(vaapi::probe_vaapi_encoders());
-    Ok(caps)
 }

@@ -10,11 +10,10 @@
   --qlen-bg-hover: #1E222B;         /* Hover state on interactive surfaces */
   --qlen-bg-active: #252A36;        /* Pressed / selected state */
 
-  /* Hairline Borders & Rim Highlights */
+  /* Hairline Borders */
   --qlen-border-subtle: rgba(255, 255, 255, 0.06);
   --qlen-border-default: rgba(255, 255, 255, 0.10);
   --qlen-border-strong: rgba(255, 255, 255, 0.18);
-  --qlen-rim-top: rgba(255, 255, 255, 0.16);
 
   /* Text / Foreground Hierarchy */
   --qlen-text-primary: #F4F4F5;     /* Crisp snow white (primary labels, headings) */

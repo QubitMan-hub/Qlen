@@ -1,17 +1,15 @@
 use std::ffi::{c_int, c_uint, c_void};
-use std::os::fd::AsRawFd;
+use std::mem::size_of;
 use std::ptr;
 
 use bytes::Bytes;
 use libloading::Library;
-use qlen_capture::linux::LinuxGpuFrame;
-use qlen_capture::{CapturedFrame, FrameSurface};
-use qlen_core::{
-    BitstreamFormat, ColorSpace, EncodedPacket, HdrMode, MediaKind, VideoCodec, VideoTrackConfig,
-};
+use qlen_capture::CapturedFrame;
+use qlen_core::{BitstreamFormat, EncodedPacket, MediaKind, VideoCodec, VideoTrackConfig};
 use tracing::debug;
 
-use super::vaapi::{bgra_to_nv12, extract_annex_b_params, mmap_dmabuf_bgra_to_nv12};
+use super::nv12::{frame_to_nv12, Nv12Target};
+use super::vaapi::extract_annex_b_params;
 use crate::{EncodeError, EncodeResult, EncoderCapability, VideoEncoder, VideoEncoderConfig};
 
 // NVIDIA NVENC SDK 11/12 stable ABI GUIDs & constants
@@ -65,7 +63,6 @@ const NV_ENC_BUFFER_FORMAT_NV12: u32 = 0x0000_0001;
 const NV_ENC_PIC_STRUCT_FRAME: u32 = 0x01;
 const NV_ENC_PIC_FLAG_FORCEIDR: u32 = 0x02;
 const NV_ENC_PIC_FLAG_OUTPUT_SPSPPS: u32 = 0x04;
-const NV_ENC_PIC_FLAG_EOS: u32 = 0x08;
 const NV_ENC_PIC_TYPE_IDR: u32 = 0x03;
 const NV_ENC_TUNING_INFO_LOW_LATENCY: u32 = 2;
 const NV_ENC_PARAMS_RC_VBR: u32 = 0x01;
@@ -101,7 +98,7 @@ struct NvEncInitializeParams {
     encode_config: *mut c_void,
     max_encode_width: u32,
     max_encode_height: u32,
-    max_me_hint_counts_per_block: [u64; 2],
+    max_me_hint_counts_per_block: [u64; 4],
     tuning_info: u32,
     buffer_format: u32,
     reserved: [u32; 287],
@@ -194,7 +191,7 @@ struct NvEncConfig {
     frame_field_mode: u32,
     mv_precision: u32,
     rc_params: NvEncRcParams,
-    encode_codec_config: [u32; 320],
+    encode_codec_config: [u64; 224],
     reserved: [u32; 278],
     reserved2: [*mut c_void; 64],
 }
@@ -223,9 +220,8 @@ struct NvEncPicParams {
     buffer_fmt: u32,
     picture_struct: u32,
     picture_type: u32,
-    // Exact 64-bit size of `NV_ENC_CODEC_PIC_PARAMS` in SDK 12.0 (1568 bytes, 8-byte aligned).
-    codec_pic_params: [u64; 196],
-    me_hint_counts_per_block: [u64; 2],
+    codec_pic_params: [u64; 194],
+    me_hint_counts_per_block: [u64; 4],
     me_external_hints: *mut c_void,
     reserved1: [u32; 6],
     reserved2: [*mut c_void; 2],
@@ -281,6 +277,22 @@ struct NvEncSequenceParamPayload {
     reserved: [u32; 250],
     reserved2: [*mut c_void; 64],
 }
+
+// Sizes from nvEncodeAPI.h of SDK 12.0. The driver writes into these, so they must be right.
+const _: () = {
+    assert!(size_of::<NvEncOpenEncodeSessionExParams>() == 1552);
+    assert!(size_of::<NvEncInitializeParams>() == 1808);
+    assert!(size_of::<NvEncCreateInputBuffer>() == 776);
+    assert!(size_of::<NvEncCreateBitstreamBuffer>() == 776);
+    assert!(size_of::<NvEncLockInputBuffer>() == 1544);
+    assert!(size_of::<NvEncRcParams>() == 128);
+    assert!(size_of::<NvEncConfig>() == 3584);
+    assert!(size_of::<NvEncPresetConfig>() == 5128);
+    assert!(size_of::<NvEncPicParams>() == 3360);
+    assert!(size_of::<NvEncLockBitstream>() == 1544);
+    assert!(size_of::<NvEncSequenceParamPayload>() == 1544);
+    assert!(size_of::<NvEncodeApiFunctionList>() == 2552);
+};
 
 type FnNvEncOpenSessionEx =
     unsafe extern "C" fn(*mut NvEncOpenEncodeSessionExParams, *mut *mut c_void) -> c_int;
@@ -360,8 +372,6 @@ type FnCuCtxCreate = unsafe extern "C" fn(*mut *mut c_void, c_uint, c_int) -> c_
 type FnCuCtxDestroy = unsafe extern "C" fn(*mut c_void) -> c_int;
 
 struct NvencRuntime {
-    _nvenc_lib: Library,
-    _cuda_lib: Library,
     cu_ctx: *mut c_void,
     cu_ctx_destroy: FnCuCtxDestroy,
     fns: NvEncodeApiFunctionList,
@@ -394,6 +404,9 @@ impl NvencRuntime {
             let create_inst: FnNvEncodeApiCreateInstance =
                 *nvenc_lib.get(b"NvEncodeAPICreateInstance\0").ok()?;
 
+            // Stays loaded, see `LibVaApi::load`.
+            std::mem::forget((cuda_lib, nvenc_lib));
+
             if cu_init(0) != 0 {
                 return None;
             }
@@ -414,8 +427,6 @@ impl NvencRuntime {
             }
 
             Some(Self {
-                _nvenc_lib: nvenc_lib,
-                _cuda_lib: cuda_lib,
                 cu_ctx,
                 cu_ctx_destroy,
                 fns,
@@ -469,24 +480,21 @@ pub fn probe_nvenc_encoders() -> Vec<EncoderCapability> {
             let mut actual: u32 = 0;
             if unsafe { get_guids(session, guids.as_mut_ptr(), count, &mut actual) } == 0 {
                 guids.truncate(actual as usize);
-                for (guid, codec, name, hdr10) in [
+                for (guid, codec, name) in [
                     (
                         NV_ENC_CODEC_H264_GUID,
                         VideoCodec::H264,
                         "NVIDIA NVENC H.264 (Linux)",
-                        false,
                     ),
                     (
                         NV_ENC_CODEC_HEVC_GUID,
                         VideoCodec::Hevc,
                         "NVIDIA NVENC HEVC (Linux)",
-                        true,
                     ),
                     (
                         NV_ENC_CODEC_AV1_GUID,
                         VideoCodec::Av1,
                         "NVIDIA NVENC AV1 (Linux)",
-                        true,
                     ),
                 ] {
                     if guids.contains(&guid) {
@@ -496,7 +504,7 @@ pub fn probe_nvenc_encoders() -> Vec<EncoderCapability> {
                             vendor: "NVIDIA".to_string(),
                             hardware_accelerated: true,
                             zero_copy_gpu: false,
-                            supports_hdr10: hdr10,
+                            supports_hdr10: false,
                             max_width: 4096,
                             max_height: 2160,
                         });
@@ -656,12 +664,6 @@ impl NvencVideoEncoder {
 
         let mut track_config = VideoTrackConfig::new_h264(width, height, fps, 1);
         track_config.codec = config.codec;
-        track_config.color_space =
-            if config.hdr_mode == HdrMode::PreserveHdr10 && config.codec != VideoCodec::H264 {
-                ColorSpace::Hdr10PqRec2020
-            } else {
-                ColorSpace::SdrRec709
-            };
 
         // Extract codec sequence headers immediately via nvEncGetSequenceParams.
         if let Some(get_seq) = rt.fns.nv_enc_get_sequence_params {
@@ -684,7 +686,7 @@ impl NvencVideoEncoder {
             vendor: "NVIDIA".to_string(),
             hardware_accelerated: true,
             zero_copy_gpu: false,
-            supports_hdr10: matches!(config.codec, VideoCodec::Hevc | VideoCodec::Av1),
+            supports_hdr10: false,
             max_width: 4096,
             max_height: 2160,
         };
@@ -765,57 +767,19 @@ impl VideoEncoder for NvencVideoEncoder {
         let pitch = lock_params.pitch.max(self.width) as usize;
         let dst_y = lock_params.buffer_data_ptr.cast::<u8>();
         let dst_uv = unsafe { dst_y.add(pitch * (self.height as usize)) };
-        let populated = match &frame.surface {
-            FrameSurface::CpuBgra8 { data, stride } => {
-                unsafe {
-                    bgra_to_nv12(
-                        data,
-                        *stride as usize,
-                        frame.width as usize,
-                        frame.height as usize,
-                        dst_y,
-                        pitch,
-                        dst_uv,
-                        pitch,
-                        self.width as usize,
-                        self.height as usize,
-                    );
-                }
-                true
-            }
-            FrameSurface::NativeGpu(any_arc) => {
-                if let Some(gpu) = any_arc.downcast_ref::<LinuxGpuFrame>() {
-                    if let Some(fd_ref) = gpu.dmabuf_fd.as_ref() {
-                        unsafe {
-                            mmap_dmabuf_bgra_to_nv12(
-                                fd_ref.as_raw_fd(),
-                                gpu.stride as usize,
-                                gpu.width as usize,
-                                gpu.height as usize,
-                                dst_y,
-                                pitch,
-                                dst_uv,
-                                pitch,
-                                self.width as usize,
-                                self.height as usize,
-                            )
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            }
+        let target = Nv12Target {
+            y: dst_y,
+            y_stride: pitch,
+            uv: dst_uv,
+            uv_stride: pitch,
+            width: self.width as usize,
+            height: self.height as usize,
         };
+        let filled = unsafe { frame_to_nv12(frame, &target) };
         unsafe {
             let _ = unlock_in(self.session, self.input_buf);
         }
-        if !populated {
-            return Err(EncodeError::EncodeFailed(
-                "NVENC could not map input frame into NV12 input buffer".into(),
-            ));
-        }
+        filled?;
 
         let mut pic: NvEncPicParams = unsafe { std::mem::zeroed() };
         pic.version = nvenc_struct_ver_ext(6);
@@ -884,54 +848,8 @@ impl VideoEncoder for NvencVideoEncoder {
     }
 
     fn flush(&mut self) -> EncodeResult<Vec<EncodedPacket>> {
-        let mut out = Vec::new();
-        if let Some(encode_pic) = self.rt.fns.nv_enc_encode_picture {
-            let mut eos: NvEncPicParams = unsafe { std::mem::zeroed() };
-            eos.version = nvenc_struct_ver_ext(6);
-            eos.encode_pic_flags = NV_ENC_PIC_FLAG_EOS;
-            let rc = unsafe { encode_pic(self.session, &mut eos) };
-            if rc == 0 {
-                if let (Some(lock_bs), Some(unlock_bs)) = (
-                    self.rt.fns.nv_enc_lock_bitstream,
-                    self.rt.fns.nv_enc_unlock_bitstream,
-                ) {
-                    let mut bs_lock: NvEncLockBitstream = unsafe { std::mem::zeroed() };
-                    bs_lock.version = nvenc_struct_ver(2);
-                    bs_lock.flags = 1; // doNotWait
-                    bs_lock.output_bitstream = self.bitstream_buf;
-                    if unsafe { lock_bs(self.session, &mut bs_lock) } == 0 {
-                        if !bs_lock.bitstream_buffer_ptr.is_null()
-                            && bs_lock.bitstream_size_in_bytes > 0
-                        {
-                            let bytes = unsafe {
-                                std::slice::from_raw_parts(
-                                    bs_lock.bitstream_buffer_ptr.cast::<u8>(),
-                                    bs_lock.bitstream_size_in_bytes as usize,
-                                )
-                            };
-                            let format = match self.track_config.codec {
-                                VideoCodec::H264 | VideoCodec::Hevc => BitstreamFormat::AnnexB,
-                                VideoCodec::Av1 => BitstreamFormat::Raw,
-                            };
-                            out.push(EncodedPacket {
-                                track_id: 0,
-                                media: MediaKind::Video,
-                                pts_us: bs_lock.output_time_stamp as i64,
-                                dts_us: bs_lock.output_time_stamp as i64,
-                                duration_us: self.default_dur_us,
-                                is_keyframe: bs_lock.picture_type == NV_ENC_PIC_TYPE_IDR,
-                                format,
-                                data: Bytes::copy_from_slice(bytes),
-                            });
-                        }
-                        unsafe {
-                            let _ = unlock_bs(self.session, self.bitstream_buf);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(out)
+        // Nothing is waiting: `encode` hands out every picture at once.
+        Ok(Vec::new())
     }
 }
 

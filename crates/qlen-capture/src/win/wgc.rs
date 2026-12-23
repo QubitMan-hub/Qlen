@@ -192,7 +192,7 @@ impl WgcCaptureStream {
             .map_err(|e| CaptureError::InitFailed(format!("CreateCaptureSession failed: {e}")))?;
 
         let _ = session.SetIsCursorCaptureEnabled(config.capture_cursor);
-        if let Err(e) = session.SetIsBorderRequired(config.draw_border) {
+        if let Err(e) = session.SetIsBorderRequired(false) {
             // Windows 10 cannot hide it. It is drawn on the screen and is not in the recording.
             warn!(error = %e, "Windows shows its yellow capture border on this version");
         }
@@ -378,8 +378,8 @@ impl CaptureStream for WgcCaptureStream {
         if src_desc.Width != dst_desc.Width || src_desc.Height != dst_desc.Height {
             self.vram_ring = allocate_vram_ring(
                 &self.shared.device,
-                src_desc.Width.max(16),
-                src_desc.Height.max(16),
+                src_desc.Width,
+                src_desc.Height,
                 self.pixel_format,
                 3,
             )?;
@@ -462,8 +462,9 @@ fn allocate_vram_ring(
         _ => DXGI_FORMAT_B8G8R8A8_UNORM,
     };
     let desc = D3D11_TEXTURE2D_DESC {
-        Width: width.max(16),
-        Height: height.max(16),
+        // Exactly as large as the picture: Windows silently skips a copy between other sizes.
+        Width: width,
+        Height: height,
         MipLevels: 1,
         ArraySize: 1,
         Format: dxgi_format,

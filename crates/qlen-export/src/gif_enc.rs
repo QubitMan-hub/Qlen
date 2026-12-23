@@ -283,6 +283,10 @@ fn lzw_encode_8bit(indices: &[u8]) -> Vec<u8> {
             }
         }
         emit(prefix, code_size, &mut out);
+        // Decoders add one more entry for the last code, which can make the end code longer.
+        if next_code == (1u16 << code_size) && code_size < 12 {
+            code_size += 1;
+        }
     }
 
     emit(EOI_CODE, code_size, &mut out);
@@ -295,6 +299,60 @@ fn lzw_encode_8bit(indices: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unpack_lzw(data: &[u8]) -> Vec<u8> {
+        let (mut bit, mut size) = (0usize, 9usize);
+        let mut dict: Vec<Vec<u8>> = Vec::new();
+        let mut prev: Option<Vec<u8>> = None;
+        let mut indices = Vec::new();
+        loop {
+            let code = (0..size).fold(0usize, |c, i| {
+                c | usize::from(data[(bit + i) / 8] >> ((bit + i) % 8) & 1) << i
+            });
+            bit += size;
+            if code == 256 {
+                dict = (0..258).map(|i| vec![i as u8]).collect();
+                (size, prev) = (9, None);
+                continue;
+            }
+            if code == 257 {
+                return indices;
+            }
+            let entry = match (&prev, dict.get(code)) {
+                (_, Some(e)) => e.clone(),
+                (Some(p), None) => [&p[..], &p[..1]].concat(),
+                (None, None) => panic!("bad LZW code"),
+            };
+            if let Some(p) = prev {
+                if dict.len() < 4096 {
+                    dict.push([&p[..], &entry[..1]].concat());
+                }
+            }
+            if dict.len() == 1 << size && size < 12 {
+                size += 1;
+            }
+            indices.extend_from_slice(&entry);
+            prev = Some(entry);
+        }
+    }
+
+    #[test]
+    fn a_picture_can_end_at_any_point_of_the_code_table() {
+        // Every pair is new, so each byte is one code and the table fills as fast as it can.
+        let mut noise = Vec::new();
+        for step in (1..=65u8).step_by(2) {
+            let mut at = 0u8;
+            for _ in 0..256 {
+                noise.push(at);
+                at = at.wrapping_add(step);
+            }
+        }
+        // Codes grow by a bit at 255, 767 and 1791. At 8445 the last byte has no spare bits.
+        for len in [1, 254, 255, 256, 767, 1791, 8444, 8445] {
+            let picture = &noise[..len];
+            assert_eq!(unpack_lzw(&lzw_encode_8bit(picture)), picture, "{len}");
+        }
+    }
 
     /// Decodes a file written by `GifEncoder` into RGB frames.
     fn decode(gif: &[u8], w: usize, h: usize) -> Vec<Vec<u8>> {
@@ -312,39 +370,7 @@ mod tests {
             }
             at += 1;
 
-            let (mut bit, mut size) = (0usize, 9usize);
-            let mut dict: Vec<Vec<u8>> = Vec::new();
-            let mut prev: Option<Vec<u8>> = None;
-            let mut indices = Vec::new();
-            loop {
-                let code = (0..size).fold(0usize, |c, i| {
-                    c | usize::from(data[(bit + i) / 8] >> ((bit + i) % 8) & 1) << i
-                });
-                bit += size;
-                if code == 256 {
-                    dict = (0..258).map(|i| vec![i as u8]).collect();
-                    (size, prev) = (9, None);
-                    continue;
-                }
-                if code == 257 {
-                    break;
-                }
-                let entry = match (&prev, dict.get(code)) {
-                    (_, Some(e)) => e.clone(),
-                    (Some(p), None) => [&p[..], &p[..1]].concat(),
-                    (None, None) => panic!("bad LZW code"),
-                };
-                if let Some(p) = prev {
-                    if dict.len() < 4096 {
-                        dict.push([&p[..], &entry[..1]].concat());
-                    }
-                }
-                if dict.len() == 1 << size && size < 12 {
-                    size += 1;
-                }
-                indices.extend_from_slice(&entry);
-                prev = Some(entry);
-            }
+            let indices = unpack_lzw(&data);
             assert_eq!(indices.len(), w * h);
             frames.push(
                 indices

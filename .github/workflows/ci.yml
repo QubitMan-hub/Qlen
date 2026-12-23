@@ -48,13 +48,12 @@ jobs:
       - name: Run workspace unit & integration tests
         run: cargo test --workspace --all-targets
 
-      - name: Run unified Qlen binary, native probe & KMS helper smoke tests
+      - name: Run the Qlen binary, its selftest and probe
         run: |
           cargo run --bin Qlen -- --smoke
           cargo run --bin Qlen -- selftest
           cargo run --bin Qlen -- probe
           cargo run --bin Qlen -- help
-          cargo run --bin qlen-kms-helper -- --probe
 
       - name: Validate macOS Qlen.app and Qlen.dmg packaging
         if: runner.os == 'macOS'
@@ -67,5 +66,5 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           chmod +x packaging/linux/build_appimage.sh
-          ./packaging/linux/build_appimage.sh target/debug/Qlen target/debug/qlen-kms-helper 0.1.0 x86_64 /tmp/qlen-ci-dist --appdir-only
+          ./packaging/linux/build_appimage.sh target/debug/Qlen 0.1.0 x86_64 /tmp/qlen-ci-dist --appdir-only
           test -x /tmp/qlen-ci-dist/Qlen.AppDir/AppRun

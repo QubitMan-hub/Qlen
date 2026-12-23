@@ -2,7 +2,7 @@
 Type=Application
 Name=Qlen
 GenericName=Screen & Game Recorder
-Comment=Ultra-lightweight zero-copy screen and game recorder with Instant Replay
+Comment=Lightweight screen and game recorder with Instant Replay
 Exec=Qlen
 Icon=com.qubitman.Qlen
 Terminal=false

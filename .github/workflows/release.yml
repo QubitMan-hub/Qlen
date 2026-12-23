@@ -154,13 +154,12 @@ jobs:
             V="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           fi
           echo "version=$V" >> "$GITHUB_OUTPUT"
-      - name: Build release Qlen & qlen-kms-helper
-        run: cargo build --release --bin Qlen --bin qlen-kms-helper
+      - name: Build release Qlen
+        run: cargo build --release --bin Qlen
       - name: Smoke test Linux binaries
         run: |
           ./target/release/Qlen --smoke
           ./target/release/Qlen selftest
-          ./target/release/qlen-kms-helper --probe
       - name: Download SHA-256 pinned appimagetool 1.9.0 & build Qlen.AppImage
         run: |
           curl --proto =https --tlsv1.2 -fsSL \
@@ -171,12 +170,11 @@ jobs:
           chmod +x packaging/linux/build_appimage.sh
           APPIMAGETOOL=/tmp/appimagetool ./packaging/linux/build_appimage.sh \
             target/release/Qlen \
-            target/release/qlen-kms-helper \
             "${{ steps.ver.outputs.version }}" \
             "${{ matrix.arch }}" \
             dist
           tar -czf "dist/Qlen-${{ steps.ver.outputs.version }}-linux-${{ matrix.arch }}.tar.gz" \
-            -C target/release Qlen qlen-kms-helper
+            -C target/release Qlen
           rm -rf dist/Qlen.AppDir
       - uses: actions/upload-artifact@v6
         with:

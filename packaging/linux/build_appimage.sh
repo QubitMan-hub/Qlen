@@ -2,14 +2,13 @@
 set -euo pipefail
 
 # Builds a clean 1-download Linux Qlen.AppImage (or validates Qlen.AppDir with --appdir-only).
-# Usage: ./packaging/linux/build_appimage.sh <Qlen-bin> <qlen-kms-helper-bin> <version> <arch> <out-dir> [--appdir-only]
+# Usage: ./packaging/linux/build_appimage.sh <Qlen-bin> <version> <arch> <out-dir> [--appdir-only]
 
 QLEN_BIN="${1:?missing Qlen binary path}"
-KMS_BIN="${2:?missing qlen-kms-helper binary path}"
-VERSION="${3:?missing version}"
-ARCH="${4:-x86_64}"
-OUT_DIR="${5:-dist}"
-MODE="${6:-appimage}"
+VERSION="${2:?missing version}"
+ARCH="${3:-x86_64}"
+OUT_DIR="${4:-dist}"
+MODE="${5:-appimage}"
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 APPDIR="$OUT_DIR/Qlen.AppDir"
@@ -28,8 +27,7 @@ mkdir -p \
   "$APPDIR/usr/share/icons/hicolor/scalable/apps"
 
 cp "$QLEN_BIN" "$APPDIR/usr/bin/Qlen"
-cp "$KMS_BIN" "$APPDIR/usr/bin/qlen-kms-helper"
-chmod +x "$APPDIR/usr/bin/Qlen" "$APPDIR/usr/bin/qlen-kms-helper"
+chmod +x "$APPDIR/usr/bin/Qlen"
 
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/usr/bin/env bash

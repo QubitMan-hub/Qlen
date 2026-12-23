@@ -144,6 +144,7 @@ pub fn execute_share(req: &ShareRequest, job: &ExportJob) -> ExportResult<ShareO
             load_or_probe_sidecar(&req.input_path)?,
         ),
     };
+    job.check_cancelled()?;
     let working_path = working_path.as_path();
     let working_bytes = std::fs::metadata(working_path)
         .map(|m| m.len())
@@ -239,7 +240,7 @@ pub fn execute_share(req: &ShareRequest, job: &ExportJob) -> ExportResult<ShareO
                 }
                 Some(settings) => {
                     let out = unique_sibling_path(parent, stem, "_discord", "mp4");
-                    let max_bytes = preset.target_max_bytes().unwrap_or(u64::MAX);
+                    let max_bytes = preset.target_max_bytes();
                     transcode_to_fit(working_path, &out, settings, max_bytes, job)?;
                     write_export_sidecar(&out, &sidecar);
                     out
@@ -339,6 +340,12 @@ pub struct TranscodeSettings {
     pub halve_fps: bool,
 }
 
+/// Bitrate that makes the whole file `ratio` of its size. The sound keeps its share.
+fn smaller_video_kbps(settings: &TranscodeSettings, ratio: f64) -> u32 {
+    let total = f64::from(settings.video_kbps + settings.audio_kbps) * ratio * 0.95;
+    (total as u32).saturating_sub(settings.audio_kbps).max(100)
+}
+
 /// Transcodes, checks the real file size, and tries again with less data when it is too big.
 fn transcode_to_fit(
     input: &Path,
@@ -348,13 +355,17 @@ fn transcode_to_fit(
     job: &ExportJob,
 ) -> ExportResult<()> {
     for attempt in 0..3 {
-        transcode(input, output, &settings, job)?;
+        if let Err(e) = transcode(input, output, &settings, job) {
+            // The result of the attempt before is still there, and too big.
+            let _ = std::fs::remove_file(output);
+            return Err(e);
+        }
         let bytes = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0);
         if bytes <= max_bytes {
             return Ok(());
         }
         let ratio = max_bytes as f64 / bytes as f64;
-        settings.video_kbps = ((f64::from(settings.video_kbps) * ratio * 0.95) as u32).max(100);
+        settings.video_kbps = smaller_video_kbps(&settings, ratio);
         // Slightly too big: a bit less bitrate is enough. Otherwise the picture is too busy.
         settings.halve_fps |= ratio < 0.85 || attempt == 1;
         if attempt == 1 {
@@ -468,7 +479,6 @@ fn transcode(
     }
 }
 
-/// Errors only, so the stderr pipe cannot fill up while the process runs.
 fn ffmpeg_command() -> Command {
     let mut cmd = Command::new("ffmpeg");
     configure_silent_command(&mut cmd);
@@ -498,6 +508,14 @@ fn run_ffmpeg(
                 }
             })
         })?;
+    // A damaged clip gives many error lines. FFmpeg would wait for ever if nobody read them.
+    let errors = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut text);
+            String::from_utf8_lossy(&text).into_owned()
+        })
+    });
     let status = loop {
         if let Err(cancelled) = job.check_cancelled() {
             let _ = child.kill();
@@ -515,10 +533,7 @@ fn run_ffmpeg(
         return Ok(());
     }
     let _ = std::fs::remove_file(output);
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
-    }
+    let stderr = errors.and_then(|t| t.join().ok()).unwrap_or_default();
     let last_line = stderr.lines().rev().find(|l| !l.trim().is_empty());
     Err(ExportError::Failed(format!(
         "ffmpeg failed: {}",
@@ -803,19 +818,17 @@ mod linux_clipboard {
 
 #[cfg(target_os = "windows")]
 mod win_clipboard {
-    use std::mem::size_of;
     use std::path::Path;
     use std::thread;
     use std::time::Duration;
 
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
-    use windows::Win32::UI::Shell::DROPFILES;
+    use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, CLIPBOARD_FORMAT};
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
 
     use crate::{ExportError, ExportResult};
@@ -862,63 +875,90 @@ mod win_clipboard {
         last_res
     }
 
-    pub fn copy_file_hdrop(path: &Path) -> ExportResult<()> {
-        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let path_str = super::normalize_windows_shell_path(&abs.to_string_lossy());
-        let mut wide: Vec<u16> = path_str.encode_utf16().collect();
-        wide.push(0); // null-terminate path
-        wide.push(0); // double-null terminate DROPFILES list
-
-        let total_bytes = size_of::<DROPFILES>() + wide.len() * 2;
+    fn put(format: CLIPBOARD_FORMAT, bytes: &[u8]) -> ExportResult<()> {
         with_open_clipboard(|| unsafe {
-            let hmem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, total_bytes)
-                .map_err(|e| ExportError::Failed(format!("GlobalAlloc(HDROP): {e}")))?;
-            let ptr = GlobalLock(hmem).cast::<u8>();
-            if ptr.is_null() {
-                return Err(ExportError::Failed("GlobalLock returned null".into()));
+            let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
+                .map_err(|e| ExportError::Failed(format!("GlobalAlloc: {e}")))?;
+            let ptr = GlobalLock(mem).cast::<u8>();
+            let mut done = Err(ExportError::Failed("GlobalLock returned null".into()));
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                let _ = GlobalUnlock(mem);
+                done = SetClipboardData(u32::from(format.0), Some(HANDLE(mem.0)))
+                    .map(|_| ())
+                    .map_err(|e| ExportError::Failed(format!("SetClipboardData: {e}")));
             }
-            let df = DROPFILES {
-                pFiles: size_of::<DROPFILES>() as u32,
-                pt: Default::default(),
-                fNC: false.into(),
-                fWide: true.into(),
-            };
-            std::ptr::write(ptr.cast::<DROPFILES>(), df);
-            std::ptr::copy_nonoverlapping(
-                wide.as_ptr().cast::<u8>(),
-                ptr.add(size_of::<DROPFILES>()),
-                wide.len() * 2,
-            );
-            let _ = GlobalUnlock(hmem);
-            SetClipboardData(u32::from(CF_HDROP.0), Some(HANDLE(hmem.0)))
-                .map_err(|e| ExportError::Failed(format!("SetClipboardData(HDROP): {e}")))?;
-            Ok(())
+            if done.is_err() {
+                // Only a successful call hands the memory over to Windows.
+                let _ = GlobalFree(Some(mem));
+            }
+            done
         })
     }
 
+    pub fn copy_file_hdrop(path: &Path) -> ExportResult<()> {
+        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let path_str = super::normalize_windows_shell_path(&abs.to_string_lossy());
+        // DROPFILES: offset of the list, x, y, non-client area, wide characters.
+        let header = [20u32, 0, 0, 0, 1];
+        let mut bytes: Vec<u8> = header.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // One path with its end, then the end of the list.
+        let list = path_str.encode_utf16().chain([0, 0]);
+        bytes.extend(list.flat_map(u16::to_le_bytes));
+        put(CF_HDROP, &bytes)
+    }
+
     pub fn copy_unicode_text(text: &str) -> ExportResult<()> {
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        wide.push(0);
-        let total_bytes = wide.len() * 2;
-        with_open_clipboard(|| unsafe {
-            let hmem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, total_bytes)
-                .map_err(|e| ExportError::Failed(format!("GlobalAlloc(TEXT): {e}")))?;
-            let ptr = GlobalLock(hmem).cast::<u8>();
-            if ptr.is_null() {
-                return Err(ExportError::Failed("GlobalLock returned null".into()));
-            }
-            std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), ptr, total_bytes);
-            let _ = GlobalUnlock(hmem);
-            SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(hmem.0)))
-                .map_err(|e| ExportError::Failed(format!("SetClipboardData(TEXT): {e}")))?;
-            Ok(())
-        })
+        let wide = text.encode_utf16().chain([0]);
+        put(
+            CF_UNICODETEXT,
+            &wide.flat_map(u16::to_le_bytes).collect::<Vec<u8>>(),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn many_error_lines_do_not_block_ffmpeg() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut noisy = Command::new("cmd");
+        noisy.args([
+            "/C",
+            "(for /L %i in (1,1,2000) do @echo bad data 1>&2) & exit 1 &",
+        ]);
+        let job = ExportJob::default();
+        let done = std::thread::scope(|s| {
+            let run = s.spawn(|| run_ffmpeg(noisy, &dir.path().join("out.mp4"), None, &job));
+            for _ in 0..200 {
+                if run.is_finished() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            job.cancel();
+            run.join().expect("thread")
+        });
+        let err = done.expect_err("exit code 1").to_string();
+        assert!(err.contains("bad data"), "{err}");
+    }
+
+    #[test]
+    fn a_second_try_counts_the_sound_that_cannot_shrink() {
+        let settings = TranscodeSettings {
+            video_kbps: 200,
+            audio_kbps: 96,
+            target_height: None,
+            vertical_9x16: false,
+            halve_fps: false,
+        };
+        let total = smaller_video_kbps(&settings, 0.9) + 96;
+        assert!((250..=266).contains(&total), "{total}");
+        assert_eq!(smaller_video_kbps(&settings, 0.1), 100);
+    }
 
     #[test]
     fn a_mix_never_holds_the_voice_chat_twice() {

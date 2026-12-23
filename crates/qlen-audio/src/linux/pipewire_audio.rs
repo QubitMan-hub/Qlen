@@ -1,5 +1,4 @@
 use std::ffi::{c_char, c_int, c_void, CString};
-use std::process::Command;
 use std::ptr;
 
 use libloading::Library;
@@ -110,7 +109,6 @@ type FnPwStreamDequeueBuffer = unsafe extern "C" fn(*mut c_void) -> *mut PwBuffe
 type FnPwStreamQueueBuffer = unsafe extern "C" fn(*mut c_void, *mut PwBuffer) -> c_int;
 
 struct PwAudioApi {
-    _lib: Library,
     pw_init: FnPwInit,
     pw_thread_loop_new: FnPwThreadLoopNew,
     pw_thread_loop_destroy: FnPwThreadLoopDestroy,
@@ -140,7 +138,7 @@ impl PwAudioApi {
                 })?
         };
         unsafe {
-            Ok(Self {
+            let api = Self {
                 pw_init: *lib.get(b"pw_init\0").map_err(sym_err)?,
                 pw_thread_loop_new: *lib.get(b"pw_thread_loop_new\0").map_err(sym_err)?,
                 pw_thread_loop_destroy: *lib.get(b"pw_thread_loop_destroy\0").map_err(sym_err)?,
@@ -158,8 +156,10 @@ impl PwAudioApi {
                     .get(b"pw_stream_dequeue_buffer\0")
                     .map_err(sym_err)?,
                 pw_stream_queue_buffer: *lib.get(b"pw_stream_queue_buffer\0").map_err(sym_err)?,
-                _lib: lib,
-            })
+            };
+            // PipeWire's own plug-ins stay behind and use it, so it is never unloaded.
+            std::mem::forget(lib);
+            Ok(api)
         }
     }
 }
@@ -353,29 +353,7 @@ fn build_audio_f32_stereo_48k_pod() -> Vec<u32> {
     pod
 }
 
-/// Resolves a PipeWire node target name for a specific application PID (for per-app audio capture).
-fn find_pipewire_app_node_for_pid(pid: u32) -> Option<String> {
-    let out = Command::new("pw-dump").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let pid_needle = format!("\"application.process.id\": {pid}");
-    let pid_needle_str = format!("\"application.process.id\": \"{pid}\"");
-    for block in text.split("\"type\": \"PipeWire:Interface:Node\"") {
-        if block.contains(&pid_needle) || block.contains(&pid_needle_str) {
-            if let Some(pos) = block.find("\"node.name\": \"") {
-                let rest = &block[pos + 14..];
-                if let Some(end) = rest.find('"') {
-                    return Some(rest[..end].to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Real Linux PipeWire audio capture stream (system sink monitor, per-app node isolation, or mic)
+/// Real Linux PipeWire audio capture stream (everything the PC plays, or a microphone)
 /// routed through `XlrAutoCenter`, `CleanMicDenoiser` (nnnoiseless), `AdaptiveMicGate`, and
 /// `BurstJitterTracker`.
 pub struct PipeWireAudioStream {
@@ -400,6 +378,12 @@ impl PipeWireAudioStream {
         mic_gate_enabled: bool,
         clean_mic_rnnoise: bool,
     ) -> AudioResult<Self> {
+        // An app only has a PipeWire node while it plays, so its track would often be missing.
+        if matches!(source, AudioSourceSpec::ProcessLoopback { .. }) {
+            return Err(AudioError::InitFailed(
+                "sound of a single app is not available on Linux".into(),
+            ));
+        }
         let api = PwAudioApi::load()?;
         unsafe {
             (api.pw_init)(ptr::null_mut(), ptr::null_mut());
@@ -453,12 +437,7 @@ impl PipeWireAudioStream {
                 set_prop("stream.capture.sink", "true");
                 set_prop("target.object", id);
             }
-            AudioSourceSpec::ProcessLoopback { pid, .. } => {
-                set_prop("stream.capture.sink", "true");
-                if let Some(node_name) = find_pipewire_app_node_for_pid(*pid) {
-                    set_prop("target.object", &node_name);
-                }
-            }
+            AudioSourceSpec::ProcessLoopback { .. } => {}
             AudioSourceSpec::DefaultMic => {}
             AudioSourceSpec::MicDevice(id) => {
                 set_prop("target.object", id);

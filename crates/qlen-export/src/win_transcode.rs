@@ -21,25 +21,25 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High, CODECAPI_AVEncCommonMeanBitRate,
-    CODECAPI_AVEncCommonRateControlMode, ICodecAPI, IMF2DBuffer, IMFDXGIBuffer,
+    CODECAPI_AVEncCommonRateControlMode, ICodecAPI, IMF2DBuffer, IMF2DBuffer2, IMFDXGIBuffer,
     IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader,
-    IMFVideoSampleAllocatorEx, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes,
-    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL, MFCreateVideoSampleAllocatorEx,
-    MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235, MFStartup, MFVideoFormat_H264,
-    MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
-    MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, MFSTARTUP_NOSOCKET,
-    MF_E_SAMPLEALLOCATOR_EMPTY, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
-    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
-    MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SA_D3D11_BINDFLAGS,
-    MF_SINK_WRITER_D3D_MANAGER, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
+    IMFVideoSampleAllocatorEx, MF2DBuffer_LockFlags_Read, MFAudioFormat_AAC, MFAudioFormat_PCM,
+    MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL,
+    MFCreateVideoSampleAllocatorEx, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
+    MFStartup, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_P010,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+    MFVideoTransferMatrix_BT709, MFSTARTUP_NOSOCKET, MF_E_SAMPLEALLOCATOR_EMPTY,
+    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SA_D3D11_BINDFLAGS, MF_SINK_WRITER_D3D_MANAGER,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
+    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
 };
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Variant::VARIANT;
 
 use crate::gif_enc::GifEncoder;
@@ -56,11 +56,9 @@ const AUDIO_RATE: u32 = 48_000;
 static MF_EXPORT_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
 fn ensure_mf_started() -> ExportResult<()> {
-    // Initialize COM MTA on every calling thread (HTTP worker threads are spawned per request).
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    // Both last until Qlen quits, for all threads: each request runs on a new one.
     let res = MF_EXPORT_INIT.get_or_init(|| unsafe {
+        let _ = CoIncrementMTAUsage();
         MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup failed: {e}"))
     });
     match res {
@@ -189,6 +187,39 @@ fn with_sample_bytes<R>(sample: &IMFSample, f: impl FnOnce(&[u8]) -> R) -> Expor
         };
         let _ = buf.Unlock();
         out.ok_or_else(|| ExportError::Failed("decoder returned an empty buffer".into()))
+    }
+}
+
+/// Runs `f` on the bytes of a decoded picture and the length of its rows in memory.
+fn with_picture_bytes<R>(
+    sample: &IMFSample,
+    row_bytes: usize,
+    f: impl FnOnce(&[u8], usize) -> R,
+) -> ExportResult<R> {
+    let picture = unsafe { sample.GetBufferByIndex(0) }.and_then(|b| b.cast::<IMF2DBuffer2>());
+    let Ok(picture) = picture else {
+        return with_sample_bytes(sample, |bytes| f(bytes, row_bytes));
+    };
+    let (mut first_row, mut start) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let (mut stride, mut len) = (0i32, 0u32);
+    unsafe {
+        picture
+            .Lock2DSize(
+                MF2DBuffer_LockFlags_Read,
+                &mut first_row,
+                &mut stride,
+                &mut start,
+                &mut len,
+            )
+            .map_err(mf("Lock(picture)"))?;
+        let out = (!start.is_null()).then(|| {
+            f(
+                std::slice::from_raw_parts(start, len as usize),
+                stride.unsigned_abs() as usize,
+            )
+        });
+        let _ = picture.Unlock2D();
+        out.ok_or_else(|| ExportError::Failed("decoder returned an empty picture".into()))
     }
 }
 
@@ -522,8 +553,8 @@ impl ClipReader {
         let (w, h) = (self.width, self.height);
         let hdr = self.hdr.as_mut();
         let row_bytes = if hdr.is_some() { w * 2 } else { w };
-        with_sample_bytes(sample, |src| {
-            let (stride, uv) = nv12_layout(src.len(), row_bytes, h)
+        with_picture_bytes(sample, row_bytes, |src, stride| {
+            let uv = uv_plane_offset(src.len(), stride, row_bytes, h)
                 .ok_or_else(|| ExportError::Failed("unknown decoded frame layout".into()))?;
             Ok(match hdr {
                 Some(hdr) => f(hdr.convert(src, w, h, stride, uv), w, w * h),
@@ -533,20 +564,13 @@ impl ClipReader {
     }
 }
 
-/// Finds the stride and the UV plane offset of a decoded NV12 or P010 frame.
+/// Where the UV plane of a decoded NV12 or P010 frame starts.
 ///
-/// Decoders pad both sides (1366x766 becomes 1376x768, 1080 rows become 1088), and the media type
-/// does not say so. The buffer is always 1.5 planes, so its length gives the real layout.
-fn nv12_layout(len: usize, row_bytes: usize, height: usize) -> Option<(usize, usize)> {
-    let plane = len * 2 / 3;
-    [2usize, 8, 16, 32, 64].iter().find_map(|&align| {
-        let rows = height.next_multiple_of(align);
-        let stride = plane / rows;
-        let fits = plane.is_multiple_of(rows)
-            && (stride == row_bytes || (stride.is_multiple_of(16) && stride > row_bytes))
-            && stride < row_bytes + 512;
-        fits.then_some((stride, plane))
-    })
+/// Decoders add rows below the picture (1080 become 1088 or 1152), and nothing says how many. The
+/// buffer is always 1.5 planes, so its length tells.
+fn uv_plane_offset(len: usize, stride: usize, row_bytes: usize, height: usize) -> Option<usize> {
+    let rows = (len * 2 / 3).checked_div(stride)?;
+    (stride >= row_bytes && rows >= height).then_some(rows * stride)
 }
 
 /// Adds the PCM of several tracks into one, aligned by time stamp.
@@ -568,23 +592,40 @@ impl AudioMixer {
     }
 
     fn add(&mut self, stream: usize, time_hns: i64, pcm: &[u8]) {
-        let at = time_hns.max(0) * i64::from(AUDIO_RATE) / HNS_PER_SEC;
+        let at = time_hns * i64::from(AUDIO_RATE) / HNS_PER_SEC;
         // Timestamps round to slightly less or more than the previous end. Keep it gapless.
         let expected = self.read_to[stream];
-        let frame = if (at - expected).abs() <= 64 {
+        let at = if (at - expected).abs() <= 64 {
             expected
         } else {
-            at.max(self.start_frame)
+            at
         };
-        let base = ((frame - self.start_frame).max(0) * 2) as usize;
-        let samples = pcm.len() / 2;
+        // Sound from before the start, or that this stream already gave, is left out.
+        let frames = pcm.as_chunks::<4>().0;
+        let skip = ((expected - at).max(0) as usize).min(frames.len());
+        let (at, frames) = (at + skip as i64, &frames[skip..]);
+        if frames.is_empty() {
+            return;
+        }
+        let base = ((at - self.start_frame).max(0) * 2) as usize;
+        let samples = frames.len() * 2;
         if self.pending.len() < base + samples {
             self.pending.resize(base + samples, 0);
         }
-        for (dst, s) in self.pending[base..].iter_mut().zip(pcm.as_chunks::<2>().0) {
+        let new = frames.as_flattened().as_chunks::<2>().0;
+        for (dst, s) in self.pending[base..].iter_mut().zip(new) {
             *dst += i32::from(i16::from_le_bytes(*s));
         }
-        self.read_to[stream] = frame + (samples / 2) as i64;
+        self.read_to[stream] = at + frames.len() as i64;
+    }
+
+    /// Goes on with silence when all sound ended before `frame`. The MP4 writer waits for sound
+    /// before it takes more video, which made such an export take minutes.
+    fn fill_to(&mut self, frame: i64) {
+        let samples = ((frame - self.start_frame).max(0) * 2) as usize;
+        if self.pending.len() < samples {
+            self.pending.resize(samples, 0);
+        }
     }
 
     /// Takes everything that all streams have already contributed to.
@@ -815,15 +856,16 @@ fn transcode_pass(
         }
         // Audio goes in step with the video. The MP4 writer would hold all video in memory
         // while it waits for the first audio sample.
-        pump_audio(&clip, &mut mixer, &sink, ts)?;
+        pump_audio(&clip, &mut mixer, &sink, ts, job)?;
         job.set_progress(ts as f64, total_hns);
     }
     if last_ts.is_none() {
         return Err(ExportError::Failed("no video frames in this clip".into()));
     }
-    pump_audio(&clip, &mut mixer, &sink, i64::MAX)?;
+    pump_audio(&clip, &mut mixer, &sink, i64::MAX, job)?;
     sink.finish()?;
     drop(clip);
+    job.check_cancelled()?;
     tmp.commit(output)
 }
 
@@ -833,6 +875,7 @@ fn pump_audio(
     mixer: &mut AudioMixer,
     sink: &Mp4Sink,
     until_hns: i64,
+    job: &ExportJob,
 ) -> ExportResult<()> {
     let Some(out) = sink.audio else {
         return Ok(());
@@ -842,11 +885,15 @@ fn pump_audio(
         .saturating_mul(48);
     for (i, &stream) in clip.audio_streams.iter().enumerate() {
         while mixer.read_to[i] < until {
+            job.check_cancelled()?;
             match clip.read(stream)? {
                 Some((ts, sample)) => with_sample_bytes(&sample, |pcm| mixer.add(i, ts, pcm))?,
                 None => mixer.read_to[i] = i64::MAX,
             }
         }
+    }
+    if until_hns < i64::MAX {
+        mixer.fill_to(until);
     }
     if let Some((frame, pcm)) = mixer.take_ready() {
         let hns = |frames: i64| frames * HNS_PER_SEC / i64::from(AUDIO_RATE);
@@ -880,9 +927,15 @@ pub fn export_gif_native(
     let mut rgb = vec![0u8; out_w * out_h * 3];
 
     let total_hns = duration_secs.min(GIF_MAX_SECS as f64) * HNS_PER_SEC as f64;
-    let mut next_ts = 0i64;
+    // Every picture stays up until the next one, whatever the frame rate of the clip.
+    let centis = |hns: i64| (hns + 50_000) / 100_000;
+    let delay = |from: i64, to: i64| (centis(to) - centis(from)).clamp(2, 6_000) as u16;
+    let (mut first_ts, mut next_ts) = (None, 0i64);
+    // When the picture in `rgb` is shown.
+    let mut shown_at: Option<i64> = None;
     while let Some((ts, sample)) = clip.read(VIDEO_STREAM)? {
         job.check_cancelled()?;
+        let ts = ts - *first_ts.get_or_insert(ts);
         if ts >= end_hns {
             break;
         }
@@ -890,14 +943,19 @@ pub fn export_gif_native(
             continue;
         }
         next_ts = next_ts.max(ts - STEP_HNS / 2) + STEP_HNS;
+        if let Some(last) = shown_at.replace(ts) {
+            enc.write_rgb_frame(&rgb, delay(last, ts)).map_err(io)?;
+        }
         clip.with_nv12(&sample, |src, stride, uv| scaler.scale(src, stride, uv))?;
         nv12_to_rgb24(&scaler.out, out_w, out_h, &mut rgb);
-        enc.write_rgb_frame(&rgb, 8).map_err(io)?;
         job.set_progress(ts as f64, total_hns);
     }
-    if enc.finish().map_err(io)? == 0 {
+    let Some(last) = shown_at else {
         return Err(ExportError::Failed("no video frames in this clip".into()));
-    }
+    };
+    let end = (total_hns as i64).max(last + STEP_HNS);
+    enc.write_rgb_frame(&rgb, delay(last, end)).map_err(io)?;
+    enc.finish().map_err(io)?;
     tmp.commit(output)
 }
 
@@ -1168,8 +1226,8 @@ mod tests {
     const RED: [u8; 3] = [63, 102, 240];
     const BLUE: [u8; 3] = [32, 240, 118];
 
-    /// One second, red on the left half and blue on the right half, with a quiet tone.
-    fn write_clip(path: &Path, w: usize, h: usize) {
+    /// 30 pictures, red on the left half and blue on the right half, with a quiet tone.
+    fn write_clip(path: &Path, w: usize, h: usize, frame_hns: i64) {
         ensure_mf_started().expect("MF");
         let settings = TranscodeSettings {
             video_kbps: 4_000,
@@ -1187,17 +1245,18 @@ mod tests {
                 frame.push(if y < h { color[0] } else { color[1 + (x & 1)] });
             }
         }
+        let sound = (frame_hns * i64::from(AUDIO_RATE) + HNS_PER_SEC / 2) / HNS_PER_SEC;
         for i in 0..30i64 {
-            sink.write(sink.video, &frame, i * 333_333, 333_333)
+            sink.write(sink.video, &frame, i * frame_hns, frame_hns)
                 .expect("video");
-            let tone: Vec<u8> = (0..1600)
+            let tone: Vec<u8> = (0..sound)
                 .flat_map(|n| {
-                    let t = (i * 1600 + n) as f32 / AUDIO_RATE as f32;
+                    let t = (i * sound + n) as f32 / AUDIO_RATE as f32;
                     let s = ((t * 440.0 * std::f32::consts::TAU).sin() * 8_000.0) as i16;
                     [s.to_le_bytes(), s.to_le_bytes()].concat()
                 })
                 .collect();
-            sink.write(sink.audio.expect("audio"), &tone, i * 333_333, 333_333)
+            sink.write(sink.audio.expect("audio"), &tone, i * frame_hns, frame_hns)
                 .expect("audio");
         }
         sink.finish().expect("finish");
@@ -1208,7 +1267,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (src, dst) = (dir.path().join("in.mp4"), dir.path().join("out.mp4"));
         // Neither side is a multiple of 16, so the decoder adds padding on both.
-        write_clip(&src, 854, 360);
+        write_clip(&src, 854, 360, 333_333);
         let info = crate::trim::probe_mp4(&src).expect("probe");
         assert_eq!((info.width, info.height), (854, 360));
         let settings = TranscodeSettings {
@@ -1241,6 +1300,25 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 2);
     }
 
+    #[test]
+    fn a_gif_runs_as_long_as_its_clip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (src, dst) = (dir.path().join("in.mp4"), dir.path().join("out.gif"));
+        for frame_hns in [333_333i64, 2_000_000] {
+            write_clip(&src, 320, 180, frame_hns);
+            let secs = frame_hns as f64 * 30.0 / HNS_PER_SEC as f64;
+            export_gif_native(&src, &dst, secs, &ExportJob::default()).expect("gif");
+            let gif = std::fs::read(&dst).expect("read");
+            let shown_cs: u32 = gif
+                .windows(13)
+                .filter(|w| w[..4] == [0x21, 0xF9, 4, 4] && w[6..] == [0, 0, 0x2C, 0, 0, 0, 0])
+                .map(|w| u32::from(u16::from_le_bytes([w[4], w[5]])))
+                .sum();
+            let want = (secs * 100.0).round() as u32;
+            assert!(shown_cs.abs_diff(want) <= 8, "{shown_cs} instead of {want}");
+        }
+    }
+
     fn check_exported_clip(dst: &Path) {
         let out = crate::trim::probe_mp4(dst).expect("probe out");
         assert_eq!(out.height, 240);
@@ -1269,6 +1347,20 @@ mod tests {
     }
 
     #[test]
+    fn the_uv_plane_is_found_for_every_padding() {
+        let layout = |w: usize, h: usize, stride: usize, rows: usize| {
+            uv_plane_offset(stride * rows * 3 / 2, stride, w, h) == Some(stride * rows)
+        };
+        assert!(layout(1920, 1080, 1920, 1080));
+        assert!(layout(1920, 1080, 1920, 1088));
+        assert!(layout(1920, 1080, 1920, 1152));
+        assert!(layout(1920 * 2, 1080, 1920 * 2, 1152), "10-bit 1080p");
+        assert!(layout(3840 * 2, 2160, 8192, 2176), "10-bit 4K");
+        assert!(!layout(1920, 1080, 1920, 1000), "too small");
+        assert_eq!(uv_plane_offset(100, 0, 10, 10), None);
+    }
+
+    #[test]
     fn mixer_adds_tracks_by_time_and_clips_instead_of_wrapping() {
         let pcm = |v: i16, frames: usize| v.to_le_bytes().repeat(frames * 2);
         let mut mixer = AudioMixer::new(2);
@@ -1284,6 +1376,18 @@ mod tests {
         mixer.read_to[0] = i64::MAX;
         let (at, out) = mixer.take_ready().expect("tail");
         assert_eq!((at, out.len()), (480, 240 * 4));
+        // The video is longer than both.
+        mixer.read_to[1] = i64::MAX;
+        mixer.fill_to(1_000);
+        assert_eq!(mixer.take_ready(), Some((720, pcm(0, 280))));
+
+        // Sound from before the start, and sound that comes twice, is not added on top.
+        let mut mixer = AudioMixer::new(1);
+        mixer.add(0, -100_000, &pcm(9, 480));
+        mixer.add(0, -50_000, &pcm(100, 480));
+        mixer.add(0, 0, &pcm(100, 480));
+        let (at, out) = mixer.take_ready().expect("mix");
+        assert_eq!((at, out), (0, pcm(100, 480)));
     }
 
     #[test]

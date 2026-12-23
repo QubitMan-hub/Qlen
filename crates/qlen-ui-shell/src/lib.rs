@@ -14,7 +14,8 @@ pub use qlen_daemon::http::assemble_embedded_html;
 use qlen_daemon::http::LoopbackHttpServer;
 use qlen_daemon::ipc::{default_ipc_discovery_path, generate_session_token, DaemonEndpointInfo};
 use qlen_daemon::runner::{
-    default_data_paths, focus_existing_ui_window, register_ui_window_hwnd, UiSingleInstanceGuard,
+    default_data_paths, focus_existing_ui_window, register_ui_window_hwnd, show_in_open_window,
+    UiSingleInstanceGuard,
 };
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
@@ -24,10 +25,12 @@ use wry::{WebContext, WebViewBuilder};
 
 /// Launches the on-demand native OS WebView window and terminates completely on close (`0 MB` UI RAM).
 pub fn run_ui_window(initial_view: &str) -> ExitCode {
-    let Some(_ui_guard) = UiSingleInstanceGuard::try_acquire() else {
+    let mut ui_guard = UiSingleInstanceGuard::try_acquire();
+    if ui_guard.is_none() {
         let _ = focus_existing_ui_window();
+        show_in_open_window(initial_view == "settings");
         return ExitCode::SUCCESS;
-    };
+    }
 
     let mut standalone_http: Option<LoopbackHttpServer> = None;
     let (http_port, token) = match discover_running_daemon_http() {
@@ -37,11 +40,10 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
             let cfg = load_or_init_config(&config_path)
                 .map(|o| o.into_config())
                 .unwrap_or_default();
-            let clips_dir = cfg.output_dir.clone().unwrap_or(default_clips);
             let tok = generate_session_token();
             match LoopbackHttpServer::start(
                 tok.clone(),
-                clips_dir,
+                default_clips,
                 config_path,
                 Arc::new(Mutex::new(cfg)),
             ) {
@@ -63,9 +65,9 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
 
     let app_url = format!("http://127.0.0.1:{http_port}/?token={token}&view={initial_view}");
 
-    // Carries whether the player wants the whole screen.
-    let event_loop = EventLoopBuilder::<bool>::with_user_event().build();
-    let fullscreen = event_loop.create_proxy();
+    // Carries what the page asks of its window.
+    let event_loop = EventLoopBuilder::<String>::with_user_event().build();
+    let page = event_loop.create_proxy();
     let mut wb = WindowBuilder::new()
         .with_title("Qlen")
         .with_inner_size(LogicalSize::new(1180.0, 760.0))
@@ -109,7 +111,7 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
         .with_devtools(cfg!(debug_assertions))
         .with_drag_drop_handler(|_| true) // Prevent accidental file-drop navigation hijack.
         .with_ipc_handler(move |message| {
-            let _ = fullscreen.send_event(message.body() == "fullscreen");
+            let _ = page.send_event(message.into_body());
         })
         .with_url(&app_url);
     #[cfg(not(target_os = "linux"))]
@@ -128,11 +130,14 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
     let _webview = match webview_res {
         Ok(wv) => wv,
         Err(err) => {
+            let needs = if cfg!(target_os = "windows") {
+                "the Microsoft Edge WebView2 Runtime"
+            } else {
+                "WebKit (package libwebkit2gtk-4.1)"
+            };
             show_fatal_error(
-                "Microsoft Edge WebView2 Runtime Required",
-                &format!(
-                    "Qlen could not initialize the system WebView ({err}).\n\nOn Windows, please install the Microsoft Edge WebView2 Evergreen Runtime from Microsoft and relaunch Qlen."
-                ),
+                "Qlen cannot open its window",
+                &format!("{err}\n\nQlen needs {needs}. Install it and start Qlen again."),
             );
             return ExitCode::FAILURE;
         }
@@ -142,9 +147,14 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
-        // On its own, a WebView only fills its window. macOS does this part itself.
-        if let (Event::UserEvent(on), false) = (&event, cfg!(target_os = "macos")) {
-            window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+        if let Event::UserEvent(message) = &event {
+            if message == "focus" {
+                window.set_focus();
+            } else if !cfg!(target_os = "macos") {
+                // On its own, a WebView only fills its window. macOS does this part itself.
+                let on = message == "fullscreen";
+                window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+            }
         }
         if let Event::WindowEvent {
             event: WindowEvent::CloseRequested,
@@ -156,6 +166,10 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
             }
             // Terminate UI process completely on close -> 0 MB UI RAM when closed!
             *control_flow = ControlFlow::Exit;
+        }
+        // The event loop ends the process itself, so nothing after this would run.
+        if let Event::LoopDestroyed = event {
+            ui_guard.take();
         }
     });
 }
