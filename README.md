@@ -4,8 +4,8 @@
 
 <p align="center">
   <a href="https://github.com/QubitMan-hub/Qlen/releases/latest/download/Qlen.exe"><img src="assets/brand/download.svg" alt="Download Qlen for Windows 10/11" height="72"></a><br>
-  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/Qlen/releases/latest">v0.2.3</a></b> &middot; Windows 10/11 (x64) &middot; ~3.9 MB single .exe &middot; <a href="https://github.com/QubitMan-hub/Qlen/releases">macOS (.dmg) &amp; Linux (.AppImage) previews</a></sub><br>
-  <sub><a href="https://github.com/QubitMan-hub/Qlen/actions/workflows/ci.yml">3-OS CI Passing</a> &middot; <a href="LICENSE">GPL-3.0</a> &middot; Dropping a &#9733; Star on the repo helps a ton!</sub>
+  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/Qlen/releases/latest">v0.2.4</a></b> &middot; Windows 10/11 (x64) &middot; ~3.9 MB single .exe &middot; <a href="https://github.com/QubitMan-hub/Qlen/releases">macOS (.dmg) &amp; Linux (.AppImage) previews</a></sub><br>
+  <sub><a href="https://github.com/QubitMan-hub/Qlen/actions/workflows/ci.yml">CI on Windows, macOS and Linux</a> &middot; <a href="LICENSE">GPL-3.0</a> &middot; Dropping a &#9733; Star on the repo helps a ton!</sub>
 </p>
 
 Got tired of screen recorders turning my PC into a space heater, chewing through my SSD, or forcing an account login just to save a 30-second clip, so I built **Qlen**. With Instant Replay off it sits in your tray at **0% CPU** and **~3 MB private RAM**. With replay armed it uses about **3% CPU** (4 to 5% while a real game runs), writes nothing to your SSD, and **Alt+F10** pulls the last 2 minutes straight out of RAM.
