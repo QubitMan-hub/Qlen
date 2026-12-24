@@ -1980,7 +1980,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-app"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "qlen-core",
  "qlen-daemon",
@@ -1991,7 +1991,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-audio"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "bytes",
  "libloading",
@@ -2008,7 +2008,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-capture"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cc",
  "libc",
@@ -2027,7 +2027,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-core"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "bytes",
  "serde",
@@ -2039,7 +2039,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-daemon"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "bytes",
  "cc",
@@ -2061,7 +2061,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-encode"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "bytes",
  "libloading",
@@ -2076,7 +2076,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-export"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "bytes",
  "cc",
@@ -2090,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-hotkey"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "libc",
  "parking_lot",
@@ -2104,7 +2104,7 @@ dependencies = [
 
 [[package]]
 name = "qlen-ui-shell"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "parking_lot",
  "qlen-core",
