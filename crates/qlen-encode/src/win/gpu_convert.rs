@@ -1215,7 +1215,6 @@ mod tests {
 
     #[test]
     fn gpu_converter_writes_the_colours_the_file_declares() {
-        // CI machines have no GPU with a video processor.
         let Some((dev, ctx)) = device(D3D_DRIVER_TYPE_HARDWARE) else {
             return;
         };
@@ -1272,13 +1271,15 @@ mod tests {
             assert!((v as f32 - want).abs() <= 1.0, "got {v}, want {want}");
         }
 
-        // The same picture from the driver's video processor.
-        conv.shaders = None;
-        let nv12 = conv
-            .convert_to_nv12(&red, ColorSpace::SdrRec709, HdrMode::ToneMapSdr, |_| false)
-            .expect("convert");
-        let (bytes, pitch) = read(conv.texture(nv12));
-        assert_near(yuv(&bytes, pitch, 256, 256, 128), RED_709, 3);
+        // The same picture from the driver's video processor. CI machines have none.
+        if dev.cast::<ID3D11VideoDevice>().is_ok() {
+            conv.shaders = None;
+            let nv12 = conv
+                .convert_to_nv12(&red, ColorSpace::SdrRec709, HdrMode::ToneMapSdr, |_| false)
+                .expect("convert");
+            let (bytes, pitch) = read(conv.texture(nv12));
+            assert_near(yuv(&bytes, pitch, 256, 256, 128), RED_709, 3);
+        }
 
         // A picture the encoder still reads is never drawn over.
         let next = conv

@@ -156,14 +156,15 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
                 window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
             }
         }
-        // On its own, the page of a minimized window goes on as if it were on screen.
-        #[cfg(target_os = "windows")]
         if let Event::WindowEvent {
             event: WindowEvent::Resized(_),
             ..
         } = &event
         {
-            let _ = webview.set_visible(!window.is_minimized());
+            // On its own, the page of a minimized window goes on as if it were on screen.
+            if cfg!(target_os = "windows") {
+                let _ = webview.set_visible(!window.is_minimized());
+            }
         }
         if let Event::WindowEvent {
             event: WindowEvent::CloseRequested,
