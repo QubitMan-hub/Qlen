@@ -117,6 +117,8 @@ pub struct LiveCaptureEngine {
     /// Held for a whole start or stop, so two callers can never start two workers.
     lifecycle: Mutex<()>,
     shutting_down: AtomicBool,
+    /// Whether Instant Replay is on. The user can switch it in the middle of a recording.
+    replay_on: Arc<AtomicBool>,
     state_listener: Mutex<Option<StateListener>>,
 }
 
@@ -227,7 +229,10 @@ impl LiveCaptureEngine {
         out_path: PathBuf,
     ) -> Result<SavedMediaInfo, String> {
         if self.running_fingerprint().is_none() {
-            return Err(REPLAY_OFF.to_string());
+            // With replay on, the reason is why the capture ended.
+            let reason = self.status.lock().last_error.clone();
+            let reason = reason.filter(|_| self.replay_on.load(Ordering::Relaxed));
+            return Err(reason.unwrap_or_else(|| REPLAY_OFF.to_string()));
         }
         let res = self.ask(10, |reply| EngineCommand::SaveReplay {
             duration_secs,
@@ -261,6 +266,8 @@ impl LiveCaptureEngine {
     /// Hot-reloads configuration immediately without restarting the daemon.
     pub fn apply_config(&self, config: &AppConfig) {
         let _lifecycle = self.lifecycle.lock();
+        self.replay_on
+            .store(config.instant_replay_enabled, Ordering::Relaxed);
         if self.status.lock().state == RecorderState::Recording {
             // Never interrupt an in-flight recording. The caller applies the config again when it
             // stops. Live HUD/tray state (e.g. `show_hud_pill`) still updates now.
@@ -324,6 +331,8 @@ impl LiveCaptureEngine {
 
     /// Callers hold `lifecycle`.
     fn ensure_worker_started(&self, config: &AppConfig) -> Result<(), String> {
+        self.replay_on
+            .store(config.instant_replay_enabled, Ordering::Relaxed);
         if self.running_fingerprint().is_some() {
             return Ok(());
         }
@@ -337,6 +346,7 @@ impl LiveCaptureEngine {
         let ctx = WorkerContext {
             cfg: config.clone(),
             stop_flag: Arc::clone(&stop_flag),
+            replay_on: Arc::clone(&self.replay_on),
             status: Arc::clone(&self.status),
             state_listener: self.state_listener.lock().clone(),
             writers: Mutex::default(),
@@ -419,6 +429,7 @@ impl Drop for LiveCaptureEngine {
 struct WorkerContext {
     cfg: AppConfig,
     stop_flag: Arc<AtomicBool>,
+    replay_on: Arc<AtomicBool>,
     status: Arc<Mutex<LiveEngineStatus>>,
     state_listener: Option<StateListener>,
     /// Threads that still write a file. The worker waits for them before it ends.
@@ -554,7 +565,7 @@ fn capture_engine_worker(
         let gone = declined
             || matches!(&ctx.cfg.capture_target,
             CaptureTargetConfig::Window { title_hint } if is_window_number(title_hint));
-        if !ctx.cfg.instant_replay_enabled || (gone && state == RecorderState::Idle) {
+        if !ctx.replay_on.load(Ordering::Relaxed) || (gone && state == RecorderState::Idle) {
             return;
         }
 
@@ -784,7 +795,7 @@ struct ActiveRecordingSession {
 /// Where encoded packets go: the replay ring if Instant Replay is on, and the file while recording.
 struct PacketSink {
     ring: EncodedPacketRing,
-    keep_replay: bool,
+    replay_on: Arc<AtomicBool>,
     last_video_pts_us: i64,
     rec: Option<ActiveRecordingSession>,
     /// First write error of the current recording.
@@ -793,6 +804,10 @@ struct PacketSink {
 
 impl PacketSink {
     fn push(&mut self, packets: Vec<EncodedPacket>) {
+        let replay_on = self.replay_on.load(Ordering::Relaxed);
+        if !replay_on {
+            self.ring.clear();
+        }
         for p in packets {
             if p.media == MediaKind::Video {
                 self.last_video_pts_us = p.pts_us;
@@ -800,7 +815,7 @@ impl PacketSink {
             if let Some(rec) = self.rec.as_mut().filter(|_| self.write_error.is_none()) {
                 self.write_error = rec.file.push(p.clone()).err();
             }
-            if self.keep_replay {
+            if replay_on {
                 self.ring.push(p);
             }
         }
@@ -1312,7 +1327,7 @@ fn run_capture_session(
                 track_names.len(),
             ),
         ),
-        keep_replay: cfg.instant_replay_enabled,
+        replay_on: Arc::clone(&ctx.replay_on),
         last_video_pts_us: 0,
         rec: None,
         write_error: None,
@@ -1447,7 +1462,7 @@ fn run_capture_session(
                     out_path,
                     reply,
                 } => {
-                    if !sink.keep_replay {
+                    if !ctx.replay_on.load(Ordering::Relaxed) {
                         let _ = reply.send(Err(REPLAY_OFF.into()));
                         continue;
                     }
@@ -1668,7 +1683,7 @@ fn run_capture_session(
                 };
                 rec.file.finish(encoder.track_config(), rec.markers, reply);
                 let reason = format!("Recording stopped (disk full or I/O error): {io_err}");
-                if !cfg.instant_replay_enabled {
+                if !ctx.replay_on.load(Ordering::Relaxed) {
                     break SessionEnd::Failed(reason);
                 }
                 // Replay lives in memory, so it goes on.
@@ -2180,7 +2195,7 @@ mod tests {
             };
             let mut sink = PacketSink {
                 ring: EncodedPacketRing::new(5, 32),
-                keep_replay: true,
+                replay_on: Arc::new(AtomicBool::new(true)),
                 last_video_pts_us: 0,
                 rec: None,
                 write_error: None,
@@ -2194,14 +2209,16 @@ mod tests {
 
     #[test]
     fn a_recording_fills_the_replay_memory_only_with_instant_replay_on() {
-        let kept = |keep_replay| {
-            let mut sink = PacketSink {
-                ring: EncodedPacketRing::new(5, 32),
-                keep_replay,
-                last_video_pts_us: 0,
-                rec: None,
-                write_error: None,
-            };
+        let mut sink = PacketSink {
+            ring: EncodedPacketRing::new(5, 32),
+            replay_on: Arc::default(),
+            last_video_pts_us: 0,
+            rec: None,
+            write_error: None,
+        };
+        // Switched in the middle of the recording.
+        let mut kept = |replay_on| {
+            sink.replay_on.store(replay_on, Ordering::Relaxed);
             sink.push(vec![EncodedPacket {
                 track_id: 0,
                 media: MediaKind::Video,
@@ -2217,6 +2234,11 @@ mod tests {
         };
         assert_eq!(kept(false), 0);
         assert!(kept(true) > 0);
+        assert_eq!(
+            kept(false),
+            0,
+            "an old part must not end up in a later clip"
+        );
     }
 
     #[test]

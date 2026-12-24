@@ -203,9 +203,10 @@ impl DaemonRuntime {
                 let _ = fs::remove_file(&path);
                 continue;
             }
-            // The sidecar is written after the recording is closed.
+            // The sidecar is written after the recording is closed. Files with other names may be
+            // from other programs, and a repair cuts off what it does not know.
             let sidecar = sidecar_path_for_clip(&path);
-            if !name.ends_with(".mp4") || sidecar.exists() {
+            if !name.starts_with("Qlen_") || !name.ends_with(".mp4") || sidecar.exists() {
                 continue;
             }
             match repair_fmp4_in_place(&path) {
@@ -627,6 +628,7 @@ mod tests {
         }
         writer.flush_pending_gop(None).expect("flush");
         drop(writer);
+        fs::copy(at("Qlen_1_rec.mp4"), at("holiday.mp4")).expect("copy");
         for name in [
             "Qlen_1_clip.mp4.tmp",
             "Qlen_1_rec_discord.mp4.tmp.mp4",
@@ -645,7 +647,12 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        let kept = ["Qlen_1_rec.mp4", "Qlen_1_rec.qlen.json", "holiday.mp4.tmp"];
+        let kept = [
+            "Qlen_1_rec.mp4",
+            "Qlen_1_rec.qlen.json",
+            "holiday.mp4",
+            "holiday.mp4.tmp",
+        ];
         assert_eq!(left, kept);
         let sc = load_or_probe_sidecar(&at("Qlen_1_rec.mp4")).expect("sidecar");
         assert_eq!(sc.duration_ms, 1_000);

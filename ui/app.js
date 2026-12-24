@@ -525,7 +525,8 @@
         const url = await openStill(clip).then((still) => URL.createObjectURL(still)).catch(() => '');
         // A minimized window may not load videos. It goes on when the window is back.
         if (!url && document.hidden) break;
-        stills.set(key, url);
+        // A clip that another program holds right now is tried again with the next list.
+        if (url) stills.set(key, url);
       }
       wanted.delete(img);
       state.thumbObserver.unobserve(img);

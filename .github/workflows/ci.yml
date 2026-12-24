@@ -55,6 +55,21 @@ jobs:
           cargo run --bin Qlen -- probe
           cargo run --bin Qlen -- help
 
+      - name: Record and export on a Windows PC without a graphics card or sound
+        if: runner.os == 'Windows'
+        run: |
+          $qlen = "target\debug\Qlen.exe"
+          Start-Process $qlen --background
+          for ($i = 0; $i -lt 60 -and !(Test-Path "$env:LOCALAPPDATA\Qlen\daemon.ipc.json"); $i++) { Start-Sleep -Milliseconds 500 }
+          $clip = "$env:RUNNER_TEMP\Qlen_ci_rec.mp4"
+          & $qlen record start $clip
+          Start-Sleep 5
+          $saved = & $qlen record stop | Out-String | ConvertFrom-Json
+          $saved.data
+          if ($saved.data.duration_ms -lt 4000) { throw "The recording is too short" }
+          & $qlen export $clip --preset vertical
+          if ($LASTEXITCODE) { throw "The export failed" }
+
       - name: Validate macOS Qlen.app and Qlen.dmg packaging
         if: runner.os == 'macOS'
         run: |

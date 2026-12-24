@@ -66,6 +66,12 @@ impl EncodedPacketRing {
         self.evict_expired(latest_pts);
     }
 
+    pub fn clear(&mut self) {
+        self.packets.clear();
+        self.current_bytes = 0;
+        self.keyframe_count = 0;
+    }
+
     fn evict_expired(&mut self, latest_pts_us: i64) {
         let horizon_us = self.max_duration_us.saturating_add(5_000_000);
 
