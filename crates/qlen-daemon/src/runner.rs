@@ -5,9 +5,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-#[cfg(not(target_os = "windows"))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use qlen_core::{
@@ -742,11 +740,84 @@ pub fn desktop_shortcut_exists() -> bool {
     desktop_shortcut_path().is_some_and(|p| p.exists())
 }
 
+/// Whether to offer the Desktop shortcut: not if there is one, or if Qlen itself lies there.
+pub fn wants_desktop_shortcut() -> bool {
+    let Some(path) = desktop_shortcut_path() else {
+        return false;
+    };
+    let on_desktop = env::current_exe().is_ok_and(|exe| path.parent() == exe.parent());
+    !on_desktop && !path.exists()
+}
+
+/// People empty these folders, so a shortcut must not point there.
+#[cfg(target_os = "windows")]
+fn is_in_temporary_folder(exe: &Path) -> bool {
+    let lower = exe.to_string_lossy().to_ascii_lowercase();
+    lower.contains("\\downloads\\") || lower.contains("\\temp\\")
+}
+
+/// For a `Qlen.exe` that was opened from Downloads while Qlen is installed: replaces the installed
+/// one if this one was downloaded later, and starts it. `false` if this process has to go on.
+#[cfg(target_os = "windows")]
+pub fn hand_over_to_installed() -> bool {
+    let Ok(exe) = env::current_exe() else {
+        return false;
+    };
+    let installed = qlen_core::default_local_data_dir().join("Qlen.exe");
+    if !is_in_temporary_folder(&exe) || exe == installed || !installed.exists() {
+        return false;
+    }
+    if is_later(&exe, &installed) && !(stop_running_qlen() && replace_file(&exe, &installed)) {
+        return false;
+    }
+    Command::new(&installed).spawn().is_ok()
+}
+
+#[cfg(target_os = "windows")]
+fn is_later(new: &Path, old: &Path) -> bool {
+    let changed = |file: &Path| std::fs::metadata(file).and_then(|f| f.modified()).ok();
+    changed(new) > changed(old)
+}
+
+/// `false` if Qlen records right now.
+#[cfg(target_os = "windows")]
+fn stop_running_qlen() -> bool {
+    let discovery = default_ipc_discovery_path();
+    let status = send_ipc_command(&discovery, IpcCommand::Status);
+    if let Some(status) = status.ok().and_then(|answer| answer.data) {
+        if status["state"] == "recording" {
+            return false;
+        }
+        let _ = send_ipc_command(&discovery, IpcCommand::Shutdown);
+        wait_for_pid_exit(status["pid"].as_u64().unwrap_or(0) as u32);
+    }
+    true
+}
+
+/// The old file stays whole if this fails, for example on a full disk.
+#[cfg(target_os = "windows")]
+fn replace_file(new: &Path, old: &Path) -> bool {
+    let copy = old.with_extension("exe.new");
+    let mut replaced = false;
+    if std::fs::copy(new, &copy).is_ok() {
+        // A program that just ended, or a virus scanner, can hold the old file for a moment.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !replaced && Instant::now() < deadline {
+            replaced = std::fs::rename(&copy, old).is_ok();
+            if !replaced {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    if !replaced {
+        let _ = std::fs::remove_file(&copy);
+    }
+    replaced
+}
+
 #[cfg(target_os = "windows")]
 fn resolve_permanent_windows_exe(current_exe: &Path) -> PathBuf {
-    let lower = current_exe.to_string_lossy().to_ascii_lowercase();
-    let in_ephemeral_dir = lower.contains("\\downloads\\") || lower.contains("\\temp\\");
-    if in_ephemeral_dir {
+    if is_in_temporary_folder(current_exe) {
         let stable_dir = qlen_core::default_local_data_dir();
         if std::fs::create_dir_all(&stable_dir).is_ok() {
             let stable_exe = stable_dir.join("Qlen.exe");
@@ -1427,6 +1498,28 @@ mod shortcut_tests {
             starts,
             [" --background", " --ui", " --settings"].map(|args| format!("{exe}{args}"))
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_later_download_replaces_the_installed_qlen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let [installed, download] = ["Qlen.exe", "download.exe"].map(|n| dir.path().join(n));
+        std::fs::write(&installed, "old").expect("write");
+        std::fs::write(&download, "new").expect("write");
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        let file = std::fs::File::options().write(true).open(&download);
+        file.and_then(|f| f.set_modified(later)).expect("time");
+
+        assert!(is_later(&download, &installed));
+        assert!(replace_file(&download, &installed));
+        assert_eq!(std::fs::read(&installed).expect("read"), b"new");
+        assert!(!is_later(&download, &installed), "only once");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 2);
+        assert!(is_in_temporary_folder(Path::new(
+            r"C:\Users\a\Downloads\Qlen.exe"
+        )));
+        assert!(!is_in_temporary_folder(Path::new(r"D:\Tools\Qlen.exe")));
     }
 
     #[cfg(target_os = "windows")]

@@ -70,6 +70,11 @@ jobs:
           & $qlen export $clip --preset vertical
           if ($LASTEXITCODE) { throw "The export failed" }
 
+      - name: Set up Qlen on a Windows PC that misses WebView2
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .github/first_start.ps1 -Exe target\debug\Qlen.exe -Pictures "$env:RUNNER_TEMP\first-start"
+
       - name: Validate macOS Qlen.app and Qlen.dmg packaging
         if: runner.os == 'macOS'
         run: |

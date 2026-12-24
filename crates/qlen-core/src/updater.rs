@@ -827,11 +827,21 @@ fn https_get_bytes(url: &str) -> UpdateResult<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// Microsoft's own installer for WebView2, about 2 MB. It gets the rest from Microsoft.
+#[cfg(target_os = "windows")]
+pub fn download_webview2_setup(dest: &Path) -> UpdateResult<()> {
+    curl_to_file("https://go.microsoft.com/fwlink/p/?LinkId=2124703", dest)
+}
+
 fn https_download_to_path(url: &str, dest: &Path) -> UpdateResult<()> {
+    validate_github_https_url(url)?;
+    curl_to_file(url, dest)
+}
+
+fn curl_to_file(url: &str, dest: &Path) -> UpdateResult<()> {
     use std::io::Read;
     use std::process::Stdio;
 
-    validate_github_https_url(url)?;
     // Stream curl stdout directly into a Rust `File` (UTF-16 `CreateFileW` on Windows) instead of
     // passing `-o <dest>`, because Windows `curl.exe` uses ANSI `fopen()` and breaks on non-ASCII
     // usernames or paths.

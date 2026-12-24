@@ -32,6 +32,7 @@ fn main() -> ExitCode {
     let mut args: Vec<String> = env::args().skip(1).collect();
 
     // Handle `--wait-pid <old_pid>` passed by atomic self-update before cleaning `.old` or binding hotkeys.
+    let after_update = args.iter().any(|a| a == "--wait-pid");
     if let Some(pos) = args.iter().position(|a| a == "--wait-pid") {
         if let Some(pid_str) = args.get(pos + 1) {
             if let Ok(old_pid) = pid_str.parse::<u32>() {
@@ -53,6 +54,12 @@ fn main() -> ExitCode {
         // Default interactive launch: start single-instance daemon + open clean UI window immediately.
         None => {
             init_logging();
+            #[cfg(target_os = "windows")]
+            if !after_update && !qlen_ui_shell::setup::run() {
+                return ExitCode::SUCCESS;
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = after_update;
             run_daemon_serve(true)
         }
         // Background tray launch (Windows autostart / explicit headless daemon): zero window spawned.

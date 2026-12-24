@@ -23,6 +23,9 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::{Fullscreen, Icon, WindowBuilder};
 use wry::{WebContext, WebViewBuilder};
 
+#[cfg(target_os = "windows")]
+pub mod setup;
+
 /// Launches the on-demand native OS WebView window and terminates completely on close (`0 MB` UI RAM).
 pub fn run_ui_window(initial_view: &str) -> ExitCode {
     let mut ui_guard = UiSingleInstanceGuard::try_acquire();
@@ -130,15 +133,12 @@ pub fn run_ui_window(initial_view: &str) -> ExitCode {
     let webview = match webview_res {
         Ok(wv) => wv,
         Err(err) => {
-            let needs = if cfg!(target_os = "windows") {
-                "the Microsoft Edge WebView2 Runtime"
+            let help = if cfg!(target_os = "windows") {
+                "Qlen needs WebView2 from Microsoft. Open Qlen.exe again to install it."
             } else {
-                "WebKit (package libwebkit2gtk-4.1)"
+                "Qlen needs WebKit (package libwebkit2gtk-4.1). Install it and start Qlen again."
             };
-            show_fatal_error(
-                "Qlen cannot open its window",
-                &format!("{err}\n\nQlen needs {needs}. Install it and start Qlen again."),
-            );
+            show_fatal_error("Qlen cannot open its window", &format!("{err}\n\n{help}"));
             return ExitCode::FAILURE;
         }
     };
