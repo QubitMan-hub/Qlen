@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/QubitMan-hub/Qlen/releases/latest/download/Qlen.exe"><img src="assets/brand/download.svg" alt="Download Qlen for Windows 10/11" height="72"></a><br>
-  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/Qlen/releases/latest">v0.2.6</a></b> &middot; Windows 10/11 (x64) &middot; ~3.8 MB single .exe &middot; <a href="https://github.com/QubitMan-hub/Qlen/releases">macOS (.dmg) &amp; Linux (.AppImage) previews</a></sub><br>
+  <sub><b>Latest: <a href="https://github.com/QubitMan-hub/Qlen/releases/latest">v0.2.7</a></b> &middot; Windows 10/11 (x64) &middot; ~3.8 MB single .exe &middot; <a href="https://github.com/QubitMan-hub/Qlen/releases">macOS (.dmg) &amp; Linux (.AppImage) previews</a></sub><br>
   <sub><a href="https://github.com/QubitMan-hub/Qlen/actions/workflows/ci.yml">CI on Windows, macOS and Linux</a> &middot; <a href="LICENSE">GPL-3.0</a> &middot; Dropping a &#9733; Star on the repo helps a ton!</sub>
 </p>
 
