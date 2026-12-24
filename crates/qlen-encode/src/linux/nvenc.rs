@@ -505,8 +505,6 @@ pub fn probe_nvenc_encoders() -> Vec<EncoderCapability> {
                             hardware_accelerated: true,
                             zero_copy_gpu: false,
                             supports_hdr10: false,
-                            max_width: 4096,
-                            max_height: 2160,
                         });
                     }
                 }
@@ -687,8 +685,6 @@ impl NvencVideoEncoder {
             hardware_accelerated: true,
             zero_copy_gpu: false,
             supports_hdr10: false,
-            max_width: 4096,
-            max_height: 2160,
         };
 
         debug!(

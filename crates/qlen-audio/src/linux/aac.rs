@@ -512,7 +512,8 @@ impl LinuxAacEncoder {
                 duration_us: dur_us,
                 is_keyframe: true,
                 format: BitstreamFormat::Raw,
-                data: Bytes::from(data),
+                // The encoder's buffer is ten times larger than what is in it.
+                data: Bytes::copy_from_slice(&data),
             });
         }
         out

@@ -12,7 +12,6 @@ use qlen_core::{
 use tracing::{debug, warn};
 use windows::core::{IUnknown, Interface};
 use windows::Win32::Foundation::E_UNEXPECTED;
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
@@ -40,7 +39,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Variant::VARIANT;
 use windows_core::GUID;
 
-use super::gpu_convert::{CpuNv12Converter, GpuNv12Converter, NV12_POOL_SIZE};
+use super::gpu_convert::{CpuNv12Converter, GpuNv12Converter};
 use super::probe::{
     clamp_encoder_dimensions, codec_to_mf_subtype, detect_vendor, ensure_mf_started,
     enumerate_hw_activates, enumerate_sw_activates, friendly_name,
@@ -51,9 +50,9 @@ enum Nv12InputPath {
     ZeroCopyGpu {
         _dxgi_manager: IMFDXGIDeviceManager,
         converter: Box<GpuNv12Converter>,
-        /// The last captured picture and its converted copy. A screen that did not change needs no
+        /// The last captured picture and the index of its converted copy. A screen that did not change needs no
         /// second conversion. Holding the picture keeps its address from being given to a new one.
-        last: Option<(Arc<dyn Any + Send + Sync>, ID3D11Texture2D)>,
+        last: Option<(Arc<dyn Any + Send + Sync>, usize)>,
     },
     SoftwareStaging {
         converter: CpuNv12Converter,
@@ -79,6 +78,9 @@ impl Drop for MftShutdown {
         }
     }
 }
+
+/// Pictures that can wait in the encoder, until one proves that it needs more.
+const USUAL_IN_FLIGHT: usize = 7;
 
 /// More pictures than any encoder looks ahead. A driver that still returns nothing is stuck.
 const MAX_IN_FLIGHT: usize = 35;
@@ -111,8 +113,8 @@ struct ActiveMftPipeline {
     input_stream_id: u32,
     output_stream_id: u32,
     last_output_pts_us: Option<i64>,
-    /// Times of the frames that went in and did not come out yet.
-    in_flight: VecDeque<i64>,
+    /// Times of the frames that went in and did not come out yet, and which texture each one uses.
+    in_flight: VecDeque<(i64, usize)>,
     max_in_flight: usize,
 }
 
@@ -168,8 +170,6 @@ impl WinMfVideoEncoder {
             hardware_accelerated: hw_accel,
             zero_copy_gpu: hw_accel,
             supports_hdr10: hw_accel && matches!(config.codec, VideoCodec::Hevc | VideoCodec::Av1),
-            max_width: 4096,
-            max_height: 2160,
         };
 
         let (out_w, out_h) = clamp_encoder_dimensions(config.codec, config.width, config.height);
@@ -638,7 +638,6 @@ impl WinMfVideoEncoder {
                 (src_w, src_h),
                 (out_w, out_h),
                 using_10bit_p010,
-                NV12_POOL_SIZE,
             )?;
             Nv12InputPath::ZeroCopyGpu {
                 _dxgi_manager: dxgi_manager,
@@ -686,7 +685,7 @@ impl WinMfVideoEncoder {
             output_stream_id,
             last_output_pts_us: None,
             in_flight: VecDeque::new(),
-            max_in_flight: NV12_POOL_SIZE - 1,
+            max_in_flight: USUAL_IN_FLIGHT,
         })
     }
 }
@@ -775,14 +774,6 @@ impl VideoEncoder for WinMfVideoEncoder {
                             {
                                 // This encoder returns nothing before it has more frames.
                                 pipe.max_in_flight += 4;
-                                if let Nv12InputPath::ZeroCopyGpu { converter, .. } =
-                                    &mut pipe.input_path
-                                {
-                                    converter.replace_pool(
-                                        pipe.max_in_flight + 1,
-                                        pipe.using_10bit_p010,
-                                    )?;
-                                }
                                 break;
                             }
                             // This frame is dropped. The caller restarts an encoder that stays
@@ -808,36 +799,36 @@ impl VideoEncoder for WinMfVideoEncoder {
                 self.config.hdr_mode
             };
         let pts_hns = frame.pts_us.saturating_mul(10);
-        let sample = match &mut pipe.input_path {
+        let (sample, texture) = match &mut pipe.input_path {
             Nv12InputPath::ZeroCopyGpu {
                 converter, last, ..
             } => {
-                let nv12_tex = match last {
-                    Some((same, converted)) if Arc::ptr_eq(same, picture) => converted.clone(),
+                let texture = match last {
+                    Some((same, texture)) if Arc::ptr_eq(same, picture) => *texture,
                     _ => {
-                        let converted = converter.convert_to_nv12(
+                        let texture = converter.convert_to_nv12(
                             &gpu_frame.texture,
                             frame.color_space,
                             effective_hdr_mode,
-                            gpu_frame.crop_rect,
+                            |i| pipe.in_flight.iter().any(|&(_, used)| used == i),
                         )?;
-                        *last = Some((Arc::clone(picture), converted.clone()));
-                        converted
+                        *last = Some((Arc::clone(picture), texture));
+                        texture
                     }
                 };
-                create_dxgi_mf_sample(&nv12_tex, pts_hns, self.default_frame_duration_hns)?
+                let duration = self.default_frame_duration_hns;
+                let sample = create_dxgi_mf_sample(converter.texture(texture), pts_hns, duration)?;
+                (sample, texture)
             }
             Nv12InputPath::SoftwareStaging { converter, last } => {
                 if !last.as_ref().is_some_and(|same| Arc::ptr_eq(same, picture)) {
                     *last = None;
-                    converter.convert_to_nv12_bytes(&gpu_frame.texture, gpu_frame.crop_rect)?;
+                    converter.convert_to_nv12_bytes(&gpu_frame.texture)?;
                     *last = Some(Arc::clone(picture));
                 }
-                create_memory_mf_sample(
-                    converter.converted(),
-                    pts_hns,
-                    self.default_frame_duration_hns,
-                )?
+                let duration = self.default_frame_duration_hns;
+                let sample = create_memory_mf_sample(converter.converted(), pts_hns, duration)?;
+                (sample, 0)
             }
         };
 
@@ -856,7 +847,7 @@ impl VideoEncoder for WinMfVideoEncoder {
                 };
                 match in_res {
                     Ok(()) => {
-                        pipe.in_flight.push_back(frame.pts_us);
+                        pipe.in_flight.push_back((frame.pts_us, texture));
                         pipe.pending_need_inputs -= 1;
                         self.frames_submitted += 1;
                     }
@@ -872,7 +863,7 @@ impl VideoEncoder for WinMfVideoEncoder {
                                 .ProcessInput(pipe.input_stream_id, &sample, 0)
                         } {
                             Ok(()) => {
-                                pipe.in_flight.push_back(frame.pts_us);
+                                pipe.in_flight.push_back((frame.pts_us, texture));
                                 pipe.pending_need_inputs -= 1;
                                 self.frames_submitted += 1;
                             }
@@ -940,6 +931,7 @@ impl VideoEncoder for WinMfVideoEncoder {
             };
             match in_res {
                 Ok(()) => {
+                    pipe.in_flight.push_back((frame.pts_us, texture));
                     self.frames_submitted += 1;
                 }
                 Err(e) if e.code() == MF_E_NOTACCEPTING => {
@@ -960,6 +952,7 @@ impl VideoEncoder for WinMfVideoEncoder {
                                 )
                             })?;
                     }
+                    pipe.in_flight.push_back((frame.pts_us, texture));
                     self.frames_submitted += 1;
                 }
                 Err(e) => {
@@ -1312,7 +1305,7 @@ fn pull_mft_output(
         _ => raw_pts_us,
     };
     pipe.last_output_pts_us = Some(pts_us);
-    while pipe.in_flight.front().is_some_and(|&t| t <= pts_us) {
+    while pipe.in_flight.front().is_some_and(|&(t, _)| t <= pts_us) {
         pipe.in_flight.pop_front();
     }
 
@@ -1337,6 +1330,8 @@ fn pull_mft_output(
 }
 
 fn bitstream_contains_idr(codec: VideoCodec, data: &[u8]) -> bool {
+    // The first slice tells. It comes after a few short units, so the rest need not be read.
+    let data = &data[..data.len().min(4_096)];
     match codec {
         VideoCodec::H264 => split_annex_b_nals(data)
             .iter()
@@ -1418,7 +1413,7 @@ fn mf_err(ctx: &'static str) -> impl FnOnce(windows::core::Error) -> EncodeError
 mod tests {
     use std::sync::Arc;
 
-    use qlen_capture::win::{CropRect, WinGpuFrame};
+    use qlen_capture::win::WinGpuFrame;
     use qlen_core::{inspect_mp4, write_fast_start_mp4, PixelFormat};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -1499,9 +1494,9 @@ mod tests {
     }
 
     #[test]
-    fn software_h264_mft_fallback_encodes_warp_resize_and_crop_to_valid_mp4() {
+    fn software_h264_mft_fallback_encodes_warp_resize_to_valid_mp4() {
         // Exercises the exact VM / RX 6400 / MX-series / no-HW-encoder path end-to-end:
-        // WARP D3D11 -> CpuNv12Converter (with mid-stream resize & clamped Region crop) ->
+        // WARP D3D11 -> CpuNv12Converter (with mid-stream resize) ->
         // Windows Software H.264 MFT -> fast-start MP4 verified by inspect_mp4().
         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device: Option<ID3D11Device> = None;
@@ -1540,21 +1535,8 @@ mod tests {
 
         let mut packets = Vec::new();
         for i in 0..18u64 {
-            // Mid-stream source texture resize + out-of-bounds crop clamp check at frame 9.
-            let (src_w, src_h, crop) = if i < 9 {
-                (320, 180, None)
-            } else {
-                (
-                    400,
-                    226,
-                    Some(CropRect {
-                        x: 20,
-                        y: 10,
-                        width: 500, // intentionally exceeds src_w to verify safe clamping
-                        height: 300,
-                    }),
-                )
-            };
+            // The source changes its size at frame 9.
+            let (src_w, src_h) = if i < 9 { (320, 180) } else { (380, 216) };
             let tex = create_warp_bgra_texture(&device, src_w, src_h, (i * 11) as u8);
             let frame = CapturedFrame {
                 pts_us: (i as i64) * 33_333,
@@ -1566,7 +1548,6 @@ mod tests {
                     device: device.clone(),
                     context: context.clone(),
                     texture: tex,
-                    crop_rect: crop,
                 })),
             };
             let out = enc.encode(&frame, i == 0).expect("SW encode frame");

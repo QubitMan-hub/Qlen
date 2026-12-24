@@ -53,8 +53,7 @@ impl AudioBackend for MacAudioBackend {
         coreaudio::list_coreaudio_devices()
     }
 
-    fn bluetooth_headset_warning(&self) -> Option<String> {
-        let devs = coreaudio::list_coreaudio_devices().ok()?;
+    fn bluetooth_headset_warning(&self, devs: &[AudioDeviceInfo]) -> Option<String> {
         let def_out = devs
             .iter()
             .find(|d| !d.is_input && d.is_default && d.is_bluetooth)?;
@@ -78,7 +77,7 @@ impl AudioBackend for MacAudioBackend {
         clean_mic_rnnoise: bool,
     ) -> AudioResult<Box<dyn AudioCaptureStream>> {
         match source {
-            AudioSourceSpec::SystemLoopback | AudioSourceSpec::LoopbackDevice(_) => {
+            AudioSourceSpec::SystemLoopback => {
                 let tap = MacSckAudioTap::start(None)
                     .map_err(|e| AudioError::InitFailed(e.to_string()))?;
                 Ok(Box::new(SckAudioCaptureStream {

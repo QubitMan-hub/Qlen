@@ -25,6 +25,7 @@ static MF_AUDIO_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 fn ensure_mf_started() -> AudioResult<()> {
     let res = MF_AUDIO_INIT.get_or_init(|| unsafe {
         ensure_com_mta();
+        qlen_core::check_media_parts()?;
         MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup failed: {e}"))
     });
     match res {

@@ -9,12 +9,6 @@ pub enum CoreError {
     #[error("config serialization error: {0}")]
     Serde(#[from] serde_json::Error),
 
-    #[error("invalid state transition from {from:?} to {to:?}")]
-    InvalidStateTransition {
-        from: crate::state::RecorderState,
-        to: crate::state::RecorderState,
-    },
-
     #[error("replay buffer has no video keyframe available to save")]
     NoKeyframeInRing,
 

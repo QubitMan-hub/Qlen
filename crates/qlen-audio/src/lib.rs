@@ -67,8 +67,6 @@ pub struct AudioDeviceInfo {
 pub enum AudioSourceSpec {
     /// Default system output loopback (all desktop/game/music audio).
     SystemLoopback,
-    /// Specific playback endpoint loopback by OS device ID.
-    LoopbackDevice(String),
     /// Per-app isolated audio loopback by process ID (Win10 2004+ / macOS).
     ProcessLoopback { pid: u32, include_tree: bool },
     /// Only this app's audio (`include`), or everything except it. Found by process name, so the
@@ -84,7 +82,7 @@ pub enum AudioSourceSpec {
 impl AudioSourceSpec {
     pub fn role(&self) -> AudioTrackRole {
         match self {
-            Self::SystemLoopback | Self::LoopbackDevice(_) => AudioTrackRole::SystemMix,
+            Self::SystemLoopback => AudioTrackRole::SystemMix,
             Self::ProcessLoopback { .. } => AudioTrackRole::Game,
             #[cfg(target_os = "windows")]
             Self::AppLoopback { .. } => AudioTrackRole::Comms,
@@ -126,7 +124,8 @@ pub trait AudioEncoder: Send {
 pub trait AudioBackend: Send + Sync {
     fn name(&self) -> &'static str;
     fn list_devices(&self) -> AudioResult<Vec<AudioDeviceInfo>>;
-    fn bluetooth_headset_warning(&self) -> Option<String> {
+    /// Whether using these devices makes a Bluetooth headset sound worse.
+    fn bluetooth_headset_warning(&self, _devices: &[AudioDeviceInfo]) -> Option<String> {
         None
     }
     fn start_capture(

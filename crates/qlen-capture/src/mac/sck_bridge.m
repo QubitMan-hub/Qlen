@@ -29,14 +29,6 @@ typedef void (*QlenSckErrorCallback)(
     const char *err_utf8
 );
 
-bool qlen_sck_preflight_access(void) {
-    return CGPreflightScreenCaptureAccess();
-}
-
-bool qlen_sck_request_access(void) {
-    return CGRequestScreenCaptureAccess();
-}
-
 static void qlen_write_err(char *buf, size_t len, NSString *msg) {
     if (!buf || len == 0) return;
     const char *utf8 = msg ? [msg UTF8String] : "unknown ScreenCaptureKit error";

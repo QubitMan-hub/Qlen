@@ -41,8 +41,6 @@ extern "C" {
 }
 
 extern "C" {
-    fn qlen_sck_preflight_access() -> bool;
-    fn qlen_sck_request_access() -> bool;
     fn qlen_sck_start(
         target_kind: u32,
         display_id: u32,
@@ -68,16 +66,6 @@ extern "C" {
         err_buf_len: usize,
     ) -> *mut c_void;
     fn qlen_sck_stop(raw_handle: *mut c_void);
-}
-
-/// Checks whether macOS Screen Recording permission has already been granted.
-pub fn has_screen_capture_permission() -> bool {
-    unsafe { qlen_sck_preflight_access() }
-}
-
-/// Prompts macOS to request Screen Recording permission (returns current grant state).
-pub fn request_screen_capture_permission() -> bool {
-    unsafe { qlen_sck_request_access() }
 }
 
 /// Retained macOS `CVPixelBufferRef` (`IOSurface`-backed NV12/P010) passed zero-copy to `VideoToolbox`.

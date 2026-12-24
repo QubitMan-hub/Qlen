@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use qlen_core::cleanup_stale_old_binary;
 use qlen_daemon::runner::{run_cli_command, run_daemon_serve, wait_for_pid_exit};
 use qlen_ui_shell::{assemble_embedded_html, assert_ui_invariants, run_ui_window};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::LevelFilter;
 
 fn main() -> ExitCode {
     enable_per_monitor_v2_dpi();
@@ -158,10 +158,11 @@ fn open_rotating_log_file() -> Option<Arc<Mutex<File>>> {
 }
 
 fn init_logging() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // RUST_LOG=debug shows more.
+    let level = env::var("RUST_LOG").ok().and_then(|v| v.parse().ok());
     let log_file = open_rotating_log_file();
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_max_level(level.unwrap_or(LevelFilter::INFO))
         .with_target(false)
         .with_ansi(false)
         .compact()

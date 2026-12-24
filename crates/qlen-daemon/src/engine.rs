@@ -18,10 +18,10 @@ use qlen_capture::{
     CaptureSessionConfig, CaptureTarget, CapturedFrame, WindowInfo,
 };
 use qlen_core::{
-    shared_monotonic_us, sidecar_path_for_clip, write_fast_start_mp4_to_path,
-    ActiveSessionRegistry, AppConfig, AudioTrackConfig, CaptureModeKind, CaptureTargetConfig,
-    ClipSidecar, EncodedPacket, EncodedPacketRing, Fmp4Writer, HdrMode, MarkerKind, MediaKind,
-    MicInputMode, RecorderState, TimelineMarker, VideoCodec, VideoTrackConfig,
+    shared_monotonic_us, sidecar_path_for_clip, write_fast_start_mp4_to_path, AppConfig,
+    AudioTrackConfig, CaptureModeKind, CaptureTargetConfig, ClipSidecar, EncodedPacket,
+    EncodedPacketRing, Fmp4Writer, HdrMode, MarkerKind, MediaKind, MicInputMode, RecorderState,
+    TimelineMarker, VideoCodec, VideoTrackConfig,
 };
 use qlen_encode::{default_backend as default_encode_backend, VideoEncoderConfig};
 use qlen_export::share::{audio_tracks_in_mix, unique_sibling_path, FULL_MIX_TRACK_NAME};
@@ -100,6 +100,8 @@ struct WorkerHandle {
     config_fingerprint: String,
 }
 
+type StateListener = Arc<dyn Fn(LiveEngineStatus) + Send + Sync>;
+
 /// Manages the lifecycle of Qlen's live capture/encode/audio worker thread.
 ///
 /// - When `Idle` (neither armed nor recording), zero worker threads exist -> `0.000%` CPU.
@@ -108,30 +110,17 @@ struct WorkerHandle {
 ///   (and also into the RAM ring if replay is enabled).
 /// - When capture breaks while replay is on (driver reset, display change, window closed), the
 ///   worker waits a moment and starts again by itself.
-type StateListener = Arc<dyn Fn(LiveEngineStatus) + Send + Sync>;
-
+#[derive(Default)]
 pub struct LiveCaptureEngine {
     status: Arc<Mutex<LiveEngineStatus>>,
     worker: Mutex<Option<WorkerHandle>>,
     /// Held for a whole start or stop, so two callers can never start two workers.
     lifecycle: Mutex<()>,
     shutting_down: AtomicBool,
-    active_sessions: Arc<ActiveSessionRegistry>,
     state_listener: Mutex<Option<StateListener>>,
 }
 
 impl LiveCaptureEngine {
-    pub fn new(active_sessions: Arc<ActiveSessionRegistry>) -> Self {
-        Self {
-            status: Arc::new(Mutex::new(LiveEngineStatus::default())),
-            worker: Mutex::new(None),
-            lifecycle: Mutex::new(()),
-            shutting_down: AtomicBool::new(false),
-            active_sessions,
-            state_listener: Mutex::new(None),
-        }
-    }
-
     pub fn set_state_listener(&self, listener: Arc<dyn Fn(LiveEngineStatus) + Send + Sync>) {
         *self.state_listener.lock() = Some(listener);
     }
@@ -157,10 +146,7 @@ impl LiveCaptureEngine {
         {
             let guard = self.worker.lock();
             let Some(handle) = guard.as_ref() else {
-                return Err(
-                    "Instant Replay is not armed. Enable Instant Replay or start recording first."
-                        .to_string(),
-                );
+                return Err("Turn on Instant Replay or start a recording first".to_string());
             };
             handle
                 .tx
@@ -240,6 +226,9 @@ impl LiveCaptureEngine {
         duration_secs: Option<u32>,
         out_path: PathBuf,
     ) -> Result<SavedMediaInfo, String> {
+        if self.running_fingerprint().is_none() {
+            return Err(REPLAY_OFF.to_string());
+        }
         let res = self.ask(10, |reply| EngineCommand::SaveReplay {
             duration_secs,
             out_path,
@@ -349,7 +338,6 @@ impl LiveCaptureEngine {
             cfg: config.clone(),
             stop_flag: Arc::clone(&stop_flag),
             status: Arc::clone(&self.status),
-            active_sessions: Arc::clone(&self.active_sessions),
             state_listener: self.state_listener.lock().clone(),
             writers: Mutex::default(),
         };
@@ -361,6 +349,7 @@ impl LiveCaptureEngine {
                 for writer in ctx.writers.into_inner() {
                     let _ = writer.join();
                 }
+                release_unused_memory();
             })
             .map_err(|e| format!("failed to spawn capture engine thread: {e}"))?;
 
@@ -431,7 +420,6 @@ struct WorkerContext {
     cfg: AppConfig,
     stop_flag: Arc<AtomicBool>,
     status: Arc<Mutex<LiveEngineStatus>>,
-    active_sessions: Arc<ActiveSessionRegistry>,
     state_listener: Option<StateListener>,
     /// Threads that still write a file. The worker waits for them before it ends.
     writers: Mutex<Vec<thread::JoinHandle<()>>>,
@@ -493,11 +481,24 @@ struct StartRequest {
 
 /// Graphics drivers keep their memory after the last device is gone. Give it back once, so an idle
 /// Qlen is small again.
-fn release_unused_memory() {
+pub(crate) fn release_unused_memory() {
     #[cfg(target_os = "windows")]
     unsafe {
         use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// Restarts the timers that turn the screen off and put the PC to sleep, as a key press does. A
+/// recording must go on when nobody touches the PC. Nothing to undo when it ends.
+/// shortcut: Windows only, macOS and Linux need their own call.
+fn keep_pc_awake() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::System::Power::{
+            SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+        };
+        let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
     }
 }
 
@@ -516,7 +517,7 @@ fn capture_engine_worker(
         let end = run_capture_session(ctx, cmd_rx, &mut init_tx, &mut pending);
         let declined = matches!(end, SessionEnd::Declined(_));
         let (state, reason) = match end {
-            SessionEnd::Stopped => return release_unused_memory(),
+            SessionEnd::Stopped => return,
             SessionEnd::WaitingForWindow(reason) | SessionEnd::Declined(reason) => {
                 (RecorderState::Idle, reason)
             }
@@ -533,6 +534,7 @@ fn capture_engine_worker(
         };
         if is_news {
             warn!(reason = %reason, "Capture is not running");
+            release_unused_memory();
             ctx.update_status(|st| {
                 *st = LiveEngineStatus {
                     state,
@@ -597,6 +599,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 
 const MIN_FREE_TO_START_BYTES: u64 = 500 * 1024 * 1024;
 const MIN_FREE_WHILE_RECORDING_BYTES: u64 = 200 * 1024 * 1024;
+
+const REPLAY_OFF: &str = "Turn on Instant Replay to save clips";
 
 /// Free space for this user on the drive that holds `dir`. `None` when unknown.
 /// shortcut: Windows only, elsewhere a full disk is noticed when a write fails.
@@ -669,7 +673,6 @@ impl RecordingFile {
         mut writer: Fmp4Writer,
         path: PathBuf,
         info: SessionInfo,
-        active_sessions: Arc<ActiveSessionRegistry>,
     ) -> std::io::Result<(Self, thread::JoinHandle<()>)> {
         let (tx, rx) = mpsc::channel();
         let file = Self {
@@ -681,8 +684,8 @@ impl RecordingFile {
         let thread = thread::Builder::new()
             .name("qlen-recording".into())
             .spawn(move || {
-                let _active = path.parent().map(|dir| active_sessions.register(dir));
                 let mut failed = false;
+                let mut space_checked = Instant::now();
                 for message in rx {
                     match message {
                         FileMessage::Packet(packet) => {
@@ -692,6 +695,14 @@ impl RecordingFile {
                                 if let Err(e) = writer.push_packet(packet) {
                                     failed = true;
                                     *error.lock() = Some(e.to_string());
+                                }
+                            }
+                            if space_checked.elapsed() >= Duration::from_secs(10) {
+                                space_checked = Instant::now();
+                                let free = path.parent().and_then(free_disk_bytes);
+                                // Stop while there is still room to finish the file.
+                                if free.is_some_and(|free| free < MIN_FREE_WHILE_RECORDING_BYTES) {
+                                    *error.lock() = Some("the drive is almost full".into());
                                 }
                             }
                         }
@@ -770,9 +781,10 @@ struct ActiveRecordingSession {
     stopping: Option<(i64, SaveReply)>,
 }
 
-/// Where encoded packets go: always the replay ring, plus the file while recording.
+/// Where encoded packets go: the replay ring if Instant Replay is on, and the file while recording.
 struct PacketSink {
     ring: EncodedPacketRing,
+    keep_replay: bool,
     last_video_pts_us: i64,
     rec: Option<ActiveRecordingSession>,
     /// First write error of the current recording.
@@ -788,7 +800,9 @@ impl PacketSink {
             if let Some(rec) = self.rec.as_mut().filter(|_| self.write_error.is_none()) {
                 self.write_error = rec.file.push(p.clone()).err();
             }
-            self.ring.push(p);
+            if self.keep_replay {
+                self.ring.push(p);
+            }
         }
     }
 }
@@ -1106,7 +1120,8 @@ fn mic_source(mode: &MicInputMode, aud_backend: &dyn AudioBackend) -> Option<Aud
         MicInputMode::None => None,
         MicInputMode::Specific(id) => Some(AudioSourceSpec::MicDevice(id.clone())),
         MicInputMode::AutoSafe => {
-            if aud_backend.bluetooth_headset_warning().is_some() {
+            let devices = aud_backend.list_devices().unwrap_or_default();
+            if aud_backend.bluetooth_headset_warning(&devices).is_some() {
                 warn!("Skipping default Bluetooth mic under AutoSafe to preserve Hi-Fi A2DP audio");
                 return None;
             }
@@ -1297,6 +1312,7 @@ fn run_capture_session(
                 track_names.len(),
             ),
         ),
+        keep_replay: cfg.instant_replay_enabled,
         last_video_pts_us: 0,
         rec: None,
         write_error: None,
@@ -1384,7 +1400,6 @@ fn run_capture_session(
                                 writer,
                                 out_path.clone(),
                                 session_info.clone(),
-                                Arc::clone(&ctx.active_sessions),
                             ) {
                                 Ok((file, writer)) => {
                                     ctx.add_writer(writer);
@@ -1432,6 +1447,10 @@ fn run_capture_session(
                     out_path,
                     reply,
                 } => {
+                    if !sink.keep_replay {
+                        let _ = reply.send(Err(REPLAY_OFF.into()));
+                        continue;
+                    }
                     let snap = match sink.ring.snapshot_replay(duration_secs) {
                         Ok(s) => s,
                         Err(e) => {
@@ -1684,16 +1703,12 @@ fn run_capture_session(
         }
         if hud_tick {
             ctx.notify();
-            // Stop while there is still room to finish the file.
-            if let Some(rec) = sink.rec.as_ref().filter(|r| r.last_hud_tick_sec % 10 == 0) {
-                if rec
-                    .path
-                    .parent()
-                    .and_then(free_disk_bytes)
-                    .is_some_and(|free| free < MIN_FREE_WHILE_RECORDING_BYTES)
-                {
-                    sink.write_error = Some("the drive is almost full".into());
-                }
+            if sink
+                .rec
+                .as_ref()
+                .is_some_and(|r| r.last_hud_tick_sec % 10 == 0)
+            {
+                keep_pc_awake();
             }
         }
     };
@@ -2045,7 +2060,7 @@ mod tests {
 
     #[test]
     fn a_missing_window_never_records_the_screen_and_replay_keeps_waiting() {
-        let engine = LiveCaptureEngine::new(Arc::new(ActiveSessionRegistry::new()));
+        let engine = LiveCaptureEngine::default();
         let cfg = config_waiting_for_a_window();
         assert!(engine.arm_replay(&cfg).is_err());
         let st = engine.status();
@@ -2074,7 +2089,7 @@ mod tests {
 
     #[test]
     fn starting_twice_at_once_leaves_no_second_worker_behind() {
-        let engine = LiveCaptureEngine::new(Arc::new(ActiveSessionRegistry::new()));
+        let engine = LiveCaptureEngine::default();
         let cfg = config_waiting_for_a_window();
         thread::scope(|s| {
             for _ in 0..4 {
@@ -2165,6 +2180,7 @@ mod tests {
             };
             let mut sink = PacketSink {
                 ring: EncodedPacketRing::new(5, 32),
+                keep_replay: true,
                 last_video_pts_us: 0,
                 rec: None,
                 write_error: None,
@@ -2174,6 +2190,33 @@ mod tests {
         };
         assert_eq!(doubled(false), [false, false, false]);
         assert_eq!(doubled(true), [false, true, false]);
+    }
+
+    #[test]
+    fn a_recording_fills_the_replay_memory_only_with_instant_replay_on() {
+        let kept = |keep_replay| {
+            let mut sink = PacketSink {
+                ring: EncodedPacketRing::new(5, 32),
+                keep_replay,
+                last_video_pts_us: 0,
+                rec: None,
+                write_error: None,
+            };
+            sink.push(vec![EncodedPacket {
+                track_id: 0,
+                media: MediaKind::Video,
+                pts_us: 7,
+                dts_us: 7,
+                duration_us: 16_666,
+                is_keyframe: true,
+                data: vec![0; 100].into(),
+                format: qlen_core::BitstreamFormat::AnnexB,
+            }]);
+            assert_eq!(sink.last_video_pts_us, 7);
+            sink.ring.stats().byte_len
+        };
+        assert_eq!(kept(false), 0);
+        assert!(kept(true) > 0);
     }
 
     #[test]
@@ -2202,16 +2245,13 @@ mod tests {
         vcfg.sps = vec![vec![0x67, 0x64, 0x00, 0x29, 0xAC]];
         vcfg.pps = vec![vec![0x68, 0xEE, 0x3C, 0xB0]];
         let writer = Fmp4Writer::create_with_audio(&path, vcfg.clone(), Vec::new()).expect("file");
-        let registry = Arc::new(ActiveSessionRegistry::new());
         let info = SessionInfo {
             fps: 60,
             track_names: Vec::new(),
             capture_mode: CaptureModeKind::Display,
             target_title: None,
         };
-        let (file, thread) =
-            RecordingFile::spawn(writer, path.clone(), info, Arc::clone(&registry))
-                .expect("thread");
+        let (file, thread) = RecordingFile::spawn(writer, path.clone(), info).expect("thread");
         for i in 0..60 {
             let pts_us = frame_pts_us(i, 60);
             let nal = if i % 30 == 0 { 0x65 } else { 0x41 };

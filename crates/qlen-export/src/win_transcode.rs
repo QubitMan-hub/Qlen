@@ -59,6 +59,7 @@ fn ensure_mf_started() -> ExportResult<()> {
     // Both last until Qlen quits, for all threads: each request runs on a new one.
     let res = MF_EXPORT_INIT.get_or_init(|| unsafe {
         let _ = CoIncrementMTAUsage();
+        qlen_core::check_media_parts()?;
         MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup failed: {e}"))
     });
     match res {

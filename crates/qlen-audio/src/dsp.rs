@@ -294,10 +294,6 @@ impl XlrAutoCenter {
         }
     }
 
-    pub fn locked_channel(&self) -> Option<usize> {
-        self.locked_channel
-    }
-
     pub fn process_in_place(&mut self, stereo: &mut [f32]) {
         if !self.enabled || stereo.len() < 4 {
             return;
@@ -510,10 +506,6 @@ impl AdaptiveMicGate {
         self.gain
     }
 
-    pub fn floor_rms(&self) -> f32 {
-        self.floor_rms
-    }
-
     pub fn process_in_place(&mut self, stereo: &mut [f32]) {
         if !self.enabled || stereo.is_empty() {
             return;
@@ -591,9 +583,8 @@ impl AdaptiveMicGate {
 /// Strictly bypasses audio bit-for-bit untouched when disabled so studio mics never degrade.
 /// Operates on 48 kHz mono/stereo frames in 480-sample (10 ms) blocks with <1% CPU.
 pub struct CleanMicDenoiser {
-    enabled: bool,
-    left: Box<DenoiseState<'static>>,
-    right: Box<DenoiseState<'static>>,
+    /// Left and right. `None` when off.
+    channels: Option<[Box<DenoiseState<'static>>; 2]>,
     in_l: VecDeque<f32>,
     in_r: VecDeque<f32>,
     out_l: VecDeque<f32>,
@@ -603,13 +594,11 @@ pub struct CleanMicDenoiser {
 impl CleanMicDenoiser {
     pub fn new(enabled: bool) -> Self {
         Self {
-            enabled,
-            left: DenoiseState::new(),
-            right: DenoiseState::new(),
-            in_l: VecDeque::with_capacity(960),
-            in_r: VecDeque::with_capacity(960),
-            out_l: VecDeque::with_capacity(960),
-            out_r: VecDeque::with_capacity(960),
+            channels: enabled.then(|| [DenoiseState::new(), DenoiseState::new()]),
+            in_l: VecDeque::new(),
+            in_r: VecDeque::new(),
+            out_l: VecDeque::new(),
+            out_r: VecDeque::new(),
         }
     }
 
@@ -620,9 +609,9 @@ impl CleanMicDenoiser {
     /// so arbitrary non-480-multiple packet sizes (e.g. 441, 512, 960, 1024) never suffer zero-sample
     /// dropout clicks.
     pub fn process_in_place(&mut self, stereo: &mut [f32]) {
-        if !self.enabled || stereo.is_empty() {
+        let Some([left, right]) = self.channels.as_mut().filter(|_| !stereo.is_empty()) else {
             return;
-        }
+        };
 
         const FRAME: usize = DenoiseState::FRAME_SIZE; // 480 samples @ 48 kHz (10 ms)
         const SCALE: f32 = 32767.0;
@@ -649,8 +638,8 @@ impl CleanMicDenoiser {
                 in_buf_l[i] = self.in_l.pop_front().unwrap_or(0.0);
                 in_buf_r[i] = self.in_r.pop_front().unwrap_or(0.0);
             }
-            let _ = self.left.process_frame(&mut out_buf_l, &in_buf_l);
-            let _ = self.right.process_frame(&mut out_buf_r, &in_buf_r);
+            let _ = left.process_frame(&mut out_buf_l, &in_buf_l);
+            let _ = right.process_frame(&mut out_buf_r, &in_buf_r);
             for i in 0..FRAME {
                 self.out_l
                     .push_back((out_buf_l[i] * INV_SCALE).clamp(-1.0, 1.0));

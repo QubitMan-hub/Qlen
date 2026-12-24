@@ -1,13 +1,25 @@
 fn main() {
-    println!("cargo:rerun-if-changed=../../ui/index.html");
-    println!("cargo:rerun-if-changed=../../ui/tokens.css");
-    println!("cargo:rerun-if-changed=../../ui/app.css");
-    println!("cargo:rerun-if-changed=../../ui/app.js");
-
     #[cfg(target_os = "windows")]
     {
         // WebView2LoaderStatic.lib references ETW symbols from advapi32 in release LTO builds.
         println!("cargo:rustc-link-lib=advapi32");
+
+        // Loaded on first use. An idle Qlen does not need them, and Windows N has no mf*.dll, which
+        // must not stop Qlen from starting (see `check_media_parts`).
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-arg-bins=delayimp.lib");
+            for dll in [
+                "mfplat.dll",
+                "mfreadwrite.dll",
+                "d3d11.dll",
+                "dxgi.dll",
+                "d3dcompiler_47.dll",
+                "mmdevapi.dll",
+                "propsys.dll",
+            ] {
+                println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
+            }
+        }
 
         let icon_path = "../../assets/icons/qlen.ico";
         println!("cargo:rerun-if-changed={icon_path}");

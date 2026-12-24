@@ -43,8 +43,6 @@ pub struct EncoderCapability {
     pub hardware_accelerated: bool,
     pub zero_copy_gpu: bool,
     pub supports_hdr10: bool,
-    pub max_width: u32,
-    pub max_height: u32,
 }
 
 /// Configuration for initializing a video encoder instance.
@@ -58,21 +56,6 @@ pub struct VideoEncoderConfig {
     pub bitrate_bps: u32,
     pub keyframe_interval_secs: u32,
     pub hdr_mode: HdrMode,
-}
-
-impl Default for VideoEncoderConfig {
-    fn default() -> Self {
-        Self {
-            width: 1920,
-            height: 1080,
-            fps_num: 60,
-            fps_den: 1,
-            codec: VideoCodec::H264,
-            bitrate_bps: 16_000_000,
-            keyframe_interval_secs: 2,
-            hdr_mode: HdrMode::ToneMapSdr,
-        }
-    }
 }
 
 /// Active video encoder session receiving zero-copy GPU frames and emitting keyframe-tagged packets.
@@ -92,27 +75,6 @@ pub trait VideoEncoder: Send {
 pub trait EncodeBackend: Send + Sync {
     fn probe_capabilities(&self) -> EncodeResult<Vec<EncoderCapability>>;
     fn create_encoder(&self, config: VideoEncoderConfig) -> EncodeResult<Box<dyn VideoEncoder>>;
-}
-
-/// Runs a zero-copy GPU probe with one automatic retry so transient startup compositor/driver
-/// glitches never permanently downgrade a user to CPU encoding.
-pub fn probe_with_single_retry<F>(mut probe_fn: F) -> EncodeResult<Vec<EncoderCapability>>
-where
-    F: FnMut() -> EncodeResult<Vec<EncoderCapability>>,
-{
-    match probe_fn() {
-        Ok(caps) if caps.iter().any(|c| c.zero_copy_gpu) => Ok(caps),
-        first_attempt => {
-            tracing::warn!("Zero-copy GPU encoder probe did not find a zero-copy path on attempt 1; retrying once");
-            match probe_fn() {
-                Ok(caps) => Ok(caps),
-                Err(err) => match first_attempt {
-                    Ok(caps) => Ok(caps),
-                    Err(_) => Err(err),
-                },
-            }
-        }
-    }
 }
 
 /// Where a picture goes in the output, as x, y, width and height: centred, with its own
@@ -152,45 +114,5 @@ pub fn default_backend() -> Box<dyn EncodeBackend> {
     #[cfg(target_os = "linux")]
     {
         Box::new(linux::LinuxEncodeBackend)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn retries_once_when_first_zero_copy_probe_transiently_fails() {
-        let mut attempts = 0u32;
-        let caps = probe_with_single_retry(|| {
-            attempts += 1;
-            if attempts == 1 {
-                Ok(vec![EncoderCapability {
-                    codec: VideoCodec::H264,
-                    display_name: "CPU fallback".into(),
-                    vendor: "Software".into(),
-                    hardware_accelerated: false,
-                    zero_copy_gpu: false,
-                    supports_hdr10: false,
-                    max_width: 1920,
-                    max_height: 1080,
-                }])
-            } else {
-                Ok(vec![EncoderCapability {
-                    codec: VideoCodec::H264,
-                    display_name: "Intel QSV H.264".into(),
-                    vendor: "Intel".into(),
-                    hardware_accelerated: true,
-                    zero_copy_gpu: true,
-                    supports_hdr10: false,
-                    max_width: 4096,
-                    max_height: 2160,
-                }])
-            }
-        })
-        .expect("probe retry");
-
-        assert_eq!(attempts, 2);
-        assert!(caps.iter().any(|c| c.zero_copy_gpu));
     }
 }

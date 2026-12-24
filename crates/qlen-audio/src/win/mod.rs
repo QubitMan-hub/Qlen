@@ -20,9 +20,8 @@ impl AudioBackend for WinAudioBackend {
         devices::list_wasapi_devices()
     }
 
-    fn bluetooth_headset_warning(&self) -> Option<String> {
-        let devs = devices::list_wasapi_devices().ok()?;
-        devices::detect_same_bluetooth_headset(&devs)
+    fn bluetooth_headset_warning(&self, devices: &[AudioDeviceInfo]) -> Option<String> {
+        devices::detect_same_bluetooth_headset(devices)
     }
 
     fn start_capture(

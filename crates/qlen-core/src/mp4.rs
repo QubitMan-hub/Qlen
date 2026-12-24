@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::codec::{AudioCodec, AudioTrackConfig, ColorSpace, VideoCodec, VideoTrackConfig};
@@ -19,6 +19,13 @@ pub struct MuxReport {
     pub audio_tracks: usize,
     pub duration_ms: u64,
     pub first_video_sample_is_keyframe: bool,
+}
+
+/// Where the bytes of a packet are in the file it comes from.
+#[derive(Debug, Clone, Copy)]
+pub struct FilePart {
+    pub offset: u64,
+    pub len: u32,
 }
 
 /// Summary parsed back from an MP4 file by `inspect_mp4` for automated verification.
@@ -83,7 +90,7 @@ pub fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
 
 /// The parts of one MP4 video sample, without copying them. Access unit delimiters are left out, and
 /// parameter sets fill the lists that are still empty.
-fn video_sample_nals<'a>(
+pub(crate) fn video_sample_nals<'a>(
     packet: &'a EncodedPacket,
     codec: VideoCodec,
     sps_out: &mut Vec<Vec<u8>>,
@@ -125,30 +132,62 @@ fn video_sample_nals<'a>(
 }
 
 /// Borrowed from the packets, so saving a clip does not need its size in memory a second time.
-enum SampleData<'a> {
+pub(crate) enum SampleData<'a> {
     /// Written as it is.
     Ready(&'a [u8]),
     /// Each unit is written behind its 4-byte length.
     Nals(Vec<&'a [u8]>),
+    /// Copied from another file, so a long trim does not need its size in memory.
+    InFile(&'a SourceFile<'a>, FilePart),
 }
 
 impl SampleData<'_> {
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Self::Ready(data) => data.len(),
             Self::Nals(nals) => nals.iter().map(|nal| 4 + nal.len()).sum(),
+            Self::InFile(_, part) => part.len as usize,
         }
     }
+}
 
-    fn write_to(&self, writer: &mut impl Write) -> std::io::Result<()> {
-        match self {
-            Self::Ready(data) => writer.write_all(data),
-            Self::Nals(nals) => nals.iter().try_for_each(|nal| {
-                writer.write_all(&u32::try_from(nal.len()).unwrap_or(u32::MAX).to_be_bytes())?;
-                writer.write_all(nal)
-            }),
+/// Writes the samples in this order. Neighbours in a source file are read together.
+pub(crate) fn write_samples<'a>(
+    samples: impl Iterator<Item = &'a SampleData<'a>>,
+    writer: &mut impl Write,
+) -> CoreResult<()> {
+    const MAX_READ: u64 = 8 * 1024 * 1024;
+    let mut samples = samples.peekable();
+    while let Some(sample) = samples.next() {
+        match sample {
+            SampleData::Ready(data) => writer.write_all(data)?,
+            SampleData::Nals(nals) => {
+                for nal in nals {
+                    writer
+                        .write_all(&u32::try_from(nal.len()).unwrap_or(u32::MAX).to_be_bytes())?;
+                    writer.write_all(nal)?;
+                }
+            }
+            SampleData::InFile(source, part) => {
+                let mut len = u64::from(part.len);
+                while let Some(SampleData::InFile(_, next)) = samples.next_if(|next| {
+                    let touches = |p: &FilePart| p.offset == part.offset + len;
+                    len < MAX_READ && matches!(next, SampleData::InFile(_, p) if touches(p))
+                }) {
+                    len += u64::from(next.len);
+                }
+                if (source.cancelled)() {
+                    return Err(CoreError::Mux("cancelled".into()));
+                }
+                let mut file = source.file;
+                file.seek(SeekFrom::Start(part.offset))?;
+                if std::io::copy(&mut file.take(len), writer)? < len {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
+            }
         }
     }
+    Ok(())
 }
 
 struct PreparedSample<'a> {
@@ -173,6 +212,39 @@ pub fn write_fast_start_mp4_to_path(
     audio_cfgs: &[AudioTrackConfig],
     packets: &[EncodedPacket],
 ) -> CoreResult<MuxReport> {
+    save_to_path(path, video_cfg, audio_cfgs, packets, None)
+}
+
+/// Where packets without data have it.
+pub struct SourceFile<'a> {
+    pub file: &'a File,
+    /// The part of the file that belongs to each packet.
+    pub parts: &'a [FilePart],
+    /// Asked every few megabytes. The copy stops when it says yes.
+    pub cancelled: &'a dyn Fn() -> bool,
+}
+
+/// Like `write_fast_start_mp4_to_path`, for packets without data.
+pub fn copy_to_fast_start_mp4(
+    path: &Path,
+    video_cfg: &VideoTrackConfig,
+    audio_cfgs: &[AudioTrackConfig],
+    packets: &[EncodedPacket],
+    source: &SourceFile,
+) -> CoreResult<MuxReport> {
+    if source.parts.len() != packets.len() {
+        return Err(CoreError::Mux("every packet needs its place".into()));
+    }
+    save_to_path(path, video_cfg, audio_cfgs, packets, Some(source))
+}
+
+fn save_to_path(
+    path: &Path,
+    video_cfg: &VideoTrackConfig,
+    audio_cfgs: &[AudioTrackConfig],
+    packets: &[EncodedPacket],
+    source: Option<&SourceFile>,
+) -> CoreResult<MuxReport> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -184,20 +256,22 @@ pub fn write_fast_start_mp4_to_path(
         std::path::PathBuf::from(s)
     };
 
-    let report = {
+    let write = || {
         let file = File::create(&tmp_path)?;
         let mut writer = BufWriter::with_capacity(1024 * 1024, file);
-        let report = write_fast_start_mp4(&mut writer, video_cfg, audio_cfgs, packets)?;
+        let report = mux_fast_start(&mut writer, video_cfg, audio_cfgs, packets, source)?;
         writer.flush()?;
-        report
+        Ok(report)
     };
-
-    if let Err(err) = crate::config::atomic_rename_with_retry(&tmp_path, path) {
+    let saved = write().and_then(|report| {
+        crate::config::atomic_rename_with_retry(&tmp_path, path)?;
+        Ok(report)
+    });
+    if saved.is_err() {
+        // Half a clip is of no use, and it may be what fills the drive.
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(err.into());
     }
-
-    Ok(report)
+    saved
 }
 
 /// Writes a Fast-Start MP4 to any `Write` sink.
@@ -207,12 +281,27 @@ pub fn write_fast_start_mp4<W: Write>(
     audio_cfgs: &[AudioTrackConfig],
     packets: &[EncodedPacket],
 ) -> CoreResult<MuxReport> {
-    let mut effective_video = video_cfg.clone();
+    mux_fast_start(writer, video_cfg, audio_cfgs, packets, None)
+}
 
-    let raw_video: Vec<&EncodedPacket> = packets
+fn mux_fast_start<W: Write>(
+    writer: &mut W,
+    video_cfg: &VideoTrackConfig,
+    audio_cfgs: &[AudioTrackConfig],
+    packets: &[EncodedPacket],
+    source: Option<&SourceFile>,
+) -> CoreResult<MuxReport> {
+    let mut effective_video = video_cfg.clone();
+    let in_file = |index: usize| {
+        let source = source?;
+        Some(SampleData::InFile(source, *source.parts.get(index)?))
+    };
+
+    let (video_at, raw_video): (Vec<usize>, Vec<&EncodedPacket>) = packets
         .iter()
-        .filter(|p| p.media == MediaKind::Video)
-        .collect();
+        .enumerate()
+        .filter(|(_, p)| p.media == MediaKind::Video)
+        .unzip();
     if raw_video.is_empty() {
         return Err(CoreError::Mux(
             "cannot mux MP4 with zero video packets".into(),
@@ -233,37 +322,20 @@ pub fn write_fast_start_mp4<W: Write>(
     let mut video_total_ticks = 0u64;
 
     for (idx, pkt) in raw_video.iter().enumerate() {
-        let payload = video_sample_nals(
-            pkt,
-            effective_video.codec,
-            &mut effective_video.sps,
-            &mut effective_video.pps,
-            &mut effective_video.vps,
-        );
+        let payload = in_file(video_at[idx]).unwrap_or_else(|| {
+            video_sample_nals(
+                pkt,
+                effective_video.codec,
+                &mut effective_video.sps,
+                &mut effective_video.pps,
+                &mut effective_video.vps,
+            )
+        });
         if payload.len() == 0 {
             continue;
         }
-        let dur_us = if idx + 1 < raw_video.len() {
-            let delta = raw_video[idx + 1].dts_us.saturating_sub(pkt.dts_us);
-            if delta > 0 {
-                delta as u64
-            } else {
-                u64::from(pkt.duration_us)
-            }
-        } else {
-            u64::from(pkt.duration_us)
-        };
-        let dur_ticks = if dur_us > 0 {
-            let raw = us_to_ticks(dur_us, VIDEO_TIMESCALE).max(1) as u32;
-            let nom = default_v_dur_ticks.max(1);
-            if raw <= nom.saturating_add(nom / 2) {
-                nom
-            } else {
-                raw
-            }
-        } else {
-            default_v_dur_ticks
-        };
+        let next = raw_video.get(idx + 1).map(|p| p.dts_us);
+        let dur_ticks = video_sample_ticks(pkt, next, default_v_dur_ticks);
         let cts_offset_us = pkt.pts_us.saturating_sub(pkt.dts_us);
         let cts_offset_ticks = ((cts_offset_us * i64::from(VIDEO_TIMESCALE)) / 1_000_000)
             .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
@@ -290,9 +362,10 @@ pub fn write_fast_start_mp4<W: Write>(
     }
 
     // Group audio packets by track_id.
-    let mut audio_map: BTreeMap<u8, Vec<&EncodedPacket>> = BTreeMap::new();
-    for pkt in packets.iter().filter(|p| p.media == MediaKind::Audio) {
-        audio_map.entry(pkt.track_id).or_default().push(pkt);
+    let mut audio_map: BTreeMap<u8, Vec<(usize, &EncodedPacket)>> = BTreeMap::new();
+    let audio = packets.iter().enumerate();
+    for (at, pkt) in audio.filter(|(_, p)| p.media == MediaKind::Audio) {
+        audio_map.entry(pkt.track_id).or_default().push((at, pkt));
     }
 
     let mut prepared_audio = Vec::new();
@@ -310,7 +383,7 @@ pub fn write_fast_start_mp4<W: Write>(
         };
         let mut samples = Vec::with_capacity(pkts.len());
         let mut total_ticks = 0u64;
-        for (idx, pkt) in pkts.iter().enumerate() {
+        for (idx, &(at, pkt)) in pkts.iter().enumerate() {
             let dur_ticks = match cfg.codec {
                 // AAC-LC access units are always exact 1024 PCM samples; avoid 21333us -> 1023 tick
                 // truncation that causes 3.52 s/hr drift at 48 kHz.
@@ -319,7 +392,7 @@ pub fn write_fast_start_mp4<W: Write>(
                     if pkt.duration_us > 0 {
                         us_to_ticks(u64::from(pkt.duration_us), sr).max(1) as u32
                     } else if idx + 1 < pkts.len() {
-                        let d = pkts[idx + 1].pts_us.saturating_sub(pkt.pts_us);
+                        let d = pkts[idx + 1].1.pts_us.saturating_sub(pkt.pts_us);
                         if d > 0 {
                             us_to_ticks(d as u64, sr).max(1) as u32
                         } else {
@@ -332,7 +405,7 @@ pub fn write_fast_start_mp4<W: Write>(
             };
             total_ticks = total_ticks.saturating_add(u64::from(dur_ticks));
             samples.push(PreparedSample {
-                data: SampleData::Ready(&pkt.data),
+                data: in_file(at).unwrap_or(SampleData::Ready(&pkt.data)),
                 duration_ticks: dur_ticks,
                 cts_offset_ticks: 0,
                 is_keyframe: true,
@@ -398,14 +471,9 @@ pub fn write_fast_start_mp4<W: Write>(
     writer.write_all(b"mdat")?;
     writer.write_all(&mdat_total_size.to_be_bytes())?;
 
-    for s in &video_samples {
-        s.data.write_to(writer)?;
-    }
-    for track in &prepared_audio {
-        for s in &track.samples {
-            s.data.write_to(writer)?;
-        }
-    }
+    let audio_samples = prepared_audio.iter().flat_map(|track| &track.samples);
+    let samples = video_samples.iter().chain(audio_samples);
+    write_samples(samples.map(|s| &s.data), writer)?;
 
     let bytes_written = ftyp.len() as u64 + final_moov.len() as u64 + mdat_total_size;
     let duration_ms = (movie_duration_ticks * 1_000) / u64::from(MOVIE_TIMESCALE);
@@ -418,6 +486,20 @@ pub fn write_fast_start_mp4<W: Write>(
         duration_ms,
         first_video_sample_is_keyframe,
     })
+}
+
+/// How long a picture stays, up to the next one. Rounds the two moments and not the gap between
+/// them, so the errors never add up and the picture stays with the sound.
+pub(crate) fn video_sample_ticks(pkt: &EncodedPacket, next_us: Option<i64>, default: u32) -> u32 {
+    let at =
+        |us: i64| (i128::from(us) * i128::from(VIDEO_TIMESCALE) + 500_000).div_euclid(1_000_000);
+    let end_us = next_us
+        .filter(|&next| next > pkt.dts_us)
+        .unwrap_or(pkt.dts_us.saturating_add(i64::from(pkt.duration_us)));
+    match u32::try_from(at(end_us) - at(pkt.dts_us)) {
+        Ok(ticks) if ticks > 0 => ticks,
+        _ => default,
+    }
 }
 
 fn us_to_ticks(us: u64, timescale: u32) -> u64 {
@@ -606,7 +688,7 @@ fn build_video_stbl(cfg: &VideoTrackConfig, samples: &[PreparedSample]) -> CoreR
         stbl_p.extend_from_slice(&build_ctts(samples));
     }
     stbl_p.extend_from_slice(&build_stss(samples));
-    stbl_p.extend_from_slice(&build_stsc_one_per_chunk());
+    stbl_p.extend_from_slice(&build_stsc(samples.len()));
     stbl_p.extend_from_slice(&build_stsz(samples));
     stbl_p.extend_from_slice(&build_co64(samples));
 
@@ -875,7 +957,7 @@ fn build_audio_trak(
     stsd_p.extend_from_slice(&sample_entry);
     stbl_p.extend_from_slice(&wrap_full_box(b"stsd", 0, 0, &stsd_p));
     stbl_p.extend_from_slice(&build_stts(&track.samples));
-    stbl_p.extend_from_slice(&build_stsc_one_per_chunk());
+    stbl_p.extend_from_slice(&build_stsc(track.samples.len()));
     stbl_p.extend_from_slice(&build_stsz(&track.samples));
     stbl_p.extend_from_slice(&build_co64(&track.samples));
 
@@ -1010,12 +1092,24 @@ fn build_stss(samples: &[PreparedSample]) -> Vec<u8> {
     wrap_full_box(b"stss", 0, 0, &p)
 }
 
-fn build_stsc_one_per_chunk() -> Vec<u8> {
-    let mut p = Vec::with_capacity(16);
-    p.extend_from_slice(&1u32.to_be_bytes()); // entry_count
-    p.extend_from_slice(&1u32.to_be_bytes()); // first_chunk
-    p.extend_from_slice(&1u32.to_be_bytes()); // samples_per_chunk
-    p.extend_from_slice(&1u32.to_be_bytes()); // sample_description_index
+/// Samples that share one place in the list of places. With a place for each of them, the tables
+/// of a recording of some hours get larger than Qlen and many players accept.
+const SAMPLES_PER_CHUNK: usize = 32;
+
+fn build_stsc(samples: usize) -> Vec<u8> {
+    let full = samples / SAMPLES_PER_CHUNK;
+    let runs = [
+        (1, SAMPLES_PER_CHUNK, full > 0),
+        (full + 1, samples % SAMPLES_PER_CHUNK, true),
+    ];
+    let runs = runs.iter().filter(|(_, len, used)| *len > 0 && *used);
+    let mut p = Vec::with_capacity(28);
+    p.extend_from_slice(&(runs.clone().count() as u32).to_be_bytes());
+    for (first_chunk, samples_per_chunk, _) in runs {
+        p.extend_from_slice(&(*first_chunk as u32).to_be_bytes());
+        p.extend_from_slice(&(*samples_per_chunk as u32).to_be_bytes());
+        p.extend_from_slice(&1u32.to_be_bytes()); // sample_description_index
+    }
     wrap_full_box(b"stsc", 0, 0, &p)
 }
 
@@ -1030,9 +1124,10 @@ fn build_stsz(samples: &[PreparedSample]) -> Vec<u8> {
 }
 
 fn build_co64(samples: &[PreparedSample]) -> Vec<u8> {
-    let mut p = Vec::with_capacity(4 + samples.len() * 8);
-    p.extend_from_slice(&(samples.len() as u32).to_be_bytes());
-    for s in samples {
+    let chunks = samples.len().div_ceil(SAMPLES_PER_CHUNK);
+    let mut p = Vec::with_capacity(4 + chunks * 8);
+    p.extend_from_slice(&(chunks as u32).to_be_bytes());
+    for s in samples.iter().step_by(SAMPLES_PER_CHUNK) {
         p.extend_from_slice(&s.mdat_offset.to_be_bytes());
     }
     wrap_full_box(b"co64", 0, 0, &p)
@@ -1301,6 +1396,91 @@ mod tests {
         assert_eq!(info.track_count, 2);
         assert_eq!(info.first_video_sync_sample, Some(1));
         assert_eq!(info.video_sample_count, 60);
+    }
+
+    /// Two pictures and two sound packets as they are in a file, all with different content.
+    fn small_packets() -> Vec<EncodedPacket> {
+        [
+            (MediaKind::Video, 0, vec![0, 0, 0, 2, 0x65, 1]),
+            (MediaKind::Audio, 0, vec![0x21, 7]),
+            (MediaKind::Video, 16_667, vec![0, 0, 0, 3, 0x41, 2, 3]),
+            (MediaKind::Audio, 21_333, vec![0x21, 8, 9]),
+        ]
+        .map(|(media, pts_us, data)| EncodedPacket {
+            track_id: u8::from(media == MediaKind::Audio),
+            media,
+            pts_us,
+            dts_us: pts_us,
+            duration_us: 16_667,
+            is_keyframe: pts_us == 0,
+            format: match media {
+                MediaKind::Video => BitstreamFormat::LengthPrefixed4,
+                MediaKind::Audio => BitstreamFormat::Raw,
+            },
+            data: data.into(),
+        })
+        .into()
+    }
+
+    fn small_config() -> (VideoTrackConfig, [AudioTrackConfig; 1]) {
+        let mut video = VideoTrackConfig::new_h264(1920, 1080, 60, 1);
+        video.sps = vec![vec![0x67, 0x64, 0x00, 0x29, 0xAC]];
+        video.pps = vec![vec![0x68, 0xEE, 0x3C, 0xB0]];
+        (video, [AudioTrackConfig::new_aac(1, "Mix", 48_000, 2)])
+    }
+
+    #[test]
+    fn packets_left_in_a_file_give_the_same_clip_as_packets_in_memory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (video, audio) = small_config();
+        let mut packets = small_packets();
+        let from_memory = dir.path().join("memory.mp4");
+        write_fast_start_mp4_to_path(&from_memory, &video, &audio, &packets).expect("memory");
+
+        // The same bytes with gaps between them, and no longer in memory.
+        let (mut bytes, mut parts) = (Vec::new(), Vec::new());
+        for p in &mut packets {
+            bytes.extend_from_slice(b"gap");
+            parts.push(FilePart {
+                offset: bytes.len() as u64,
+                len: p.data.len() as u32,
+            });
+            bytes.extend_from_slice(&std::mem::take(&mut p.data));
+        }
+        let source = dir.path().join("source.bin");
+        std::fs::write(&source, bytes).expect("source");
+        let source = File::open(source).expect("open source");
+        let from_file = dir.path().join("file.mp4");
+        let source = |cancelled| SourceFile {
+            file: &source,
+            parts: &parts,
+            cancelled,
+        };
+        copy_to_fast_start_mp4(&from_file, &video, &audio, &packets, &source(&|| false))
+            .expect("file");
+        let stopped = dir.path().join("stopped.mp4");
+        copy_to_fast_start_mp4(&stopped, &video, &audio, &packets, &source(&|| true))
+            .expect_err("cancelled");
+        assert!(!stopped.exists());
+
+        let read = |path| std::fs::read(path).expect("read");
+        assert_eq!(read(from_file), read(from_memory));
+    }
+
+    #[test]
+    fn a_failed_save_leaves_no_file_behind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (video, audio) = small_config();
+        let packets = small_packets();
+        let source = SourceFile {
+            file: &tempfile::tempfile().expect("empty source"),
+            parts: &vec![FilePart { offset: 0, len: 9 }; packets.len()],
+            cancelled: &|| false,
+        };
+        let out = dir.path().join("clip.mp4");
+        copy_to_fast_start_mp4(&out, &video, &audio, &packets, &source)
+            .expect_err("the source is too short");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 0);
     }
 
     #[test]

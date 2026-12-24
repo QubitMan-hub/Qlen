@@ -9,21 +9,11 @@ use crate::{
     CaptureBackend, CaptureResult, CaptureSessionConfig, CaptureStream, MonitorInfo, WindowInfo,
 };
 
-/// Optional source crop rectangle in pixels (for screen region capture).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CropRect {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-}
-
 /// Zero-copy Windows GPU frame passed directly from `qlen-capture` to `qlen-encode`.
 pub struct WinGpuFrame {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
     pub texture: ID3D11Texture2D,
-    pub crop_rect: Option<CropRect>,
 }
 
 // SAFETY: `ID3D11Device` is created with `ID3D10Multithread::SetMultithreadProtected(true)`.

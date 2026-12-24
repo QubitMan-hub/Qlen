@@ -1,6 +1,3 @@
-use std::collections::HashMap;
-
-use qlen_capture::win::CropRect;
 use qlen_core::{ColorSpace, HdrMode};
 use windows::core::{Interface, PCSTR};
 use windows::Win32::Foundation::RECT;
@@ -10,13 +7,13 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
     ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
     ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
-    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-    D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RESOURCE_MISC_SHARED, D3D11_RTV_DIMENSION_TEXTURE2D,
-    D3D11_SAMPLER_DESC, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
+    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorOutputView, D3D11_BIND_CONSTANT_BUFFER,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
+    D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_RENDER_TARGET_VIEW_DESC,
+    D3D11_RESOURCE_MISC_SHARED, D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SAMPLER_DESC,
+    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
@@ -140,7 +137,6 @@ const NV12_HLSL: &str = r#"
 Texture2D<float4> srcTex : register(t0);
 SamplerState linSamp : register(s0);
 cbuffer Params : register(b0) {
-    float4 crop;   // offset, size (0..1)
     float4 luma;   // red, green, blue weights, size of one code step
     float4 range;  // luma offset and scale, chroma offset and scale, in code steps
     float4 texel;  // width of one output pixel, half the width of a source pixel
@@ -153,9 +149,8 @@ struct VSOut {
 
 VSOut VSMain(uint id : SV_VertexID) {
     VSOut o;
-    float2 t = float2((id << 1) & 2, id & 2);
-    o.uv = crop.xy + t * crop.zw;
-    o.pos = float4(t * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    o.uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(o.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
     return o;
 }
 
@@ -165,7 +160,7 @@ float4 PSLuma(VSOut inp) : SV_Target {
 }
 
 float4 PSChroma(VSOut inp) : SV_Target {
-    float left = max(inp.uv.x - texel.x, crop.x + texel.y);
+    float left = max(inp.uv.x - texel.x, texel.y);
     float3 rgb = 0.5 * (srcTex.Sample(linSamp, inp.uv).rgb
                       + srcTex.Sample(linSamp, float2(left, inp.uv.y)).rgb);
     float y = dot(rgb, luma.rgb);
@@ -183,11 +178,9 @@ struct Nv12Shaders {
     sampler: ID3D11SamplerState,
     params: ID3D11Buffer,
     /// What `params` holds now.
-    current: [f32; 16],
-    /// Luma and chroma views of each texture in the pool.
-    targets: Vec<[ID3D11RenderTargetView; 2]>,
-    /// Views of the few source textures. Each view keeps its texture alive, so a key stays valid.
-    sources: HashMap<usize, ID3D11ShaderResourceView>,
+    current: [f32; 12],
+    /// The last source and its view. Nearly always the same texture: the capture has only one.
+    source: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
     ten_bit: bool,
 }
 
@@ -195,39 +188,17 @@ impl Nv12Shaders {
     fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
-        pool: &[(ID3D11Texture2D, ID3D11VideoProcessorOutputView)],
         ten_bit: bool,
     ) -> EncodeResult<Self> {
         let init = |what: &'static str| {
             move |e: windows::core::Error| EncodeError::InitFailed(format!("{what}: {e}"))
         };
         let null = || EncodeError::InitFailed("null NV12 shader object".into());
-        let formats = if ten_bit {
-            [DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM]
-        } else {
-            [DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM]
-        };
-        let view = |tex: &ID3D11Texture2D, format| {
-            let desc = D3D11_RENDER_TARGET_VIEW_DESC {
-                Format: format,
-                ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
-                ..Default::default()
-            };
-            let mut rtv = None;
-            unsafe { device.CreateRenderTargetView(tex, Some(&desc), Some(&mut rtv)) }
-                .map_err(init("NV12 plane view"))?;
-            rtv.ok_or_else(null)
-        };
-        let targets = pool
-            .iter()
-            .map(|(tex, _)| Ok([view(tex, formats[0])?, view(tex, formats[1])?]))
-            .collect::<EncodeResult<Vec<_>>>()?;
-
         let vs_code = compile_hlsl(NV12_HLSL, b"VSMain\0", b"vs_5_0\0")?;
         let luma_code = compile_hlsl(NV12_HLSL, b"PSLuma\0", b"ps_5_0\0")?;
         let chroma_code = compile_hlsl(NV12_HLSL, b"PSChroma\0", b"ps_5_0\0")?;
         let params_desc = D3D11_BUFFER_DESC {
-            ByteWidth: std::mem::size_of::<[f32; 16]>() as u32,
+            ByteWidth: std::mem::size_of::<[f32; 12]>() as u32,
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
             ..Default::default()
@@ -255,26 +226,48 @@ impl Nv12Shaders {
             ps_chroma: ps_chroma.ok_or_else(null)?,
             sampler: create_linear_sampler(device)?,
             params: params.ok_or_else(null)?,
-            current: [0.0; 16],
-            targets,
-            sources: HashMap::new(),
+            current: [0.0; 12],
+            source: None,
             ten_bit,
         })
     }
 
-    /// Draws `src_rect` of the source into `dst_rect` of pool texture `index`.
+    /// Views of the luma and the chroma of an NV12 or P010 texture.
+    fn planes(&self, texture: &ID3D11Texture2D) -> EncodeResult<[ID3D11RenderTargetView; 2]> {
+        let view = |format| {
+            let desc = D3D11_RENDER_TARGET_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            let mut rtv = None;
+            unsafe {
+                self.device
+                    .CreateRenderTargetView(texture, Some(&desc), Some(&mut rtv))
+            }
+            .map_err(|e| EncodeError::InitFailed(format!("NV12 plane view: {e}")))?;
+            rtv.ok_or_else(|| EncodeError::InitFailed("null NV12 plane view".into()))
+        };
+        if self.ten_bit {
+            Ok([
+                view(DXGI_FORMAT_R16_UNORM)?,
+                view(DXGI_FORMAT_R16G16_UNORM)?,
+            ])
+        } else {
+            Ok([view(DXGI_FORMAT_R8_UNORM)?, view(DXGI_FORMAT_R8G8_UNORM)?])
+        }
+    }
+
+    /// Draws the source, `src_w` pixels wide, into `dst_rect` of a picture for the encoder.
     fn draw(
         &mut self,
         src: &ID3D11Texture2D,
-        (src_w, src_h): (u32, u32),
-        src_rect: RECT,
+        src_w: u32,
+        [luma, chroma]: &[ID3D11RenderTargetView; 2],
         dst_rect: RECT,
-        index: usize,
         has_bars: bool,
     ) -> EncodeResult<()> {
         let context = &self.context;
-        let (w, h) = (src_w as f32, src_h as f32);
-        let crop_w = (src_rect.right - src_rect.left) as f32 / w;
         let dst_w = (dst_rect.right - dst_rect.left) as f32;
         // Code steps: 8 bits fill the byte. 10 bits sit in the top of 16.
         let (weights, step, range) = if self.ten_bit {
@@ -286,22 +279,14 @@ impl Nv12Shaders {
         };
         #[rustfmt::skip]
         let params = [
-            src_rect.left as f32 / w,
-            src_rect.top as f32 / h,
-            crop_w,
-            (src_rect.bottom - src_rect.top) as f32 / h,
             weights[0], weights[1], weights[2], step,
             range[0], range[1], range[2], range[3],
-            crop_w / dst_w, 0.5 / w, 0.0, 0.0,
+            1.0 / dst_w, 0.5 / src_w as f32, 0.0, 0.0,
         ];
 
-        let key = src.as_raw() as usize;
-        if self.sources.len() >= 8 && !self.sources.contains_key(&key) {
-            self.sources.clear();
-        }
-        let source = match self.sources.get(&key) {
-            Some(view) => view.clone(),
-            None => {
+        let source = match &self.source {
+            Some((texture, view)) if texture == src => view.clone(),
+            _ => {
                 let mut view = None;
                 unsafe {
                     self.device
@@ -310,7 +295,7 @@ impl Nv12Shaders {
                 .map_err(|e| EncodeError::EncodeFailed(format!("source view: {e}")))?;
                 let view =
                     view.ok_or_else(|| EncodeError::EncodeFailed("null source view".into()))?;
-                self.sources.insert(key, view.clone());
+                self.source = Some((src.clone(), view.clone()));
                 view
             }
         };
@@ -323,7 +308,6 @@ impl Nv12Shaders {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
-        let [luma, chroma] = &self.targets[index];
         unsafe {
             if self.current != params {
                 context.UpdateSubresource(&self.params, 0, None, params.as_ptr().cast(), 0, 0);
@@ -366,323 +350,95 @@ struct HdrShaderPass {
     is_pq: bool,
 }
 
-/// Pictures that can wait in the encoder, plus the one being drawn.
-pub const NV12_POOL_SIZE: usize = 8;
-
-/// 100% GPU-resident converter: WGC `BGRA8`/`RGBA16F` -> hardware `NV12` VRAM textures for MF MFT.
-pub struct GpuNv12Converter {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    video_device: ID3D11VideoDevice,
-    video_context: ID3D11VideoContext,
-    vp_enum: ID3D11VideoProcessorEnumerator,
-    vp: ID3D11VideoProcessor,
-    out_width: u32,
-    out_height: u32,
-    /// Ring of VRAM NV12 textures so the async MF encoder never overwrites an in-flight input.
-    nv12_pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
-    pool_idx: usize,
-    /// Cached input views keyed by `(raw_ptr, width, height, format)` and cleared on resize.
-    input_view_cache: HashMap<(usize, u32, u32, i32), ID3D11VideoProcessorInputView>,
-    last_src_dims: (u32, u32),
-    hdr_pass: Option<HdrShaderPass>,
-    /// `None` if this graphics card cannot draw into NV12. The video processor does it then.
-    shaders: Option<Nv12Shaders>,
+/// The graphics driver's own colour conversion.
+struct VideoProcessor {
+    device: ID3D11VideoDevice,
+    context: ID3D11VideoContext,
+    kinds: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    src_size: (u32, u32),
 }
 
-impl GpuNv12Converter {
-    pub fn new(
-        device: ID3D11Device,
-        context: ID3D11DeviceContext,
-        (src_width, src_height): (u32, u32),
+impl VideoProcessor {
+    fn new(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src_size: (u32, u32),
         (out_width, out_height): (u32, u32),
-        ten_bit_p010: bool,
-        pool_size: usize,
     ) -> EncodeResult<Self> {
-        let out_width = out_width & !1; // NV12/P010 require even dimensions
-        let out_height = out_height & !1;
-        let out_format = if ten_bit_p010 {
-            DXGI_FORMAT_P010
-        } else {
-            DXGI_FORMAT_NV12
+        let init = |what: &'static str| {
+            move |e: windows::core::Error| EncodeError::InitFailed(format!("{what}: {e}"))
         };
-
-        let video_device: ID3D11VideoDevice = device
-            .cast()
-            .map_err(|e| EncodeError::InitFailed(format!("QI ID3D11VideoDevice failed: {e}")))?;
-        let video_context: ID3D11VideoContext = context
-            .cast()
-            .map_err(|e| EncodeError::InitFailed(format!("QI ID3D11VideoContext failed: {e}")))?;
-
+        let device: ID3D11VideoDevice = device.cast().map_err(init("ID3D11VideoDevice"))?;
+        let context: ID3D11VideoContext = context.cast().map_err(init("ID3D11VideoContext"))?;
         let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            InputWidth: src_width.max(16),
-            InputHeight: src_height.max(16),
+            InputWidth: src_size.0.max(16),
+            InputHeight: src_size.1.max(16),
             OutputWidth: out_width.max(16),
             OutputHeight: out_height.max(16),
             Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
             ..Default::default()
         };
-
-        let vp_enum = unsafe {
-            video_device
-                .CreateVideoProcessorEnumerator(&content_desc)
-                .map_err(|e| {
-                    EncodeError::InitFailed(format!("CreateVideoProcessorEnumerator failed: {e}"))
-                })?
-        };
-        let vp = unsafe {
-            video_device
-                .CreateVideoProcessor(&vp_enum, 0)
-                .map_err(|e| EncodeError::InitFailed(format!("CreateVideoProcessor failed: {e}")))?
-        };
-
-        let mut nv12_pool = Vec::with_capacity(pool_size);
-        let mut nv12_desc = D3D11_TEXTURE2D_DESC {
-            Width: out_width,
-            Height: out_height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: out_format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-            CPUAccessFlags: 0,
-            // Saves 20 to 40 MB of memory in Intel's encoder.
-            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
-        };
-        let mut vpov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            ..Default::default()
-        };
-        vpov_desc.Anonymous.Texture2D.MipSlice = 0;
-
-        for _ in 0..pool_size {
-            let mut tex: Option<ID3D11Texture2D> = None;
-            unsafe {
-                device
-                    .CreateTexture2D(&nv12_desc, None, Some(&mut tex))
-                    .or_else(|_| {
-                        // Not every driver can share this format.
-                        nv12_desc.MiscFlags = 0;
-                        device.CreateTexture2D(&nv12_desc, None, Some(&mut tex))
-                    })
-                    .map_err(|e| {
-                        EncodeError::InitFailed(format!("CreateTexture2D(NV12) failed: {e}"))
-                    })?;
-            }
-            let tex = tex.ok_or_else(|| EncodeError::InitFailed("null NV12 texture".into()))?;
-            let mut vpov: Option<ID3D11VideoProcessorOutputView> = None;
-            unsafe {
-                video_device
-                    .CreateVideoProcessorOutputView(&tex, &vp_enum, &vpov_desc, Some(&mut vpov))
-                    .map_err(|e| {
-                        EncodeError::InitFailed(format!(
-                            "CreateVideoProcessorOutputView failed: {e}"
-                        ))
-                    })?;
-            }
-            let vpov = vpov
-                .ok_or_else(|| EncodeError::InitFailed("null VideoProcessorOutputView".into()))?;
-            nv12_pool.push((tex, vpov));
-        }
-        let shaders = Nv12Shaders::new(&device, &context, &nv12_pool, ten_bit_p010)
-            .inspect_err(|e| tracing::warn!(error = %e, "Using the driver's colour conversion"))
-            .ok();
-
+        let kinds = unsafe { device.CreateVideoProcessorEnumerator(&content_desc) }
+            .map_err(init("CreateVideoProcessorEnumerator"))?;
+        let processor = unsafe { device.CreateVideoProcessor(&kinds, 0) }
+            .map_err(init("CreateVideoProcessor"))?;
         Ok(Self {
             device,
             context,
-            video_device,
-            video_context,
-            vp_enum,
-            vp,
-            out_width,
-            out_height,
-            nv12_pool,
-            pool_idx: 0,
-            input_view_cache: HashMap::with_capacity(8),
-            last_src_dims: (src_width, src_height),
-            hdr_pass: None,
-            shaders,
+            kinds,
+            processor,
+            src_size,
         })
     }
 
-    /// Continues with new textures. The encoder keeps the old ones alive for as long as it reads them.
-    pub fn replace_pool(&mut self, pool_size: usize, ten_bit_p010: bool) -> EncodeResult<()> {
-        *self = Self::new(
-            self.device.clone(),
-            self.context.clone(),
-            self.last_src_dims,
-            (self.out_width, self.out_height),
-            ten_bit_p010,
-            pool_size,
-        )?;
-        Ok(())
-    }
-
-    /// Converts a GPU-resident WGC texture (SDR BGRA8 or HDR RGBA16F) into an NV12 GPU texture
-    /// with optional crop/scale and zero CPU pixel copies.
-    pub fn convert_to_nv12(
-        &mut self,
-        src_tex: &ID3D11Texture2D,
-        color_space: ColorSpace,
-        hdr_mode: HdrMode,
-        crop: Option<CropRect>,
-    ) -> EncodeResult<ID3D11Texture2D> {
-        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe {
-            src_tex.GetDesc(&mut src_desc);
-        }
-
-        // Rebuild video processor enumerator/views whenever source dimensions change (e.g.
-        // user resizes a captured window or game switches fullscreen resolution) so AMD/Intel/NVIDIA
-        // drivers never reject VideoProcessorBlt with E_INVALIDARG.
-        if (src_desc.Width, src_desc.Height) != self.last_src_dims {
-            self.recreate_video_processor(src_desc.Width, src_desc.Height)?;
-        }
-
-        // Run GPU HLSL HDR pass when source is scRGB HDR:
-        // - ToneMapSdr -> ACES Rec.709 BGRA8
-        // - PreserveHdr10 -> Rec.2020 SMPTE ST 2084 PQ R10G10B10A2_UNORM for 10-bit P010 output
-        let vp_source_tex: ID3D11Texture2D = if color_space.is_hdr() {
-            let want_pq = hdr_mode == HdrMode::PreserveHdr10;
-            self.run_hdr_pass(src_tex, src_desc.Width, src_desc.Height, want_pq)?
-        } else {
-            src_tex.clone()
-        };
-
-        let (nv12_tex, vpov) = &self.nv12_pool[self.pool_idx];
-        let result_tex = nv12_tex.clone();
-        let vpov_ref = vpov.clone();
-        let index = self.pool_idx;
-        self.pool_idx = (self.pool_idx + 1) % self.nv12_pool.len();
-
-        let src_rect = match crop {
-            Some(c) => {
-                let left = c.x.min(src_desc.Width.saturating_sub(2));
-                let top = c.y.min(src_desc.Height.saturating_sub(2));
-                let right =
-                    c.x.saturating_add(c.width)
-                        .min(src_desc.Width)
-                        .max(left.saturating_add(2).min(src_desc.Width));
-                let bottom =
-                    c.y.saturating_add(c.height)
-                        .min(src_desc.Height)
-                        .max(top.saturating_add(2).min(src_desc.Height));
-                RECT {
-                    left: left as i32,
-                    top: top as i32,
-                    right: right as i32,
-                    bottom: bottom as i32,
-                }
-            }
-            None => RECT {
-                left: 0,
-                top: 0,
-                right: src_desc.Width as i32,
-                bottom: src_desc.Height as i32,
-            },
-        };
-        let out_rect = RECT {
-            left: 0,
-            top: 0,
-            right: self.out_width as i32,
-            bottom: self.out_height as i32,
-        };
-        let dst_rect = fit_rect(
-            (src_rect.right - src_rect.left) as u32,
-            (src_rect.bottom - src_rect.top) as u32,
-            self.out_width,
-            self.out_height,
-        );
-        if let Some(shaders) = &mut self.shaders {
-            shaders.draw(
-                &vp_source_tex,
-                (src_desc.Width, src_desc.Height),
-                src_rect,
-                dst_rect,
-                index,
-                dst_rect != out_rect,
-            )?;
-            // The encoder reads the texture from its own thread.
-            unsafe { self.context.Flush() };
-            return Ok(result_tex);
-        }
-
-        let vpiv = self.video_processor_input(&vp_source_tex)?;
-        self.set_color_spaces(color_space.is_hdr() && hdr_mode == HdrMode::PreserveHdr10);
-
-        let streams = [D3D11_VIDEO_PROCESSOR_STREAM {
-            Enable: true.into(),
-            pInputSurface: std::mem::ManuallyDrop::new(Some(vpiv)),
-            ..Default::default()
-        }];
-
-        unsafe {
-            self.video_context.VideoProcessorSetStreamSourceRect(
-                &self.vp,
-                0,
-                true,
-                Some(&src_rect),
-            );
-            self.video_context
-                .VideoProcessorSetStreamDestRect(&self.vp, 0, true, Some(&dst_rect));
-            self.video_context
-                .VideoProcessorSetOutputTargetRect(&self.vp, true, Some(&out_rect));
-
-            let blt_res = self
-                .video_context
-                .VideoProcessorBlt(&self.vp, &vpov_ref, 0, &streams);
-            // Release ManuallyDrop input surface view cleanly even on error.
-            let [stream] = streams;
-            let _ = std::mem::ManuallyDrop::into_inner(stream.pInputSurface);
-            blt_res
-                .map_err(|e| EncodeError::EncodeFailed(format!("VideoProcessorBlt failed: {e}")))?;
-            // Ensure the D3D11 VideoProcessor commands are flushed before MF's D3D11 context reads NV12.
-            self.context.Flush();
-        }
-
-        Ok(result_tex)
-    }
-
-    fn video_processor_input(
-        &mut self,
+    /// Draws the source into `dst_rect` of `out`, with black around it.
+    fn draw(
+        &self,
         src: &ID3D11Texture2D,
-    ) -> EncodeResult<ID3D11VideoProcessorInputView> {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { src.GetDesc(&mut desc) };
-        let key = (
-            src.as_raw() as usize,
-            desc.Width,
-            desc.Height,
-            desc.Format.0,
-        );
-        if let Some(cached) = self.input_view_cache.get(&key) {
-            return Ok(cached.clone());
-        }
-        if self.input_view_cache.len() >= 8 {
-            self.input_view_cache.clear();
-        }
-        let view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+        out: &ID3D11Texture2D,
+        dst_rect: RECT,
+        out_rect: RECT,
+        hdr10: bool,
+    ) -> EncodeResult<()> {
+        let failed = |what: &'static str| {
+            move |e: windows::core::Error| EncodeError::EncodeFailed(format!("{what}: {e}"))
+        };
+        self.set_color_spaces(hdr10);
+        let from = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
             ..Default::default()
         };
-        let mut view = None;
+        let to = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let (mut input, mut output) = (None, None);
         unsafe {
-            self.video_device
-                .CreateVideoProcessorInputView(src, &self.vp_enum, &view_desc, Some(&mut view))
-                .map_err(|e| {
-                    EncodeError::EncodeFailed(format!("CreateVideoProcessorInputView failed: {e}"))
-                })?;
+            self.device
+                .CreateVideoProcessorInputView(src, &self.kinds, &from, Some(&mut input))
+                .map_err(failed("CreateVideoProcessorInputView"))?;
+            self.device
+                .CreateVideoProcessorOutputView(out, &self.kinds, &to, Some(&mut output))
+                .map_err(failed("CreateVideoProcessorOutputView"))?;
+            let output: ID3D11VideoProcessorOutputView =
+                output.ok_or_else(|| EncodeError::EncodeFailed("null output view".into()))?;
+            let (context, processor) = (&self.context, &self.processor);
+            context.VideoProcessorSetStreamSourceRect(processor, 0, false, None);
+            context.VideoProcessorSetStreamDestRect(processor, 0, true, Some(&dst_rect));
+            context.VideoProcessorSetOutputTargetRect(processor, true, Some(&out_rect));
+            let streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                pInputSurface: std::mem::ManuallyDrop::new(input),
+                ..Default::default()
+            }];
+            let result = context.VideoProcessorBlt(processor, &output, 0, &streams);
+            // Release the input view, also after an error.
+            let [stream] = streams;
+            drop(std::mem::ManuallyDrop::into_inner(stream.pInputSurface));
+            result.map_err(failed("VideoProcessorBlt"))
         }
-        let view =
-            view.ok_or_else(|| EncodeError::EncodeFailed("null VideoProcessorInputView".into()))?;
-        self.input_view_cache.insert(key, view.clone());
-        Ok(view)
     }
 
     /// Without this each driver picks its own colour matrix, often BT.601, and colours shift.
@@ -703,90 +459,204 @@ impl GpuNv12Converter {
             },
         };
         unsafe {
-            self.video_context
-                .VideoProcessorSetOutputBackgroundColor(&self.vp, false, &black);
-            match self.video_context.cast::<ID3D11VideoContext1>() {
+            self.context
+                .VideoProcessorSetOutputBackgroundColor(&self.processor, false, &black);
+            match self.context.cast::<ID3D11VideoContext1>() {
                 Ok(ctx) if hdr10 => {
                     ctx.VideoProcessorSetStreamColorSpace1(
-                        &self.vp,
+                        &self.processor,
                         0,
                         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
                     );
                     ctx.VideoProcessorSetOutputColorSpace1(
-                        &self.vp,
+                        &self.processor,
                         DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
                     );
                 }
                 _ => {
-                    self.video_context
-                        .VideoProcessorSetStreamColorSpace(&self.vp, 0, &rgb_full);
-                    self.video_context
-                        .VideoProcessorSetOutputColorSpace(&self.vp, &bt709_studio);
+                    self.context
+                        .VideoProcessorSetStreamColorSpace(&self.processor, 0, &rgb_full);
+                    self.context
+                        .VideoProcessorSetOutputColorSpace(&self.processor, &bt709_studio);
                 }
             }
         }
     }
+}
 
-    fn recreate_video_processor(&mut self, src_width: u32, src_height: u32) -> EncodeResult<()> {
-        self.input_view_cache.clear();
-        if let Some(shaders) = &mut self.shaders {
-            // These views keep the pictures of the old size in graphics memory.
-            shaders.sources.clear();
-        }
-        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            InputWidth: src_width.max(16),
-            InputHeight: src_height.max(16),
-            OutputWidth: self.out_width.max(16),
-            OutputHeight: self.out_height.max(16),
-            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-            ..Default::default()
-        };
-        let vp_enum = unsafe {
-            self.video_device
-                .CreateVideoProcessorEnumerator(&content_desc)
-                .map_err(|e| {
-                    EncodeError::EncodeFailed(format!(
-                        "CreateVideoProcessorEnumerator(resize) failed: {e}"
-                    ))
-                })?
-        };
-        let vp = unsafe {
-            self.video_device
-                .CreateVideoProcessor(&vp_enum, 0)
-                .map_err(|e| {
-                    EncodeError::EncodeFailed(format!("CreateVideoProcessor(resize) failed: {e}"))
-                })?
-        };
-        let mut vpov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            ..Default::default()
-        };
-        vpov_desc.Anonymous.Texture2D.MipSlice = 0;
+/// A texture the encoder reads, and its views for the shaders.
+struct PoolPicture {
+    texture: ID3D11Texture2D,
+    planes: Option<[ID3D11RenderTargetView; 2]>,
+}
 
-        for (tex, vpov) in &mut self.nv12_pool {
-            let mut new_vpov: Option<ID3D11VideoProcessorOutputView> = None;
-            unsafe {
-                self.video_device
-                    .CreateVideoProcessorOutputView(
-                        &*tex,
-                        &vp_enum,
-                        &vpov_desc,
-                        Some(&mut new_vpov),
-                    )
-                    .map_err(|e| {
-                        EncodeError::EncodeFailed(format!(
-                            "CreateVideoProcessorOutputView(resize) failed: {e}"
-                        ))
-                    })?;
-            }
-            *vpov = new_vpov
-                .ok_or_else(|| EncodeError::EncodeFailed("null VideoProcessorOutputView".into()))?;
+/// More pictures than any encoder keeps. One that still wants more is stuck.
+const MAX_POOL: usize = 40;
+
+/// Captured picture to NV12 or P010, all on the graphics card.
+pub struct GpuNv12Converter {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    /// Size and format of the textures in `pool`.
+    nv12_desc: D3D11_TEXTURE2D_DESC,
+    /// Grows to what this encoder keeps at the same time. Drawing over a picture it still reads
+    /// would damage the video.
+    pool: Vec<PoolPicture>,
+    hdr_pass: Option<HdrShaderPass>,
+    /// `None` if this graphics card cannot draw into NV12. The video processor does it then.
+    shaders: Option<Nv12Shaders>,
+    processor: Option<VideoProcessor>,
+}
+
+impl GpuNv12Converter {
+    pub fn new(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        src_size: (u32, u32),
+        (out_width, out_height): (u32, u32),
+        ten_bit_p010: bool,
+    ) -> EncodeResult<Self> {
+        let nv12_desc = D3D11_TEXTURE2D_DESC {
+            Width: out_width & !1, // NV12/P010 require even dimensions
+            Height: out_height & !1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: if ten_bit_p010 {
+                DXGI_FORMAT_P010
+            } else {
+                DXGI_FORMAT_NV12
+            },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            // Saves 20 to 40 MB of memory in Intel's encoder.
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+        };
+        let shaders = Nv12Shaders::new(&device, &context, ten_bit_p010);
+        let mut converter = Self {
+            device,
+            context,
+            nv12_desc,
+            pool: Vec::new(),
+            hdr_pass: None,
+            shaders: None,
+            processor: None,
+        };
+        let drawn = shaders.and_then(|shaders| {
+            converter.shaders = Some(shaders);
+            converter.add_picture()
+        });
+        if let Err(e) = drawn {
+            tracing::warn!(error = %e, "Using the driver's colour conversion");
+            converter.shaders = None;
+            converter.add_picture()?;
+            converter.video_processor(src_size)?;
         }
-        self.vp_enum = vp_enum;
-        self.vp = vp;
-        self.last_src_dims = (src_width, src_height);
+        Ok(converter)
+    }
+
+    fn add_picture(&mut self) -> EncodeResult<()> {
+        if self.pool.len() >= MAX_POOL {
+            return Err(EncodeError::EncodeFailed(
+                "the encoder takes pictures and returns none".into(),
+            ));
+        }
+        let mut texture = None;
+        unsafe {
+            self.device
+                .CreateTexture2D(&self.nv12_desc, None, Some(&mut texture))
+                .or_else(|_| {
+                    // Not every driver can share this format.
+                    self.nv12_desc.MiscFlags = 0;
+                    self.device
+                        .CreateTexture2D(&self.nv12_desc, None, Some(&mut texture))
+                })
+                .map_err(|e| {
+                    EncodeError::InitFailed(format!("CreateTexture2D(NV12) failed: {e}"))
+                })?;
+        }
+        let texture = texture.ok_or_else(|| EncodeError::InitFailed("null NV12 texture".into()))?;
+        let shaders = self.shaders.as_ref();
+        let planes = shaders.map(|s| s.planes(&texture)).transpose()?;
+        self.pool.push(PoolPicture { texture, planes });
         Ok(())
+    }
+
+    fn video_processor(&mut self, src_size: (u32, u32)) -> EncodeResult<&VideoProcessor> {
+        // Made again when a window changes its size: drivers refuse a picture of another size.
+        let processor = match self.processor.take().filter(|p| p.src_size == src_size) {
+            Some(processor) => processor,
+            None => VideoProcessor::new(
+                &self.device,
+                &self.context,
+                src_size,
+                (self.nv12_desc.Width, self.nv12_desc.Height),
+            )?,
+        };
+        Ok(self.processor.insert(processor))
+    }
+
+    pub fn texture(&self, index: usize) -> &ID3D11Texture2D {
+        &self.pool[index].texture
+    }
+
+    /// Converts a captured picture (SDR BGRA8 or HDR RGBA16F), scaled to fit, and returns the
+    /// index of its texture. Never one that is `in_use` by the encoder.
+    pub fn convert_to_nv12(
+        &mut self,
+        src_tex: &ID3D11Texture2D,
+        color_space: ColorSpace,
+        hdr_mode: HdrMode,
+        in_use: impl Fn(usize) -> bool,
+    ) -> EncodeResult<usize> {
+        let index = match (0..self.pool.len()).find(|&i| !in_use(i)) {
+            Some(index) => index,
+            None => {
+                self.add_picture()?;
+                self.pool.len() - 1
+            }
+        };
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            src_tex.GetDesc(&mut src_desc);
+        }
+        let src_size = (src_desc.Width, src_desc.Height);
+
+        // Run GPU HLSL HDR pass when source is scRGB HDR:
+        // - ToneMapSdr -> ACES Rec.709 BGRA8
+        // - PreserveHdr10 -> Rec.2020 SMPTE ST 2084 PQ R10G10B10A2_UNORM for 10-bit P010 output
+        let hdr10 = color_space.is_hdr() && hdr_mode == HdrMode::PreserveHdr10;
+        let source = if color_space.is_hdr() {
+            self.run_hdr_pass(src_tex, src_size.0, src_size.1, hdr10)?
+        } else {
+            src_tex.clone()
+        };
+
+        let (out_w, out_h) = (self.nv12_desc.Width, self.nv12_desc.Height);
+        let out_rect = RECT {
+            left: 0,
+            top: 0,
+            right: out_w as i32,
+            bottom: out_h as i32,
+        };
+        let dst_rect = fit_rect(src_size.0, src_size.1, out_w, out_h);
+        match (&mut self.shaders, &self.pool[index].planes) {
+            (Some(shaders), Some(planes)) => {
+                shaders.draw(&source, src_size.0, planes, dst_rect, dst_rect != out_rect)?;
+            }
+            _ => {
+                let out = self.pool[index].texture.clone();
+                self.video_processor(src_size)?
+                    .draw(&source, &out, dst_rect, out_rect, hdr10)?;
+            }
+        }
+        // The encoder reads the texture from its own thread.
+        unsafe { self.context.Flush() };
+        Ok(index)
     }
 
     fn run_hdr_pass(
@@ -1054,11 +924,7 @@ impl CpuNv12Converter {
         }
     }
 
-    pub fn convert_to_nv12_bytes(
-        &mut self,
-        src_tex: &ID3D11Texture2D,
-        crop: Option<CropRect>,
-    ) -> EncodeResult<&[u8]> {
+    pub fn convert_to_nv12_bytes(&mut self, src_tex: &ID3D11Texture2D) -> EncodeResult<&[u8]> {
         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe {
             src_tex.GetDesc(&mut src_desc);
@@ -1102,23 +968,6 @@ impl CpuNv12Converter {
             .ok_or_else(|| EncodeError::EncodeFailed("staging missing".into()))?
             .0;
 
-        let (crop_x, crop_y, crop_w, crop_h) = match crop {
-            Some(c) => {
-                let left = c.x.min(src_w.saturating_sub(2));
-                let top = c.y.min(src_h.saturating_sub(2));
-                let right =
-                    c.x.saturating_add(c.width)
-                        .min(src_w)
-                        .max(left.saturating_add(2).min(src_w));
-                let bottom =
-                    c.y.saturating_add(c.height)
-                        .min(src_h)
-                        .max(top.saturating_add(2).min(src_h));
-                (left, top, right - left, bottom - top)
-            }
-            None => (0, 0, src_w, src_h),
-        };
-
         let is_hdr = match src_desc.Format {
             DXGI_FORMAT_B8G8R8A8_UNORM => false,
             DXGI_FORMAT_R16G16B16A16_FLOAT => true,
@@ -1145,7 +994,7 @@ impl CpuNv12Converter {
         let out_w = self.out_width as usize;
         let out_h = self.out_height as usize;
         let y_plane_len = out_w * out_h;
-        let dst = fit_rect(crop_w, crop_h, self.out_width, self.out_height);
+        let dst = fit_rect(src_w, src_h, self.out_width, self.out_height);
         let (dst_x, dst_y) = (dst.left as usize, dst.top as usize);
         let (dst_w, dst_h) = (
             (dst.right - dst.left) as usize,
@@ -1177,7 +1026,7 @@ impl CpuNv12Converter {
 
             // Fast integer BT.709 studio-range RGB -> NV12 conversion.
             for dy in 0..dst_h {
-                let sy = (crop_y as usize) + (dy * (crop_h as usize)) / dst_h;
+                let sy = (dy * (src_h as usize)) / dst_h;
                 let row_off = sy * row_pitch;
                 let y_off = (dst_y + dy) * out_w + dst_x;
                 let y_row = &mut y_plane[y_off..y_off + dst_w];
@@ -1188,10 +1037,9 @@ impl CpuNv12Converter {
                     None
                 };
 
-                if !is_hdr && dst_w == crop_w as usize {
+                if !is_hdr && dst_w == src_w as usize {
                     // Nothing to scale: simple enough for the compiler to use SIMD.
-                    let start = row_off + crop_x as usize * 4;
-                    let row = &src_bytes[start..start + dst_w * 4];
+                    let row = &src_bytes[row_off..row_off + dst_w * 4];
                     let rgb = |px: &[u8]| [2, 1, 0].map(|i| i32::from(px[i]));
                     for (y, px) in y_row.iter_mut().zip(row.as_chunks::<4>().0) {
                         *y = luma_709(rgb(px));
@@ -1210,7 +1058,7 @@ impl CpuNv12Converter {
                 }
 
                 for dx in 0..dst_w {
-                    let sx = (crop_x as usize) + (dx * (crop_w as usize)) / dst_w;
+                    let sx = (dx * (src_w as usize)) / dst_w;
                     let rgb = read_rgb(row_off, sx);
                     y_row[dx] = luma_709(rgb);
                     if let Some(ref mut uv) = uv_row {
@@ -1345,17 +1193,17 @@ mod tests {
         let (dev, ctx) = device(D3D_DRIVER_TYPE_WARP).expect("WARP");
         let mut conv = CpuNv12Converter::new(dev.clone(), ctx, 64, 32);
         let sdr = solid(&dev, 64, 32, DXGI_FORMAT_B8G8R8A8_UNORM, &SDR_RED);
-        let out = conv.convert_to_nv12_bytes(&sdr, None).expect("sdr");
+        let out = conv.convert_to_nv12_bytes(&sdr).expect("sdr");
         assert_near(yuv(out, 64, 32, 2, 2), RED_709, 2);
 
         // Windows can switch HDR on during a recording: another format, the same size.
         let hdr = solid(&dev, 64, 32, DXGI_FORMAT_R16G16B16A16_FLOAT, &HDR_RED);
-        let out = conv.convert_to_nv12_bytes(&hdr, None).expect("hdr on");
+        let out = conv.convert_to_nv12_bytes(&hdr).expect("hdr on");
         let [y, _, v] = yuv(out, 64, 32, 32, 16);
         assert!(y > 50 && v > 200, "HDR red must stay red: {y} {v}");
 
         let hdr = solid(&dev, 32, 32, DXGI_FORMAT_R16G16B16A16_FLOAT, &HDR_RED);
-        let out = conv.convert_to_nv12_bytes(&hdr, None).expect("hdr");
+        let out = conv.convert_to_nv12_bytes(&hdr).expect("hdr");
         let [y, u, v] = yuv(out, 64, 32, 32, 16);
         assert!(
             y > 50 && u < 115 && v > 200,
@@ -1393,15 +1241,15 @@ mod tests {
             }
         };
         let Ok(mut conv) =
-            GpuNv12Converter::new(dev.clone(), ctx.clone(), (256, 256), (512, 256), false, 2)
+            GpuNv12Converter::new(dev.clone(), ctx.clone(), (256, 256), (512, 256), false)
         else {
             return;
         };
         let red = solid(&dev, 256, 256, DXGI_FORMAT_B8G8R8A8_UNORM, &SDR_RED);
         let nv12 = conv
-            .convert_to_nv12(&red, ColorSpace::SdrRec709, HdrMode::ToneMapSdr, None)
+            .convert_to_nv12(&red, ColorSpace::SdrRec709, HdrMode::ToneMapSdr, |_| false)
             .expect("convert");
-        let (bytes, pitch) = read(&nv12);
+        let (bytes, pitch) = read(conv.texture(nv12));
         let exact = if conv.shaders.is_some() { 0 } else { 3 };
         assert_near(yuv(&bytes, pitch, 256, 256, 128), RED_709, exact);
         assert_near(yuv(&bytes, pitch, 256, 20, 128), BLACK, exact);
@@ -1410,14 +1258,14 @@ mod tests {
         // pixel 64 belongs to its middle.
         if conv.shaders.is_some() {
             let mut large =
-                GpuNv12Converter::new(dev.clone(), ctx.clone(), (16, 16), (128, 128), false, 2)
+                GpuNv12Converter::new(dev.clone(), ctx.clone(), (16, 16), (128, 128), false)
                     .expect("converter");
             let row: Vec<u8> = (0..16).flat_map(|x| [0, 0, x * 16, 255]).collect();
             let ramp = repeated_row(&dev, 16, 16, DXGI_FORMAT_B8G8R8A8_UNORM, &row);
             let nv12 = large
-                .convert_to_nv12(&ramp, ColorSpace::SdrRec709, HdrMode::ToneMapSdr, None)
+                .convert_to_nv12(&ramp, ColorSpace::SdrRec709, HdrMode::ToneMapSdr, |_| false)
                 .expect("convert");
-            let (bytes, pitch) = read(&nv12);
+            let (bytes, pitch) = read(large.texture(nv12));
             let red: f32 = (64.5 / 8.0 - 0.5) * 16.0;
             let [_, _, v] = yuv(&bytes, pitch, 128, 64, 64);
             let want = 128.0 + 112.0 * red / 255.0;
@@ -1427,21 +1275,32 @@ mod tests {
         // The same picture from the driver's video processor.
         conv.shaders = None;
         let nv12 = conv
-            .convert_to_nv12(&red, ColorSpace::SdrRec709, HdrMode::ToneMapSdr, None)
+            .convert_to_nv12(&red, ColorSpace::SdrRec709, HdrMode::ToneMapSdr, |_| false)
             .expect("convert");
-        let (bytes, pitch) = read(&nv12);
+        let (bytes, pitch) = read(conv.texture(nv12));
         assert_near(yuv(&bytes, pitch, 256, 256, 128), RED_709, 3);
 
+        // A picture the encoder still reads is never drawn over.
+        let next = conv
+            .convert_to_nv12(&red, ColorSpace::SdrRec709, HdrMode::ToneMapSdr, |i| i == 0)
+            .expect("convert");
+        assert_eq!((nv12, next, conv.pool.len()), (0, 1, 2));
+
         let Ok(mut conv) =
-            GpuNv12Converter::new(dev.clone(), ctx.clone(), (256, 256), (256, 256), true, 2)
+            GpuNv12Converter::new(dev.clone(), ctx.clone(), (256, 256), (256, 256), true)
         else {
             return;
         };
         let red = solid(&dev, 256, 256, DXGI_FORMAT_R16G16B16A16_FLOAT, &HDR_RED);
         let p010 = conv
-            .convert_to_nv12(&red, ColorSpace::ScRgbLinear, HdrMode::PreserveHdr10, None)
+            .convert_to_nv12(
+                &red,
+                ColorSpace::ScRgbLinear,
+                HdrMode::PreserveHdr10,
+                |_| false,
+            )
             .expect("convert HDR");
-        let (bytes, pitch) = read(&p010);
+        let (bytes, pitch) = read(conv.texture(p010));
         let ten_bit = |at: usize| i32::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]) >> 6);
         let uv = pitch * 256 + 64 * pitch + 256;
         // BT.2020 PQ, 10 bit, for 200 nit BT.709 red.

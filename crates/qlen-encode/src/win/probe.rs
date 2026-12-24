@@ -18,6 +18,7 @@ static MF_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 pub fn ensure_mf_started() -> EncodeResult<()> {
     let res = MF_INIT.get_or_init(|| unsafe {
         let _ = CoIncrementMTAUsage();
+        qlen_core::check_media_parts()?;
         MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup failed: {e}"))
     });
     match res {
@@ -78,8 +79,6 @@ pub fn probe_hardware_encoders() -> EncodeResult<Vec<EncoderCapability>> {
                 hardware_accelerated: true,
                 zero_copy_gpu: true,
                 supports_hdr10,
-                max_width: 4096,
-                max_height: 2160,
             });
         }
     }
@@ -96,8 +95,6 @@ pub fn probe_hardware_encoders() -> EncodeResult<Vec<EncoderCapability>> {
                     hardware_accelerated: false,
                     zero_copy_gpu: false,
                     supports_hdr10: false,
-                    max_width: 4096,
-                    max_height: 2160,
                 });
             }
         }

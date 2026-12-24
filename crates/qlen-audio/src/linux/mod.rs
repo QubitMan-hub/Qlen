@@ -29,8 +29,7 @@ impl AudioBackend for LinuxAudioBackend {
         Ok(out)
     }
 
-    fn bluetooth_headset_warning(&self) -> Option<String> {
-        let devs = self.list_devices().ok()?;
+    fn bluetooth_headset_warning(&self, devs: &[AudioDeviceInfo]) -> Option<String> {
         let def_out = devs
             .iter()
             .find(|d| !d.is_input && d.is_default && d.is_bluetooth)?;

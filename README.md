@@ -30,19 +30,19 @@ Got tired of screen recorders turning my PC into a space heater, chewing through
 
 | Metric | Qlen |
 | :--- | :--- |
-| **In the tray, replay off** | `0.00%` CPU, `~3 MB` private RAM |
+| **In the tray, replay off** | `0.00%` CPU, `~2 MB` private RAM |
 | **Replay armed, on the desktop** | `2 to 3%` CPU with 3 audio tracks, `~1.3%` without audio (HEVC `~3.3%`, 120 fps `~4%`) |
 | **Replay armed, in a real game** | `4 to 5%` CPU, measured over a one-hour session |
-| **RAM while replay is armed** | `~200 MB` for graphics driver and encoder, plus the clip itself: up to `~300 MB` for 2 minutes of fast motion, far less on a calm screen |
+| **RAM while replay is armed** | `~170 MB` for graphics driver and encoder, plus the clip itself: up to `~300 MB` for 2 minutes of fast motion, far less on a calm screen |
 | **UI window when closed** | `0 MB` RAM (on-demand OS WebView exits cleanly) |
 | **SSD writes while replay-armed** | `0 bytes` (RAM ring buffer) |
 | **Instant Replay save time** | `~30 ms` for 10 seconds, `~0.5 s` for a full 2 minutes of fast gameplay (300 MB) |
 | **Discord 10 MB export** | `~5 s` for a 15-second clip |
-| **Binary size** | `~3.9 MB` single `Qlen.exe` |
+| **Binary size** | `~3.7 MB` single `Qlen.exe` |
 
 ## Platforms
 
-- **Windows 10/11 (x64):** Tested on real hardware. This is the main release.
+- **Windows 10/11 (x64):** Tested on real hardware. This is the main release. Needs nothing else installed, except on Windows N: add the free Media Feature Pack there (Settings > System > Optional features).
 - **Linux (x86_64 and ARM64), preview:** Records X11 and Wayland screens with VA-API or NVENC, in SDR. Tested on Ubuntu 24.04 inside WSL2 with an Intel GPU, not on a native Linux desktop yet.
   - Needs `libwebkit2gtk-4.1`, PipeWire, FFmpeg 5 to 8, and the VA-API or NVIDIA driver of your graphics card. Playing clips in Qlen needs `gstreamer1.0-libav`, copying them needs `xclip` or `wl-clipboard`.
   - Wayland desktops ask once which screen to share. If yours has no global shortcuts, bind `Qlen record` and `Qlen clip` to keys in its keyboard settings.

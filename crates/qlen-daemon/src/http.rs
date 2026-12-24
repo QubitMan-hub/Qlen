@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -5,15 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use qlen_audio::default_backend as default_audio_backend;
 use qlen_capture::default_backend as default_capture_backend;
 use qlen_core::{
     check_github_release, download_verify_and_apply_update, sanitize_config, save_config_atomic,
-    sidecar_path_for_clip, AppConfig, CaptureModeKind, ClipSidecar, MarkerKind, TimelineMarker,
-    VideoCodec, DEFAULT_GITHUB_REPO,
+    sidecar_path_for_clip, AppConfig, CaptureModeKind, ClipSidecar, MarkerKind, RecorderState,
+    TimelineMarker, VideoCodec, DEFAULT_GITHUB_REPO,
 };
 use qlen_encode::{default_backend as default_encode_backend, EncoderCapability};
 use qlen_export::{
@@ -23,8 +24,8 @@ use qlen_export::{
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::engine::free_disk_bytes;
-use crate::ipc::{DaemonRuntime, IpcCommand};
+use crate::engine::{free_disk_bytes, release_unused_memory};
+use crate::ipc::{constant_time_eq, DaemonRuntime, IpcCommand};
 use crate::runner::{
     desktop_shortcut_exists, desktop_shortcut_path, desktop_shortcut_supported, pick_folder,
     set_desktop_shortcut, sync_autostart,
@@ -132,10 +133,7 @@ impl LoopbackHttpServer {
         config_path: PathBuf,
         config: Arc<Mutex<AppConfig>>,
     ) -> std::io::Result<Self> {
-        let rt = Arc::new(DaemonRuntime::new_live(
-            Arc::clone(&config),
-            default_clips_dir,
-        ));
+        let rt = Arc::new(DaemonRuntime::new(Arc::clone(&config), default_clips_dir));
         Self::start_with_runtime(token, config_path, config, rt)
     }
 
@@ -160,8 +158,9 @@ impl LoopbackHttpServer {
             config_path,
             config,
             runtime,
-            export_in_flight: Arc::new(AtomicBool::new(false)),
+            export_in_flight: AtomicBool::new(false),
             export_job: ExportJob::default(),
+            library: Mutex::default(),
         });
 
         // True event-driven blocking accept() -> 0 wakeups/sec and 0.000% CPU while idle.
@@ -234,27 +233,31 @@ struct HttpState {
     config_path: PathBuf,
     config: Arc<Mutex<AppConfig>>,
     runtime: Arc<DaemonRuntime>,
-    export_in_flight: Arc<AtomicBool>,
+    export_in_flight: AtomicBool,
     export_job: ExportJob,
+    library: Mutex<LibraryCache>,
 }
 
-struct ExportLockGuard {
-    flag: Arc<AtomicBool>,
-}
+/// What the library already knows about each file, by name. It is read again when the size or time
+/// of the file or its sidecar changed.
+type LibraryCache = HashMap<String, (FileVersion, ClipListItem)>;
+type FileVersion = (u64, Option<SystemTime>, Option<SystemTime>);
 
-impl ExportLockGuard {
-    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
-        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| Self {
-                flag: Arc::clone(flag),
-            })
+struct ExportLockGuard<'a>(&'a HttpState);
+
+impl<'a> ExportLockGuard<'a> {
+    fn try_acquire(state: &'a HttpState) -> Option<Self> {
+        let free = !state.export_in_flight.swap(true, Ordering::AcqRel);
+        free.then_some(Self(state))
     }
 }
 
-impl Drop for ExportLockGuard {
+impl Drop for ExportLockGuard<'_> {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
+        self.0.export_in_flight.store(false, Ordering::Release);
+        if self.0.runtime.live_status().state == RecorderState::Idle {
+            release_unused_memory();
+        }
     }
 }
 
@@ -488,6 +491,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                 200,
                 cors,
                 &serde_json::json!({
+                    "os": std::env::consts::OS,
                     "desktop_picks_screen": qlen_capture::desktop_picks_screen(),
                     "monitors": monitors.into_iter().map(|m| serde_json::json!({
                         "id": m.id, "name": m.name, "width": m.width, "height": m.height,
@@ -502,7 +506,11 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
         }
         ("GET", "/api/clips") => {
             let active_path = state.runtime.live_status().active_output_path;
-            let clips = scan_clips_dir(&clips_dir, active_path.as_deref());
+            let clips = scan_clips_dir(
+                &clips_dir,
+                active_path.as_deref(),
+                &mut state.library.lock(),
+            );
             let total_bytes: u64 = clips.iter().map(|c| c.size_bytes).sum();
             let max_gb = state.config.lock().retention_max_gb;
             write_json_response(
@@ -599,14 +607,14 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
         }
         ("POST", "/api/screen/pick") => {
             let cfg = state.config.lock().clone();
-            match state.runtime.engine().map(|e| e.pick_screen_again(&cfg)) {
-                Some(Err(e)) => write_json_response(
+            match state.runtime.engine().pick_screen_again(&cfg) {
+                Err(e) => write_json_response(
                     &mut stream,
                     400,
                     cors,
                     &serde_json::json!({ "ok": false, "error": e }),
                 ),
-                _ => {
+                Ok(()) => {
                     write_json_response(&mut stream, 200, cors, &serde_json::json!({ "ok": true }))
                 }
             }
@@ -650,15 +658,6 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                 &serde_json::json!({ "ok": false, "error": e }),
             ),
         },
-        ("GET", "/api/diagnostics") => {
-            let text = build_redacted_diagnostics_report(state);
-            write_json_response(
-                &mut stream,
-                200,
-                cors,
-                &serde_json::json!({ "ok": true, "text": text }),
-            )
-        }
         ("POST", "/api/diagnostics/copy") => {
             let text = build_redacted_diagnostics_report(state);
             let copied = qlen_export::copy_text_to_clipboard(&text).is_ok();
@@ -787,7 +786,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
             let monitors = cap.enumerate_monitors().unwrap_or_default();
             let encoders = video_encoders();
             let audio_devices = aud.list_devices().unwrap_or_default();
-            let bt_warning = aud.bluetooth_headset_warning();
+            let bt_warning = aud.bluetooth_headset_warning(&audio_devices);
             write_json_response(
                 &mut stream,
                 200,
@@ -803,7 +802,6 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                     "audio_devices": audio_devices,
                     "bluetooth_warning": bt_warning,
                     "app_audio_supported": app_audio_supported(),
-                    "desktop_picks_screen": qlen_capture::desktop_picks_screen(),
                 }),
             )
         }
@@ -827,7 +825,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
             ),
         },
         ("POST", "/api/trim") => {
-            let Some(_guard) = ExportLockGuard::try_acquire(&state.export_in_flight) else {
+            let Some(_guard) = ExportLockGuard::try_acquire(state) else {
                 return write_json_response(
                     &mut stream,
                     409,
@@ -835,8 +833,9 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
                     &serde_json::json!({ "error": "Another trim or share export is already running." }),
                 );
             };
+            state.export_job.reset();
             match serde_json::from_slice::<TrimBody>(&body) {
-                Ok(req) => match run_lossless_trim(&clips_dir, &req) {
+                Ok(req) => match run_lossless_trim(&clips_dir, &req, &state.export_job) {
                     Ok(val) => write_json_response(&mut stream, 200, cors, &val),
                     Err(e) => write_json_response(
                         &mut stream,
@@ -854,7 +853,7 @@ fn handle_http_client(mut stream: TcpStream, state: &HttpState) -> std::io::Resu
             }
         }
         ("POST", "/api/share") => {
-            let Some(_guard) = ExportLockGuard::try_acquire(&state.export_in_flight) else {
+            let Some(_guard) = ExportLockGuard::try_acquire(state) else {
                 return write_json_response(
                     &mut stream,
                     409,
@@ -1076,7 +1075,6 @@ fn serve_media_range(
     let total_len = file.metadata()?.len();
     let content_type = match path.extension().and_then(|e| e.to_str()) {
         Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
         _ => "video/mp4",
     };
     let cors_hdr = cors_header_line(cors);
@@ -1308,14 +1306,14 @@ fn build_redacted_diagnostics_report(state: &HttpState) -> String {
         ));
     }
     lines.push(format!("Audio Devices ({}):", audio_devs.len()));
-    for d in audio_devs {
+    for d in &audio_devs {
         let kind = if d.is_input { "MIC" } else { "OUT" };
         lines.push(format!(
             "  - [{kind}] {} ({}Hz, {}ch, bt={}, default={})",
             d.name, d.native_sample_rate_hz, d.native_channels, d.is_bluetooth, d.is_default
         ));
     }
-    if let Some(bt_warn) = aud.bluetooth_headset_warning() {
+    if let Some(bt_warn) = aud.bluetooth_headset_warning(&audio_devs) {
         lines.push(format!("Bluetooth Warning: {bt_warn}"));
     }
     lines.push("--- Recent Log (last 40 lines) ---".to_string());
@@ -1324,7 +1322,11 @@ fn build_redacted_diagnostics_report(state: &HttpState) -> String {
     redact_diagnostics_text(&lines.join("\n"))
 }
 
-fn scan_clips_dir(dir: &Path, active_output_path: Option<&str>) -> Vec<ClipListItem> {
+fn scan_clips_dir(
+    dir: &Path,
+    active_output_path: Option<&str>,
+    known: &mut LibraryCache,
+) -> Vec<ClipListItem> {
     let active_file_name = active_output_path
         .and_then(|p| Path::new(p).file_name())
         .and_then(|n| n.to_str());
@@ -1332,28 +1334,35 @@ fn scan_clips_dir(dir: &Path, active_output_path: Option<&str>) -> Vec<ClipListI
     let Ok(entries) = fs::read_dir(dir) else {
         return out;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    let files: HashMap<String, fs::Metadata> = entries
+        .flatten()
+        .filter_map(|e| Some((e.file_name().into_string().ok()?, e.metadata().ok()?)))
+        .collect();
+    known.retain(|name, _| files.contains_key(name));
+    for (file_name, meta) in &files {
+        let path = dir.join(file_name);
         let is_gif = match path.extension().and_then(|e| e.to_str()) {
             Some("mp4") => false,
             Some("gif") => true,
             _ => continue,
         };
-        let Some(file_name) = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(ToOwned::to_owned)
-        else {
-            continue;
-        };
         // Skip the actively-recording fMP4 until recording stops and it is finalized.
-        if active_file_name.is_some_and(|active| active.eq_ignore_ascii_case(&file_name)) {
+        if active_file_name.is_some_and(|active| active.eq_ignore_ascii_case(file_name)) {
             continue;
         }
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
+        let sidecar = sidecar_path_for_clip(&path);
+        let sidecar = sidecar
+            .file_name()
+            .and_then(|name| files.get(name.to_str()?));
+        let version = (
+            meta.len(),
+            meta.modified().ok(),
+            sidecar.and_then(|m| m.modified().ok()),
+        );
+        if let Some((_, item)) = known.get(file_name).filter(|(v, _)| *v == version) {
+            out.push(item.clone());
+            continue;
+        }
         let modified_unix_ms = meta
             .modified()
             .ok()
@@ -1367,6 +1376,8 @@ fn scan_clips_dir(dir: &Path, active_output_path: Option<&str>) -> Vec<ClipListI
         } else {
             load_or_probe_sidecar(&path).ok()
         };
+        // Another program may hold the file right now.
+        let is_final = is_gif || sc.is_some();
         let sc = sc.unwrap_or_else(|| {
             ClipSidecar::new(
                 file_name.clone(),
@@ -1383,11 +1394,11 @@ fn scan_clips_dir(dir: &Path, active_output_path: Option<&str>) -> Vec<ClipListI
         });
         let is_clip = file_name.contains("_clip")
             || (!file_name.contains("_rec") && sc.duration_ms > 0 && sc.duration_ms <= 180_000);
-        out.push(ClipListItem {
+        let item = ClipListItem {
             title: sc
                 .source_title
                 .unwrap_or_else(|| file_name.trim_end_matches(".mp4").to_string()),
-            file_name,
+            file_name: file_name.clone(),
             size_bytes: meta.len(),
             modified_unix_ms,
             duration_ms: sc.duration_ms,
@@ -1399,7 +1410,11 @@ fn scan_clips_dir(dir: &Path, active_output_path: Option<&str>) -> Vec<ClipListI
             capture_mode: sc.capture_mode,
             is_clip,
             markers: sc.markers,
-        });
+        };
+        if is_final {
+            known.insert(file_name.clone(), (version, item.clone()));
+        }
+        out.push(item);
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.modified_unix_ms));
     out
@@ -1414,18 +1429,21 @@ fn add_marker_to_clip(dir: &Path, req: &AddMarkerBody) -> Result<Vec<TimelineMar
     Ok(sc.markers)
 }
 
-fn run_lossless_trim(dir: &Path, req: &TrimBody) -> Result<serde_json::Value, String> {
+fn run_lossless_trim(
+    dir: &Path,
+    req: &TrimBody,
+    job: &ExportJob,
+) -> Result<serde_json::Value, String> {
     let src = safe_clip_path(dir, &req.file_name).ok_or_else(|| "invalid filename".to_string())?;
     let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
     let dst = unique_sibling_path(dir, stem, "_trim", "mp4");
-    let t0 = std::time::Instant::now();
-    let (rep, sc) = trim_clip(&src, &dst, req.start_ms, req.end_ms).map_err(|e| e.to_string())?;
+    let (rep, sc) =
+        trim_clip(&src, &dst, req.start_ms, req.end_ms, job).map_err(|e| e.to_string())?;
     Ok(serde_json::json!({
         "ok": true,
         "file_name": sc.clip_file,
         "duration_ms": rep.duration_ms,
         "bytes_written": rep.bytes_written,
-        "elapsed_ms": t0.elapsed().as_secs_f64() * 1000.0,
     }))
 }
 
@@ -1439,10 +1457,8 @@ fn safe_clip_path(dir: &Path, name: &str) -> Option<PathBuf> {
         return None;
     }
     let lower = name.to_ascii_lowercase();
-    let allowed_ext = lower.ends_with(".mp4")
-        || lower.ends_with(".qlen.json")
-        || lower.ends_with(".gif")
-        || lower.ends_with(".webp");
+    let allowed_ext =
+        lower.ends_with(".mp4") || lower.ends_with(".qlen.json") || lower.ends_with(".gif");
     if !allowed_ext {
         return None;
     }
@@ -1576,17 +1592,6 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1638,9 +1643,8 @@ mod tests {
         )
         .expect("mux");
 
-        let mut rt = DaemonRuntime::new(AppConfig::default());
-        rt.default_clips_dir = dir.path().to_path_buf();
-        let cfg = Arc::clone(&rt.config);
+        let cfg = Arc::new(Mutex::new(AppConfig::default()));
+        let rt = DaemonRuntime::new(Arc::clone(&cfg), dir.path().to_path_buf());
         let srv = LoopbackHttpServer::start_with_runtime(
             "secret-tok".into(),
             dir.path().join("config.json"),
@@ -1724,12 +1728,24 @@ mod tests {
         // 5. `_rec.mp4` recordings are classified as recordings (`is_clip = false`), not clips.
         let rec_mp4 = dir.path().join("Qlen_12345_rec.mp4");
         fs::copy(&mp4, &rec_mp4).expect("copy rec");
-        let scanned = scan_clips_dir(dir.path(), None);
-        let rec_item = scanned
-            .iter()
-            .find(|c| c.file_name == "Qlen_12345_rec.mp4")
-            .expect("rec listed");
-        assert!(!rec_item.is_clip);
+        let mut known = LibraryCache::new();
+        let mut rec_item = || {
+            scan_clips_dir(dir.path(), None, &mut known)
+                .into_iter()
+                .find(|c| c.file_name == "Qlen_12345_rec.mp4")
+        };
+        assert!(!rec_item().expect("rec listed").is_clip);
+
+        // 6. The second look comes from memory, but never misses a change.
+        let mark = AddMarkerBody {
+            file_name: "Qlen_12345_rec.mp4".into(),
+            t_ms: 1,
+            label: None,
+        };
+        add_marker_to_clip(dir.path(), &mark).expect("mark");
+        assert_eq!(rec_item().expect("rec listed").markers.len(), 1);
+        fs::remove_file(&rec_mp4).expect("delete");
+        assert!(rec_item().is_none());
     }
 
     #[test]

@@ -433,10 +433,6 @@ impl PipeWireAudioStream {
             AudioSourceSpec::SystemLoopback => {
                 set_prop("stream.capture.sink", "true");
             }
-            AudioSourceSpec::LoopbackDevice(id) => {
-                set_prop("stream.capture.sink", "true");
-                set_prop("target.object", id);
-            }
             AudioSourceSpec::ProcessLoopback { .. } => {}
             AudioSourceSpec::DefaultMic => {}
             AudioSourceSpec::MicDevice(id) => {

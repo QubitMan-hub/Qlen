@@ -5,12 +5,12 @@ use std::path::Path;
 
 use bytes::Bytes;
 use qlen_core::{
-    sidecar_path_for_clip, write_fast_start_mp4_to_path, AudioCodec, AudioTrackConfig,
-    BitstreamFormat, CaptureModeKind, ClipSidecar, ColorSpace, EncodedPacket, MediaKind, MuxReport,
-    VideoCodec, VideoTrackConfig,
+    copy_to_fast_start_mp4, sidecar_path_for_clip, AudioCodec, AudioTrackConfig, BitstreamFormat,
+    CaptureModeKind, ClipSidecar, ColorSpace, EncodedPacket, FilePart, MediaKind, MuxReport,
+    SourceFile, VideoCodec, VideoTrackConfig,
 };
 
-use crate::{ExportError, ExportResult};
+use crate::{ExportError, ExportJob, ExportResult};
 
 const MAX_MOOV_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_MOOF_BYTES: u64 = 16 * 1024 * 1024;
@@ -84,8 +84,9 @@ pub fn trim_clip(
     output: &Path,
     start_ms: u64,
     end_ms: u64,
+    job: &ExportJob,
 ) -> ExportResult<(MuxReport, ClipSidecar)> {
-    let (report, actual_start_ms) = lossless_trim_mp4(input, output, start_ms, end_ms)?;
+    let (report, actual_start_ms, kept) = lossless_trim_mp4(input, output, start_ms, end_ms, job)?;
     let mut sc = load_or_probe_sidecar(input)?;
     sc.clip_file = output
         .file_name()
@@ -94,7 +95,6 @@ pub fn trim_clip(
         .to_string();
     sc.duration_ms = report.duration_ms;
     // A track without sound in this part, such as a microphone that was off, is not in the copy.
-    let kept = probe_mp4(output)?.audio_track_names;
     if kept.len() != usize::from(sc.audio_tracks) {
         sc.audio_tracks = kept.len().min(255) as u8;
         sc.audio_track_names = kept;
@@ -124,8 +124,7 @@ fn open_and_parse(path: &Path) -> ExportResult<(File, u64, ParsedMp4)> {
     Ok((file, file_len, parsed))
 }
 
-/// Frame rate from the median sample duration. The muxer rounds short gaps up to one frame at
-/// this rate, so a wrong value would stretch the clip.
+/// Frame rate from the median sample duration.
 fn median_fps(samples: &[ParsedSample]) -> u32 {
     let mut d: Vec<u32> = samples.iter().map(|s| s.duration_us).collect();
     if d.is_empty() {
@@ -138,23 +137,24 @@ fn median_fps(samples: &[ParsedSample]) -> u32 {
 
 /// Pure-Rust, zero-dependency, streaming keyframe-accurate lossless MP4 & fMP4 trimmer.
 ///
-/// Streams directly from disk (never calls `fs::read()` on multi-GB recordings) and supports BOTH
-/// standard Fast-Start MP4s (`stsz`/`stco`/`co64`) and fragmented fMP4s (`moof`/`traf`/`trun`),
+/// Copies from file to file (a recording can be larger than the memory) and supports BOTH standard Fast-Start MP4s (`stsz`/`stco`/`co64`) and fragmented fMP4s (`moof`/`traf`/`trun`),
 /// anchoring the cut cleanly on the nearest video IDR keyframe at or before `start_ms`.
-/// Returns the mux report and the source time, in ms, where the new clip really starts.
+/// Returns the mux report, the source time, in ms, where the new clip really starts, and the names
+/// of the audio tracks it has.
 pub fn lossless_trim_mp4(
     input_path: &Path,
     output_path: &Path,
     start_ms: u64,
     end_ms: u64,
-) -> ExportResult<(MuxReport, u64)> {
+    job: &ExportJob,
+) -> ExportResult<(MuxReport, u64, Vec<String>)> {
     if end_ms <= start_ms {
         return Err(ExportError::Failed(
             "trim end_ms must be greater than start_ms".into(),
         ));
     }
 
-    let (mut file, file_len, parsed) = open_and_parse(input_path)?;
+    let (file, file_len, parsed) = open_and_parse(input_path)?;
 
     let video = parsed
         .video
@@ -176,7 +176,10 @@ pub fn lossless_trim_mp4(
 
     let origin_pts_us = video.samples[start_sample_idx].pts_us;
     let origin_dts_us = video.samples[start_sample_idx].dts_us;
-    let mut packets: Vec<EncodedPacket> = Vec::new();
+    let most = video.samples.len() - start_sample_idx
+        + parsed.audio.iter().map(|a| a.samples.len()).sum::<usize>();
+    let mut packets: Vec<EncodedPacket> = Vec::with_capacity(most);
+    let mut parts: Vec<FilePart> = Vec::with_capacity(most);
 
     // Pictures are stored in decode order, which is not the order they are shown in.
     for s in video.samples.iter().skip(start_sample_idx) {
@@ -194,12 +197,7 @@ pub fn lossless_trim_mp4(
                 "MP4 sample offset out of bounds".into(),
             ));
         }
-        let mut buf = vec![0u8; s.size as usize];
-        file.seek(SeekFrom::Start(s.offset))
-            .map_err(|e| ExportError::Failed(format!("seek video sample: {e}")))?;
-        file.read_exact(&mut buf)
-            .map_err(|e| ExportError::Failed(format!("read video sample: {e}")))?;
-
+        parts.push(s.part());
         packets.push(EncodedPacket {
             track_id: 0,
             media: MediaKind::Video,
@@ -211,7 +209,7 @@ pub fn lossless_trim_mp4(
                 VideoCodec::Av1 => BitstreamFormat::Raw,
                 VideoCodec::H264 | VideoCodec::Hevc => BitstreamFormat::LengthPrefixed4,
             },
-            data: Bytes::from(buf),
+            data: Bytes::new(),
         });
     }
 
@@ -222,14 +220,15 @@ pub fn lossless_trim_mp4(
     }
 
     let mut audio_cfgs = Vec::new();
-    for (a_idx, atrack) in parsed.audio.iter().enumerate() {
+    for (a_idx, atrack) in parsed.audio.into_iter().enumerate() {
         let track_id = (1 + a_idx) as u8;
-        let mut cfg = atrack.config.clone();
+        let mut cfg = atrack.config;
         cfg.track_id = track_id;
         let mut added = false;
 
         for s in &atrack.samples {
-            if s.pts_us < origin_pts_us {
+            // A packet belongs to the side that has most of it.
+            if s.pts_us + i64::from(s.duration_us / 2) < origin_pts_us {
                 continue;
             }
             if s.pts_us > end_us {
@@ -239,11 +238,8 @@ pub fn lossless_trim_mp4(
             if end > file_len {
                 continue;
             }
-            let mut buf = vec![0u8; s.size as usize];
-            if file.seek(SeekFrom::Start(s.offset)).is_err() || file.read_exact(&mut buf).is_err() {
-                continue;
-            }
-            let rebased_pts = s.pts_us.saturating_sub(origin_pts_us);
+            parts.push(s.part());
+            let rebased_pts = s.pts_us.saturating_sub(origin_pts_us).max(0);
             packets.push(EncodedPacket {
                 track_id,
                 media: MediaKind::Audio,
@@ -252,7 +248,7 @@ pub fn lossless_trim_mp4(
                 duration_us: s.duration_us,
                 is_keyframe: true,
                 format: BitstreamFormat::Raw,
-                data: Bytes::from(buf),
+                data: Bytes::new(),
             });
             added = true;
         }
@@ -261,9 +257,19 @@ pub fn lossless_trim_mp4(
         }
     }
 
-    let report = write_fast_start_mp4_to_path(output_path, &video.config, &audio_cfgs, &packets)
-        .map_err(|e| ExportError::Failed(format!("lossless trim mux failed: {e}")))?;
-    Ok((report, (origin_pts_us / 1_000).max(0) as u64))
+    drop(video.samples);
+    let source = SourceFile {
+        file: &file,
+        parts: &parts,
+        cancelled: &|| job.check_cancelled().is_err(),
+    };
+    let report = copy_to_fast_start_mp4(output_path, &video.config, &audio_cfgs, &packets, &source)
+        .map_err(|e| match job.check_cancelled() {
+            Err(cancelled) => cancelled,
+            Ok(()) => ExportError::Failed(format!("lossless trim mux failed: {e}")),
+        })?;
+    let names = audio_cfgs.into_iter().map(|a| a.name).collect();
+    Ok((report, (origin_pts_us / 1_000).max(0) as u64, names))
 }
 
 struct ParsedSample {
@@ -273,6 +279,15 @@ struct ParsedSample {
     pts_us: i64,
     duration_us: u32,
     is_keyframe: bool,
+}
+
+impl ParsedSample {
+    fn part(&self) -> FilePart {
+        FilePart {
+            offset: self.offset,
+            len: self.size,
+        }
+    }
 }
 
 struct ParsedVideoTrack {
@@ -1007,7 +1022,7 @@ fn parse_stsz(stsz: &[u8]) -> Vec<u32> {
     if uniform != 0 {
         return vec![uniform; count.min(MAX_SAMPLES)];
     }
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(stsz.len() / 4));
     let mut p = 12usize;
     for _ in 0..count {
         if p + 4 > stsz.len() {
@@ -1071,7 +1086,7 @@ fn parse_stss(stss: &[u8]) -> Vec<u32> {
         return Vec::new();
     }
     let count = u32::from_be_bytes([stss[4], stss[5], stss[6], stss[7]]) as usize;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(stss.len() / 4));
     let mut p = 8usize;
     for _ in 0..count {
         if p + 4 > stss.len() {
@@ -1093,7 +1108,7 @@ fn parse_stco(stco: &[u8]) -> Vec<u64> {
         return Vec::new();
     }
     let count = u32::from_be_bytes([stco[4], stco[5], stco[6], stco[7]]) as usize;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(stco.len() / 4));
     let mut p = 8usize;
     for _ in 0..count {
         if p + 4 > stco.len() {
@@ -1115,7 +1130,7 @@ fn parse_co64(co64: &[u8]) -> Vec<u64> {
         return Vec::new();
     }
     let count = u32::from_be_bytes([co64[4], co64[5], co64[6], co64[7]]) as usize;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(co64.len() / 8));
     let mut p = 8usize;
     for _ in 0..count {
         if p + 8 > co64.len() {
@@ -1141,7 +1156,7 @@ fn parse_stsc(stsc: &[u8]) -> Vec<(u32, u32)> {
         return Vec::new();
     }
     let count = u32::from_be_bytes([stsc[4], stsc[5], stsc[6], stsc[7]]) as usize;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(stsc.len() / 12));
     let mut p = 8usize;
     for _ in 0..count {
         if p + 12 > stsc.len() {
@@ -1185,8 +1200,25 @@ fn expand_sample_offsets(sizes: &[u32], chunk_offsets: &[u64], stsc: &[(u32, u32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qlen_core::inspect_mp4;
+    use qlen_core::{inspect_mp4, write_fast_start_mp4_to_path};
     use tempfile::tempdir;
+
+    fn job() -> ExportJob {
+        ExportJob::default()
+    }
+
+    #[test]
+    fn a_table_that_claims_too_much_is_cut_to_its_box() {
+        // Four billion entries in a box of 20 bytes. Reserving room for them would end the app.
+        let mut table = [0u8; 20];
+        table[4..12].copy_from_slice(&[0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(parse_stsz(&table).len(), 2);
+        table[4..8].copy_from_slice(&[0xFF; 4]);
+        assert_eq!(parse_stss(&table).len(), 3);
+        assert_eq!(parse_stco(&table).len(), 3);
+        assert_eq!(parse_co64(&table).len(), 1);
+        assert_eq!(parse_stsc(&table).len(), 1);
+    }
 
     #[test]
     fn lossless_trim_anchors_on_keyframe_and_preserves_audio_zero_reencode() {
@@ -1203,7 +1235,7 @@ mod tests {
         // 5 seconds at 30 fps (150 frames), keyframes every 1s (0s, 1s, 2s, 3s, 4s).
         let mut pkts = Vec::new();
         for i in 0..150i64 {
-            let pts_us = i * 33_333;
+            let pts_us = i * 1_000_000 / 30;
             let is_kf = i % 30 == 0;
             pkts.push(EncodedPacket {
                 track_id: 0,
@@ -1232,7 +1264,7 @@ mod tests {
         write_fast_start_mp4_to_path(&src, &vcfg, &acfg, &pkts).expect("write src");
 
         // Trim [1500 ms, 4000 ms] -> anchors cleanly on 1000 ms IDR keyframe!
-        let (rep, start_ms) = lossless_trim_mp4(&src, &dst, 1_500, 4_000).expect("trim");
+        let (rep, start_ms, _) = lossless_trim_mp4(&src, &dst, 1_500, 4_000, &job()).expect("trim");
         assert_eq!(start_ms, 1_000);
         assert!(rep.first_video_sample_is_keyframe);
         assert_eq!(rep.audio_tracks, 1);
@@ -1288,7 +1320,7 @@ mod tests {
         }
         fw.finalize().expect("finalize fmp4");
 
-        let (rep, _) = lossless_trim_mp4(&src, &dst, 1_100, 2_900).expect("trim fmp4");
+        let (rep, ..) = lossless_trim_mp4(&src, &dst, 1_100, 2_900, &job()).expect("trim fmp4");
         assert!(rep.first_video_sample_is_keyframe);
         assert_eq!(rep.audio_tracks, 1);
         let info = inspect_mp4(&std::fs::read(&dst).expect("read dst")).expect("inspect dst");
@@ -1357,7 +1389,7 @@ mod tests {
         packets.extend((0..40).map(|i| packet(2, i * 21_333)));
         write_fast_start_mp4_to_path(&src, &video, &[game, mic], &packets).expect("clip");
 
-        let (_, sc) = trim_clip(&src, &dst, 2_000, 3_000).expect("trim");
+        let (_, sc) = trim_clip(&src, &dst, 2_000, 3_000, &job()).expect("trim");
         assert_eq!(
             (sc.audio_tracks, sc.audio_track_names),
             (1, vec!["Game".into()])
@@ -1398,7 +1430,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let (src, dst) = (dir.path().join("a.mp4"), dir.path().join("b.mp4"));
         write_silent_clip(&src, 120, 480, ColorSpace::Hdr10PqRec2020);
-        lossless_trim_mp4(&src, &dst, 1_000, 3_000).expect("trim");
+        lossless_trim_mp4(&src, &dst, 1_000, 3_000, &job()).expect("trim");
         let info = probe_mp4(&dst).expect("probe");
         assert_eq!(info.fps, 120);
         assert!((1_950..=2_050).contains(&info.duration_ms), "{info:?}");
@@ -1439,7 +1471,7 @@ mod tests {
         let cfg = VideoTrackConfig::new_h264(1280, 720, 30, 1);
         write_fast_start_mp4_to_path(&src, &cfg, &[], &pkts).expect("clip");
 
-        lossless_trim_mp4(&src, &dst, 1_100, 3_000).expect("trim");
+        lossless_trim_mp4(&src, &dst, 1_100, 3_000, &job()).expect("trim");
         let (_, _, parsed) = open_and_parse(&dst).expect("parse");
         let shown: Vec<i64> = parsed
             .video
@@ -1464,7 +1496,7 @@ mod tests {
         sc.add_marker(2_500, qlen_core::MarkerKind::Bookmark, None);
         sc.save_atomic(&sidecar_path_for_clip(&src)).expect("save");
         // Asked for 1.9 s, the cut lands on the keyframe at 1.0 s.
-        let (_, out) = trim_clip(&src, &dst, 1_900, 4_000).expect("trim");
+        let (_, out) = trim_clip(&src, &dst, 1_900, 4_000, &job()).expect("trim");
         assert_eq!(out.markers[0].t_ms, 1_500);
     }
 }

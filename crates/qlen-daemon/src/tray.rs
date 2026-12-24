@@ -56,7 +56,8 @@ pub mod win {
         visual: TrayVisualState,
         status_label: String,
         callback: Option<TrayCallback>,
-        current_icon: Option<isize>,
+        /// The icon that is shown, and the state it stands for.
+        current_icon: Option<(isize, TrayVisualState)>,
         hotkeys: qlen_core::HotkeyConfig,
     }
 
@@ -220,7 +221,7 @@ pub mod win {
                 ..Default::default()
             };
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-            if let Some(prev_icon) = shared().lock().current_icon.take() {
+            if let Some((prev_icon, _)) = shared().lock().current_icon.take() {
                 let _ = DestroyIcon(HICON(prev_icon as *mut core::ffi::c_void));
             }
             let _ = DestroyWindow(hwnd);
@@ -229,7 +230,13 @@ pub mod win {
     }
 
     fn update_shell_icon(hwnd: HWND, state: TrayVisualState, tooltip: &str, add: bool) {
-        let icon = create_tray_hicon(state);
+        // While recording, only the time in the tooltip changes every second.
+        let shown = shared().lock().current_icon.map(|(_, shown)| shown);
+        let icon = if add || shown != Some(state) {
+            create_tray_hicon(state)
+        } else {
+            None
+        };
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -253,7 +260,8 @@ pub mod win {
             let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &nid);
             if let Some(ic) = icon {
                 let mut s = shared().lock();
-                if let Some(old) = s.current_icon.replace(ic.0 as usize as isize) {
+                let new = (ic.0 as usize as isize, state);
+                if let Some((old, _)) = s.current_icon.replace(new) {
                     let _ = DestroyIcon(HICON(old as *mut core::ffi::c_void));
                 }
             }

@@ -3,6 +3,8 @@ pub mod codec;
 pub mod config;
 pub mod error;
 pub mod fmp4;
+#[cfg(target_os = "windows")]
+pub mod media_parts;
 pub mod mp4;
 pub mod packet;
 pub mod ring;
@@ -22,9 +24,11 @@ pub use config::{
 };
 pub use error::{CoreError, CoreResult};
 pub use fmp4::{repair_fmp4_in_place, Fmp4RepairReport, Fmp4Writer};
+#[cfg(target_os = "windows")]
+pub use media_parts::check_media_parts;
 pub use mp4::{
-    inspect_mp4, split_annex_b_nals, write_fast_start_mp4, write_fast_start_mp4_to_path,
-    Mp4Inspection, MuxReport,
+    copy_to_fast_start_mp4, inspect_mp4, split_annex_b_nals, write_fast_start_mp4,
+    write_fast_start_mp4_to_path, FilePart, Mp4Inspection, MuxReport, SourceFile,
 };
 pub use packet::{BitstreamFormat, EncodedPacket, MediaKind};
 pub use ring::{EncodedPacketRing, ReplaySnapshot, RingStats};
@@ -32,7 +36,7 @@ pub use sidecar::{
     sidecar_path_for_clip, CaptureModeKind, ClipSidecar, MarkerKind, TimelineMarker,
     CURRENT_SIDECAR_VERSION,
 };
-pub use state::{ActiveSessionGuard, ActiveSessionRegistry, RecorderState, StateMachine};
+pub use state::RecorderState;
 pub use updater::{
     atomic_swap_binary_with_rollback, can_in_place_swap_asset, check_github_release,
     cleanup_stale_old_binary, download_verify_and_apply_update, evaluate_release,

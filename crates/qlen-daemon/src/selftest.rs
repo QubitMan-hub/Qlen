@@ -87,7 +87,7 @@ pub fn run_probe() -> ExitCode {
                     d.name, d.native_sample_rate_hz, d.native_channels, d.layout
                 );
             }
-            if let Some(warn_msg) = aud.bluetooth_headset_warning() {
+            if let Some(warn_msg) = aud.bluetooth_headset_warning(&devs) {
                 println!("  ! WARNING: {warn_msg}");
             }
         }
@@ -467,6 +467,7 @@ pub fn run_selftest_live(args: &[String]) -> ExitCode {
         let rep = repair_fmp4_in_place(&fmp4_path).map_err(|e| e.to_string())?;
         Ok(rep.duration_ms)
     })();
+    let _ = std::fs::remove_file(&fmp4_path);
     let fmp4_dur_ms = match fmp4_ok {
         Ok(d) => d,
         Err(err) => {

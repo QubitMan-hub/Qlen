@@ -12,19 +12,13 @@ pub struct ReplaySnapshot {
     pub origin_pts_us: i64,
     /// Actual PTS span covered by the video track in microseconds (exact PTS duration).
     pub video_duration_us: u64,
-    /// Total encoded payload bytes in the snapshot.
-    pub total_bytes: usize,
 }
 
 /// Live diagnostics of the replay ring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RingStats {
-    pub packet_count: usize,
     pub byte_len: usize,
-    pub keyframe_count: usize,
     pub duration_us: u64,
-    pub evicted_packets: u64,
-    pub evicted_bytes: u64,
 }
 
 /// Default bounded in-RAM circular ring buffer of compressed video/audio packets.
@@ -40,8 +34,6 @@ pub struct EncodedPacketRing {
     max_bytes: usize,
     current_bytes: usize,
     keyframe_count: usize,
-    evicted_packets: u64,
-    evicted_bytes: u64,
 }
 
 impl EncodedPacketRing {
@@ -60,8 +52,6 @@ impl EncodedPacketRing {
             max_bytes: max_bytes.max(64 * 1024),
             current_bytes: 0,
             keyframe_count: 0,
-            evicted_packets: 0,
-            evicted_bytes: 0,
         }
     }
 
@@ -106,8 +96,6 @@ impl EncodedPacketRing {
                 if removed.is_video_keyframe() {
                     self.keyframe_count = self.keyframe_count.saturating_sub(1);
                 }
-                self.evicted_packets = self.evicted_packets.saturating_add(1);
-                self.evicted_bytes = self.evicted_bytes.saturating_add(len as u64);
             }
         }
     }
@@ -125,12 +113,8 @@ impl EncodedPacketRing {
             _ => 0,
         };
         RingStats {
-            packet_count: self.packets.len(),
             byte_len: self.current_bytes,
-            keyframe_count: self.keyframe_count,
             duration_us,
-            evicted_packets: self.evicted_packets,
-            evicted_bytes: self.evicted_bytes,
         }
     }
 
@@ -177,12 +161,6 @@ impl EncodedPacketRing {
         // sound of the same moment.
         Ok(build_rebased_snapshot(&self.packets, origin_pts_us))
     }
-
-    pub fn clear(&mut self) {
-        self.packets.clear();
-        self.current_bytes = 0;
-        self.keyframe_count = 0;
-    }
 }
 
 fn build_rebased_snapshot(
@@ -190,7 +168,6 @@ fn build_rebased_snapshot(
     origin_pts_us: i64,
 ) -> ReplaySnapshot {
     let mut packets = Vec::new();
-    let mut total_bytes = 0usize;
     let mut max_video_end_us: u64 = 0;
 
     for pkt in buffered {
@@ -209,7 +186,6 @@ fn build_rebased_snapshot(
                 max_video_end_us = end;
             }
         }
-        total_bytes = total_bytes.saturating_add(cloned.byte_len());
         packets.push(cloned);
     }
 
@@ -217,7 +193,6 @@ fn build_rebased_snapshot(
         packets,
         origin_pts_us,
         video_duration_us: max_video_end_us,
-        total_bytes,
     }
 }
 
@@ -283,8 +258,7 @@ mod tests {
             ring.push(make_video(start_ms + 50, true, 24_000));
             ring.push(make_video(start_ms + 67, false, 5_000));
         }
-        let stats = ring.stats();
-        assert_eq!((stats.keyframe_count, stats.evicted_packets), (2, 5));
+        assert_eq!((ring.keyframe_count, ring.packets.len()), (2, 11));
         let snap = ring.snapshot_replay(None).expect("snapshot");
         assert_eq!(snap.origin_pts_us, 1_050_000);
         let sound = snap.packets.iter().find(|p| p.media == MediaKind::Audio);
@@ -320,9 +294,8 @@ mod tests {
         for i in 0..50 {
             ring.push(make_video(i * 100, i % 5 == 0, 10_000));
         }
-        let stats = ring.stats();
-        assert!(stats.byte_len <= 100_000);
-        assert!(stats.evicted_packets > 0);
+        assert!(ring.stats().byte_len <= 100_000);
+        assert!(ring.packets.len() < 50);
         let snap = ring.snapshot_replay(None).expect("still has keyframe");
         assert!(snap.packets[0].is_video_keyframe());
     }

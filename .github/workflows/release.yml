@@ -57,6 +57,9 @@ jobs:
       - name: Smoke test Qlen.exe
         shell: pwsh
         run: |
+          # A fresh Windows has no Visual C++ runtime. Qlen must start there too.
+          $exe = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("target/release/Qlen.exe"))
+          if ($exe -match "VCRUNTIME140") { throw "Qlen.exe needs the Visual C++ runtime" }
           (& .\target\release\Qlen.exe --smoke | Out-Host)
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           (& .\target\release\Qlen.exe selftest | Out-Host)

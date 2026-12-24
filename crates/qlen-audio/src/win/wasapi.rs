@@ -510,7 +510,7 @@ fn open_wasapi_4tier(source: &AudioSourceSpec) -> AudioResult<ActiveClient> {
     };
 
     let (flow, is_loopback) = match source {
-        AudioSourceSpec::SystemLoopback | AudioSourceSpec::LoopbackDevice(_) => (eRender, true),
+        AudioSourceSpec::SystemLoopback => (eRender, true),
         AudioSourceSpec::DefaultMic | AudioSourceSpec::MicDevice(_) => (eCapture, false),
         // `current_route` turns an app into one of the other sources.
         AudioSourceSpec::ProcessLoopback { .. } | AudioSourceSpec::AppLoopback { .. } => {
@@ -519,7 +519,7 @@ fn open_wasapi_4tier(source: &AudioSourceSpec) -> AudioResult<ActiveClient> {
     };
 
     let candidate_devices: Vec<IMMDevice> = match source {
-        AudioSourceSpec::LoopbackDevice(id) | AudioSourceSpec::MicDevice(id) => {
+        AudioSourceSpec::MicDevice(id) => {
             let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
             match unsafe { enumerator.GetDevice(PCWSTR(wide.as_ptr())) } {
                 Ok(d) => vec![d],
@@ -908,7 +908,7 @@ fn is_invalidated_hr(hr: windows::core::HRESULT) -> bool {
 fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
     let end = Instant::now() + total;
     while !stop.load(Ordering::Relaxed) && Instant::now() < end {
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(100).min(total));
     }
 }
 

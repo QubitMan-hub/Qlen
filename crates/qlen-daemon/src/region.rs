@@ -237,6 +237,22 @@ mod win {
         ((lp.0 as u32 >> 16) & 0xFFFF) as i16 as i32
     }
 
+    fn scaled(v: i32) -> i32 {
+        v * unsafe { GetDpiForSystem() }.max(96) as i32 / 96
+    }
+
+    /// The selection with its frame and the size written above it.
+    fn drawn_area(st: &DragState) -> RECT {
+        let (left, top) = (st.start_x.min(st.cur_x), st.start_y.min(st.cur_y));
+        let (right, bottom) = (st.start_x.max(st.cur_x), st.start_y.max(st.cur_y));
+        RECT {
+            left: left - 2,
+            top: top - scaled(28),
+            right: right.max(left + scaled(160)) + 2,
+            bottom: bottom.max(top + scaled(32)) + 2,
+        }
+    }
+
     unsafe extern "system" fn picker_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -278,18 +294,19 @@ mod win {
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
-                let mut repaint = false;
-                {
+                let changed = {
                     let mut st = drag_state().lock();
-                    if st.dragging {
+                    st.dragging.then(|| {
+                        let before = drawn_area(&st);
                         st.cur_x = loword_i32(lparam);
                         st.cur_y = hiword_i32(lparam);
-                        repaint = true;
-                    }
-                }
-                if repaint {
+                        [before, drawn_area(&st)]
+                    })
+                };
+                // Not the whole window: it covers every screen.
+                for area in changed.iter().flatten() {
                     unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        let _ = InvalidateRect(Some(hwnd), Some(area), false);
                     }
                 }
                 LRESULT(0)
@@ -345,9 +362,8 @@ mod win {
                     };
 
                     let font_face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
-                    let scale = |v: i32| v * GetDpiForSystem().max(96) as i32 / 96;
                     let font = CreateFontW(
-                        scale(18),
+                        scaled(18),
                         0,
                         0,
                         0,
@@ -372,9 +388,9 @@ mod win {
                     hint_w.push(0);
                     let mut hint_rc = RECT {
                         left: 0,
-                        top: scale(28),
+                        top: scaled(28),
                         right: rc.right,
-                        bottom: scale(64),
+                        bottom: scaled(64),
                     };
                     let _ = DrawTextW(
                         hdc,
@@ -414,9 +430,9 @@ mod win {
                         dims_w.push(0);
                         let mut dims_rc = RECT {
                             left: l,
-                            top: (t - scale(28)).max(scale(8)),
-                            right: (l + scale(160)).max(r),
-                            bottom: (t - scale(4)).max(scale(32)),
+                            top: (t - scaled(28)).max(scaled(8)),
+                            right: (l + scaled(160)).max(r),
+                            bottom: (t - scaled(4)).max(scaled(32)),
                         };
                         let _ = DrawTextW(
                             hdc,

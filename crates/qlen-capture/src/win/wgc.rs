@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -13,23 +13,57 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    ID3D11Device, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
 use super::d3d::{create_shared_d3d11_device_for_monitor, SharedD3d11};
 use super::monitors::enumerate_monitors_with_handles;
-use super::{CropRect, WinGpuFrame};
+use super::WinGpuFrame;
 use crate::{
     CaptureError, CaptureResult, CaptureSessionConfig, CaptureStream, CaptureTarget, CapturedFrame,
     FrameSurface,
 };
+
+/// The part of the screen to record, in pixels.
+#[derive(Debug, Clone, Copy)]
+struct CropRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+/// The part of a `width` x `height` screen to copy. Windows silently skips a copy that reaches
+/// outside.
+fn area_to_copy(crop: Option<CropRect>, width: u32, height: u32) -> D3D11_BOX {
+    let side = |start: u32, len: u32, max: u32| {
+        let from = start.min(max.saturating_sub(2));
+        (
+            from,
+            start.saturating_add(len).clamp((from + 2).min(max), max),
+        )
+    };
+    let ((left, right), (top, bottom)) = match crop {
+        Some(c) => (side(c.x, c.width, width), side(c.y, c.height, height)),
+        None => ((0, width), (0, height)),
+    };
+    D3D11_BOX {
+        left,
+        top,
+        front: 0,
+        right,
+        bottom,
+        back: 1,
+    }
+}
 
 struct FrameSignal {
     state: Mutex<(bool, bool)>, // (pending, closed)
@@ -71,9 +105,9 @@ pub struct WgcCaptureStream {
     color_space: ColorSpace,
     crop_rect: Option<CropRect>,
     output_dims: (u32, u32),
-    /// Small GPU-only VRAM ring so WGC pool frames can be released immediately without CPU copy.
-    vram_ring: Vec<ID3D11Texture2D>,
-    vram_ring_idx: usize,
+    /// Our copy of the last picture and its size, so Windows gets its own back at once. Everything
+    /// that reads it runs on the same device context, so the next copy waits and one is enough.
+    picture: Option<(ID3D11Texture2D, (u32, u32))>,
     stopped: bool,
 }
 
@@ -234,14 +268,6 @@ impl WgcCaptureStream {
             None => (item_size.Width as u32, item_size.Height as u32),
         };
 
-        let vram_ring = allocate_vram_ring(
-            &shared.device,
-            item_size.Width as u32,
-            item_size.Height as u32,
-            pixel_format,
-            3,
-        )?;
-
         debug!(
             width = output_dims.0,
             height = output_dims.1,
@@ -261,8 +287,7 @@ impl WgcCaptureStream {
             color_space,
             crop_rect,
             output_dims,
-            vram_ring,
-            vram_ring_idx: 0,
+            picture: None,
             stopped: false,
         })
     }
@@ -301,14 +326,6 @@ impl WgcCaptureStream {
             if self.crop_rect.is_none() {
                 self.output_dims = (content_size.Width as u32, content_size.Height as u32);
             }
-            self.vram_ring = allocate_vram_ring(
-                &self.shared.device,
-                content_size.Width as u32,
-                content_size.Height as u32,
-                self.pixel_format,
-                3,
-            )?;
-            self.vram_ring_idx = 0;
         }
         Ok(())
     }
@@ -368,30 +385,29 @@ impl CaptureStream for WgcCaptureStream {
                 .map_err(|e| CaptureError::StreamInterrupted(format!("GetInterface failed: {e}")))?
         };
 
-        // Guard CopyResource against WGC frames still carrying the pre-resize texture dimensions.
-        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-        let mut dst_desc = D3D11_TEXTURE2D_DESC::default();
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src_tex.GetDesc(&mut desc) };
+        let area = area_to_copy(self.crop_rect, desc.Width, desc.Height);
+        let size = (area.right - area.left, area.bottom - area.top);
+        let picture = match &self.picture {
+            Some((picture, old_size)) if *old_size == size => picture.clone(),
+            _ => {
+                let picture = create_picture(&self.shared.device, size, self.pixel_format)?;
+                self.picture = Some((picture.clone(), size));
+                picture
+            }
+        };
         unsafe {
-            src_tex.GetDesc(&mut src_desc);
-            self.vram_ring[self.vram_ring_idx].GetDesc(&mut dst_desc);
-        }
-        if src_desc.Width != dst_desc.Width || src_desc.Height != dst_desc.Height {
-            self.vram_ring = allocate_vram_ring(
-                &self.shared.device,
-                src_desc.Width,
-                src_desc.Height,
-                self.pixel_format,
-                3,
-            )?;
-            self.vram_ring_idx = 0;
-        }
-
-        // GPU-to-GPU VRAM copy into our private 3-texture ring (<0.05 ms, 0% CPU, zero PCIe readback)
-        // so we can immediately release the WGC pool frame back to Windows compositor.
-        let dst_tex = self.vram_ring[self.vram_ring_idx].clone();
-        self.vram_ring_idx = (self.vram_ring_idx + 1) % self.vram_ring.len();
-        unsafe {
-            self.shared.context.CopyResource(&dst_tex, &src_tex);
+            self.shared.context.CopySubresourceRegion(
+                &picture,
+                0,
+                0,
+                0,
+                0,
+                &src_tex,
+                0,
+                Some(&area),
+            );
         }
         let _ = frame.Close();
 
@@ -399,8 +415,7 @@ impl CaptureStream for WgcCaptureStream {
         let gpu_frame = Arc::new(WinGpuFrame {
             device: self.shared.device.clone(),
             context: self.shared.context.clone(),
-            texture: dst_tex,
-            crop_rect: self.crop_rect,
+            texture: picture,
         });
 
         Ok(CapturedFrame {
@@ -428,10 +443,20 @@ impl Drop for WgcCaptureStream {
     }
 }
 
-fn create_item_for_monitor(hmon: HMONITOR) -> CaptureResult<GraphicsCaptureItem> {
-    let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(|e| {
+fn item_factory() -> CaptureResult<IGraphicsCaptureItemInterop> {
+    // Keeps COM on until Qlen quits. Without it, another thread that ends its own use of COM
+    // (a new shortcut does) unloads the capture code while it runs.
+    static COM: Once = Once::new();
+    COM.call_once(|| {
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
+    factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(|e| {
         CaptureError::InitFailed(format!("IGraphicsCaptureItemInterop factory failed: {e}"))
-    })?;
+    })
+}
+
+fn create_item_for_monitor(hmon: HMONITOR) -> CaptureResult<GraphicsCaptureItem> {
+    let interop = item_factory()?;
     unsafe {
         interop
             .CreateForMonitor(hmon)
@@ -440,9 +465,7 @@ fn create_item_for_monitor(hmon: HMONITOR) -> CaptureResult<GraphicsCaptureItem>
 }
 
 fn create_item_for_window(hwnd: HWND) -> CaptureResult<GraphicsCaptureItem> {
-    let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(|e| {
-        CaptureError::InitFailed(format!("IGraphicsCaptureItemInterop factory failed: {e}"))
-    })?;
+    let interop = item_factory()?;
     unsafe {
         interop
             .CreateForWindow(hwnd)
@@ -450,19 +473,16 @@ fn create_item_for_window(hwnd: HWND) -> CaptureResult<GraphicsCaptureItem> {
     }
 }
 
-fn allocate_vram_ring(
+fn create_picture(
     device: &ID3D11Device,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
     pixel_format: PixelFormat,
-    count: usize,
-) -> CaptureResult<Vec<ID3D11Texture2D>> {
+) -> CaptureResult<ID3D11Texture2D> {
     let dxgi_format = match pixel_format {
         PixelFormat::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
         _ => DXGI_FORMAT_B8G8R8A8_UNORM,
     };
     let desc = D3D11_TEXTURE2D_DESC {
-        // Exactly as large as the picture: Windows silently skips a copy between other sizes.
         Width: width,
         Height: height,
         MipLevels: 1,
@@ -478,17 +498,62 @@ fn allocate_vram_ring(
         MiscFlags: 0,
     };
 
-    let mut textures = Vec::with_capacity(count);
-    for _ in 0..count {
-        let mut tex: Option<ID3D11Texture2D> = None;
-        unsafe {
-            device
-                .CreateTexture2D(&desc, None, Some(&mut tex))
-                .map_err(|e| CaptureError::InitFailed(format!("CreateTexture2D failed: {e}")))?;
-        }
-        textures.push(
-            tex.ok_or_else(|| CaptureError::InitFailed("CreateTexture2D returned null".into()))?,
-        );
+    let mut picture: Option<ID3D11Texture2D> = None;
+    unsafe {
+        device
+            .CreateTexture2D(&desc, None, Some(&mut picture))
+            .map_err(|e| CaptureError::InitFailed(format!("CreateTexture2D failed: {e}")))?;
     }
-    Ok(textures)
+    picture.ok_or_else(|| CaptureError::InitFailed("CreateTexture2D returned null".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::thread;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    #[test]
+    fn capture_goes_on_when_another_thread_ends_its_use_of_com() {
+        let (opened, wait_open) = mpsc::channel();
+        let (end, wait_end) = mpsc::channel::<()>();
+        // Windows does this for a new shortcut.
+        let other = thread::spawn(move || unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED)
+                .ok()
+                .expect("com");
+            opened.send(()).expect("opened");
+            let _ = wait_end.recv();
+            CoUninitialize();
+        });
+        wait_open.recv().expect("opened");
+        let screens = enumerate_monitors_with_handles().expect("screens");
+        let item = screens.first().map(|m| create_item_for_monitor(m.handle));
+        end.send(()).expect("end");
+        other.join().expect("other thread");
+        // A build server may have no screen to capture.
+        if let Some(Ok(item)) = item {
+            assert!(item.Size().expect("size").Width > 0);
+        }
+    }
+
+    #[test]
+    fn a_region_is_cut_to_the_screen() {
+        let area = |x, y, width, height| {
+            let crop = Some(CropRect {
+                x,
+                y,
+                width,
+                height,
+            });
+            let b = area_to_copy(crop, 400, 226);
+            (b.left, b.top, b.right, b.bottom)
+        };
+        assert_eq!(area(20, 10, 100, 50), (20, 10, 120, 60));
+        assert_eq!(area(20, 10, 500, 300), (20, 10, 400, 226));
+        assert_eq!(area(9_000, 9_000, 16, u32::MAX), (398, 224, 400, 226));
+        let all = area_to_copy(None, 400, 226);
+        assert_eq!((all.left, all.top, all.right, all.bottom), (0, 0, 400, 226));
+    }
 }

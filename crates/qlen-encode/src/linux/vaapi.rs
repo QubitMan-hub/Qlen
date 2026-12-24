@@ -171,8 +171,6 @@ pub fn probe_vaapi_matches() -> Vec<VaapiProbeMatch> {
                             hardware_accelerated: true,
                             zero_copy_gpu: false,
                             supports_hdr10: false,
-                            max_width: 4096,
-                            max_height: 2160,
                         },
                     });
                 }
@@ -188,8 +186,6 @@ pub fn probe_vaapi_matches() -> Vec<VaapiProbeMatch> {
                             hardware_accelerated: true,
                             zero_copy_gpu: false,
                             supports_hdr10: false,
-                            max_width: 4096,
-                            max_height: 2160,
                         },
                     });
                 }
@@ -205,8 +201,6 @@ pub fn probe_vaapi_matches() -> Vec<VaapiProbeMatch> {
                             hardware_accelerated: true,
                             zero_copy_gpu: false,
                             supports_hdr10: false,
-                            max_width: 4096,
-                            max_height: 2160,
                         },
                     });
                 }

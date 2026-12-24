@@ -292,8 +292,6 @@ pub fn probe_videotoolbox_encoders() -> EncodeResult<Vec<EncoderCapability>> {
                 hardware_accelerated: true,
                 zero_copy_gpu: true,
                 supports_hdr10: hdr10,
-                max_width: 4096,
-                max_height: 2160,
             });
         }
     }
@@ -469,8 +467,6 @@ impl MacVtVideoEncoder {
             hardware_accelerated: true,
             zero_copy_gpu: true,
             supports_hdr10: matches!(config.codec, VideoCodec::Hevc | VideoCodec::Av1),
-            max_width: 4096,
-            max_height: 2160,
         };
 
         Ok(Self {

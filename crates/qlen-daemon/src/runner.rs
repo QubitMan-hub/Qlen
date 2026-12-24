@@ -58,8 +58,8 @@ impl BookmarkKeys {
             // Setting shortcuts up again can open a permission dialog there.
             _ if cfg!(target_os = "linux") => Self::WithVariants,
             RecorderState::Recording => Self::WithVariants,
-            RecorderState::Buffering | RecorderState::SavingReplay => Self::HotkeyOnly,
-            RecorderState::Idle | RecorderState::Stopping | RecorderState::Error => Self::None,
+            RecorderState::Buffering => Self::HotkeyOnly,
+            RecorderState::Idle | RecorderState::Error => Self::None,
         }
     }
 }
@@ -750,7 +750,15 @@ fn resolve_permanent_windows_exe(current_exe: &Path) -> PathBuf {
         let stable_dir = qlen_core::default_local_data_dir();
         if std::fs::create_dir_all(&stable_dir).is_ok() {
             let stable_exe = stable_dir.join("Qlen.exe");
-            if stable_exe != current_exe && std::fs::copy(current_exe, &stable_exe).is_ok() {
+            // A copy keeps the time of the last change.
+            let version = |exe: &Path| {
+                let file = std::fs::metadata(exe).ok()?;
+                Some((file.len(), file.modified().ok()?))
+            };
+            if stable_exe != current_exe
+                && version(&stable_exe) != version(current_exe)
+                && std::fs::copy(current_exe, &stable_exe).is_ok()
+            {
                 return stable_exe;
             }
             if stable_exe.exists() {
@@ -895,7 +903,7 @@ pub fn run_daemon_serve(open_ui_on_launch: bool) -> ExitCode {
     }
 
     let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
-    let runtime = Arc::new(DaemonRuntime::new_live(
+    let runtime = Arc::new(DaemonRuntime::new(
         Arc::clone(&shared_cfg),
         default_clips_dir,
     ));
@@ -999,13 +1007,13 @@ pub fn run_daemon_serve(open_ui_on_launch: bool) -> ExitCode {
         }
 
         // Wire LiveCaptureEngine state changes directly into Tray icon + HUD pill + live 1s timer!
-        if let Some(eng) = runtime.engine() {
+        {
             let tray_sync = Arc::clone(&tray);
             let hud_sync = Arc::clone(&hud);
             let cfg_sync = Arc::clone(&shared_cfg);
             let hotkeys_sync = Arc::clone(&hotkeys);
             let last_problem = Mutex::new(None::<String>);
-            eng.set_state_listener(Arc::new(move |st| {
+            let follow = Arc::new(move |st: crate::engine::LiveEngineStatus| {
                 let c = cfg_sync.lock().clone();
                 hotkeys_sync.follow_state(st.state);
                 // Each problem is announced once.
@@ -1032,7 +1040,7 @@ pub fn run_daemon_serve(open_ui_on_launch: bool) -> ExitCode {
                             hud_sync.set_mode(HudMode::Hidden);
                         }
                     }
-                    RecorderState::Buffering | RecorderState::SavingReplay => {
+                    RecorderState::Buffering => {
                         tray_sync.set_state(
                             TrayVisualState::Armed,
                             format!("Qlen  ·  Replay Armed ({}s)", c.replay_duration_secs),
@@ -1041,7 +1049,7 @@ pub fn run_daemon_serve(open_ui_on_launch: bool) -> ExitCode {
                         // The floating pill only appears while actively recording or as a 2s save toast.
                         hud_sync.set_mode(HudMode::Hidden);
                     }
-                    RecorderState::Idle | RecorderState::Stopping | RecorderState::Error => {
+                    RecorderState::Idle | RecorderState::Error => {
                         let label = problem.as_deref().map_or_else(
                             || "Qlen  ·  Idle".to_string(),
                             |p| format!("Qlen  ·  {}", short_text(p, 100)),
@@ -1055,7 +1063,8 @@ pub fn run_daemon_serve(open_ui_on_launch: bool) -> ExitCode {
                     let prefix = if is_wait { "" } else { "Error: " };
                     show_error_toast(&hud_sync, &format!("{prefix}{problem}"));
                 }
-            }));
+            });
+            runtime.engine().set_state_listener(follow);
         }
 
         (tray, hud, hotkeys)

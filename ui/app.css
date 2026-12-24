@@ -319,7 +319,7 @@ button {
   border-color: var(--qlen-border-strong);
 }
 
-.clip-thumb video, .clip-thumb img {
+.clip-thumb img {
   width: 100%;
   height: 100%;
   object-fit: cover;

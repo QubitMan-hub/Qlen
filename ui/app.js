@@ -20,7 +20,6 @@
     lastVol: 0.85,
     speeds: [0.5, 1.0, 1.5, 2.0],
     speedIdx: 1,
-    audioCtx: null,
     thumbObserver: null,
     busyAction: false,
     // Text shown while an export runs, or null.
@@ -134,29 +133,13 @@
     }
   }
 
-  // Strict media & WebAudio teardown on clip switch/delete
+  // Strict media teardown on clip switch/delete
   function releaseActiveMedia() {
     video.pause();
     video.removeAttribute('src');
     video.load();
     $('video-error-banner').classList.add('hidden');
-    if (state.audioCtx) {
-      try { state.audioCtx.close(); } catch (_) {}
-      state.audioCtx = null;
-    }
     resetZoom();
-  }
-
-  function releaseGridVideos() {
-    if (state.thumbObserver) {
-      state.thumbObserver.disconnect();
-      state.thumbObserver = null;
-    }
-    document.querySelectorAll('#clip-grid video').forEach((v) => {
-      v.pause();
-      v.removeAttribute('src');
-      v.load();
-    });
   }
 
   function switchView(view) {
@@ -172,7 +155,7 @@
       syncPlayIcons();
     }
     if (view === 'settings') {
-      loadSettingsAndProbe();
+      loadSettings().then(probeHardware);
     }
   }
 
@@ -203,7 +186,7 @@
       recBtn.classList.add('btn-recording');
       recLabel.textContent = 'Stop';
       recSvg.innerHTML = '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none" />';
-    } else if (mode === 'buffering' || mode === 'saving_replay') {
+    } else if (mode === 'buffering') {
       dot.classList.add('is-armed');
       if (tail) tail.setAttribute('fill', '#F59E0B');
       const bufS = Math.floor(st.ring_buffered_secs || 0);
@@ -323,6 +306,19 @@
     if (!api.baseUrl) return;
     try {
       const data = await apiFetch('/api/targets');
+      // Only what works on this system is shown.
+      const pickable = data.os === 'windows' || data.desktop_picks_screen;
+      state.desktopPicksScreen = data.desktop_picks_screen;
+      $('select-region-btn').classList.toggle('hidden', !pickable);
+      $('cfg-select-region-btn').classList.toggle('hidden', !pickable);
+      if (data.desktop_picks_screen) {
+        $('select-region-btn').title = 'Choose what to share';
+        $('select-region-btn').querySelector('span').textContent = 'Choose';
+        $('cfg-select-region-btn').textContent = 'Choose';
+        $('cfg-target-desc').textContent = 'Your desktop asks which screen or window Qlen may record.';
+      } else if (!pickable) {
+        $('cfg-target-desc').textContent = 'Display or application window.';
+      }
       const currentTarget = state.config ? state.config.capture_target : null;
       const currentVal = targetToSelectValue(currentTarget);
       const selects = [$('capture-target-select'), $('cfg-target')];
@@ -389,7 +385,7 @@
         return;
       }
       if (res.region) {
-        await loadSettingsAndProbe();
+        await loadSettings();
         showToast(`Capture region set to ${res.region.width}x${res.region.height}.`);
         pollLiveStatus();
       }
@@ -452,6 +448,7 @@
       const data = await apiFetch('/api/clips');
       const changed = JSON.stringify(data.clips) !== JSON.stringify(state.clips);
       state.clips = data.clips || [];
+      forgetOldStills();
       const used = data.total_bytes || 0;
       const budget = (data.retention_max_gb || 50) * 1024 ** 3;
       const low = data.free_bytes != null && data.free_bytes < 5 * 1024 ** 3;
@@ -468,6 +465,76 @@
     }
   }
 
+  // One small picture per file, made once. The library then keeps no video open.
+  const stills = new Map();
+  const stillKey = (clip) => `${clip.file_name}|${clip.modified_unix_ms}|${clip.size_bytes}`;
+  // The pictures on screen that are still missing, with their clips.
+  const wanted = new Map();
+  let loadingStills = false;
+
+  function forgetOldStills() {
+    const keys = new Set(state.clips.map(stillKey));
+    for (const [key, url] of stills) {
+      if (keys.has(key)) continue;
+      URL.revokeObjectURL(url);
+      stills.delete(key);
+    }
+  }
+
+  // Loads the start of a clip, or the first picture of a GIF.
+  async function openStill(clip) {
+    const isGif = /\.gif$/i.test(clip.file_name);
+    const media = document.createElement(isGif ? 'img' : 'video');
+    const loaded = (name) => new Promise((resolve, reject) => {
+      media.addEventListener(name, resolve, { once: true });
+      media.addEventListener('error', reject, { once: true });
+      setTimeout(reject, 8000);
+    });
+    const ready = loaded(isGif ? 'load' : 'loadedmetadata');
+    if (!isGif) {
+      media.muted = true;
+      media.preload = 'metadata';
+    }
+    media.src = mediaUrl(clip.file_name);
+    try {
+      await ready;
+      if (!isGif) {
+        const jumped = loaded('seeked');
+        media.currentTime = Math.min(0.1, media.duration / 2);
+        await jumped;
+      }
+      const [w, h] = [media.videoWidth || media.naturalWidth, media.videoHeight || media.naturalHeight];
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.min(480, w);
+      canvas.height = Math.round(canvas.width * h / w);
+      canvas.getContext('2d').drawImage(media, 0, 0, canvas.width, canvas.height);
+      return await new Promise((resolve) => { canvas.toBlob(resolve, 'image/jpeg', 0.85); });
+    } finally {
+      media.removeAttribute('src');
+      if (!isGif) media.load();
+    }
+  }
+
+  // One at a time, and only for what is still on screen when its turn comes.
+  async function loadStills() {
+    if (loadingStills) return;
+    loadingStills = true;
+    for (const [img, clip] of wanted) {
+      const key = stillKey(clip);
+      if (!stills.has(key)) {
+        const url = await openStill(clip).then((still) => URL.createObjectURL(still)).catch(() => '');
+        // A minimized window may not load videos. It goes on when the window is back.
+        if (!url && document.hidden) break;
+        stills.set(key, url);
+      }
+      wanted.delete(img);
+      state.thumbObserver.unobserve(img);
+      if (stills.get(key)) img.src = stills.get(key);
+    }
+    loadingStills = false;
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) loadStills(); });
+
   function renderLibrary() {
     const grid = $('clip-grid');
     const empty = $('library-empty');
@@ -480,7 +547,8 @@
       return true;
     });
 
-    releaseGridVideos();
+    if (state.thumbObserver) state.thumbObserver.disconnect();
+    wanted.clear();
     grid.innerHTML = '';
 
     const hasAnyClips = state.clips.length > 0;
@@ -489,18 +557,14 @@
 
     state.thumbObserver = new IntersectionObserver((entries) => {
       for (const entry of entries) {
-        const v = entry.target;
-        if (entry.isIntersecting && !v.src && v.dataset.src) {
-          v.src = v.dataset.src;
-        } else if (!entry.isIntersecting && v.src) {
-          v.pause();
-          v.removeAttribute('src');
-          v.load();
-        }
+        const img = entry.target;
+        if (entry.isIntersecting) wanted.set(img, filtered[Number(img.dataset.index)]);
+        else wanted.delete(img);
       }
+      loadStills();
     }, { rootMargin: '120px' });
 
-    for (const clip of filtered) {
+    filtered.forEach((clip, index) => {
       const btn = document.createElement('button');
       btn.className = 'clip-item';
       const isGif = /\.gif$/i.test(clip.file_name);
@@ -512,19 +576,15 @@
       const thumb = document.createElement('div');
       thumb.className = 'clip-thumb';
 
-      if (isGif) {
-        const img = document.createElement('img');
-        img.loading = 'lazy';
-        img.alt = '';
-        img.src = mediaUrl(clip.file_name);
-        thumb.appendChild(img);
+      const img = document.createElement('img');
+      img.alt = '';
+      thumb.appendChild(img);
+      const still = stills.get(stillKey(clip));
+      if (still) {
+        img.src = still;
       } else {
-        const vid = document.createElement('video');
-        vid.preload = 'metadata';
-        vid.muted = true;
-        vid.dataset.src = mediaUrl(clip.file_name);
-        thumb.appendChild(vid);
-        state.thumbObserver.observe(vid);
+        img.dataset.index = index;
+        state.thumbObserver.observe(img);
       }
 
       const durBadge = document.createElement('span');
@@ -547,7 +607,7 @@
       if (isGif) btn.title = 'Show in folder';
       btn.addEventListener('click', () => (isGif ? revealFile(clip) : openClip(clip)));
       grid.appendChild(btn);
-    }
+    });
   }
 
   document.querySelectorAll('.filter-btn').forEach((btn) => {
@@ -578,10 +638,6 @@
     // Pause & reset without emitting a spurious empty-src `error` before the new src binds.
     video.pause();
     $('video-error-banner').classList.add('hidden');
-    if (state.audioCtx) {
-      try { state.audioCtx.close(); } catch (_) {}
-      state.audioCtx = null;
-    }
     resetZoom();
 
     state.currentClip = clip;
@@ -629,9 +685,8 @@
       if (!resp.ok || state.currentClip !== clip) return;
       const buf = await resp.arrayBuffer();
       if (state.currentClip !== clip) return;
-      const ctx = new (window.AudioContext || window.webkitAudioContext)();
-      state.audioCtx = ctx;
-      const decoded = await ctx.decodeAudioData(buf.slice(0));
+      // 72 bars do not need the full sound. This takes a sixth of the memory.
+      const decoded = await new OfflineAudioContext(1, 1, 8000).decodeAudioData(buf);
       if (state.currentClip !== clip) return;
       const ch = decoded.getChannelData(0);
       const buckets = 72;
@@ -642,7 +697,7 @@
         let m = 0;
         const start = i * step;
         const end = Math.min(ch.length, start + step);
-        for (let j = start; j < end; j += 8) {
+        for (let j = start; j < end; j += 1) {
           const a = Math.abs(ch[j]);
           if (a > m) m = a;
         }
@@ -650,8 +705,6 @@
         if (m > maxPeak) maxPeak = m;
       }
       renderBars(peaks.map((p) => (p / maxPeak) * 0.9 + 0.08));
-      try { ctx.close(); } catch (_) {}
-      if (state.audioCtx === ctx) state.audioCtx = null;
     } catch (_) {
       // Silent or unsupported WebAudio container -> keep clean minimal neutral track
     }
@@ -935,17 +988,20 @@
     const startMs = Math.round(state.trimIn * durMs);
     const endMs = Math.round(state.trimOut * durMs);
     const btn = $('save-trim-btn');
+    const label = btn.querySelector('span');
     state.busyAction = true;
     btn.disabled = true;
+    label.textContent = 'Saving...';
     try {
       const res = await postJson('/api/trim', {
         file_name: state.currentClip.file_name, start_ms: startMs, end_ms: endMs
       });
-      showToast(`Saved lossless trim (${res.file_name}) in ${Math.round(res.elapsed_ms)} ms.`);
+      showToast(`Saved a copy of this part, ${formatBytes(res.bytes_written)}. The original is still there.`);
       loadLibrary();
     } catch (err) {
       showToast(`Trim failed: ${err.message}`, true);
     } finally {
+      label.textContent = 'Save Trim';
       state.busyAction = false;
       updateTrimVisuals();
     }
@@ -1181,7 +1237,7 @@
       `Recent seconds kept in memory. Uses up to about ${mb} MB of RAM${cfg.video_bitrate_kbps ? '' : ' at 1080p60'} in fast scenes, far less on a calm screen.`;
   }
 
-  async function loadSettingsAndProbe() {
+  async function loadSettings() {
     if (!api.baseUrl) return;
     try {
       showConfig(await apiFetch('/api/config'));
@@ -1191,25 +1247,16 @@
     }
 
     await loadTargets();
+  }
 
+  // Only for the settings page: it asks the graphics driver what it can do.
+  async function probeHardware() {
+    if (!api.baseUrl || !state.config) return;
     try {
       const probe = await apiFetch('/api/probe');
-      // Only what works on this system is shown.
       const windows = probe.os === 'windows';
       const showRow = (id, on) => $(id).closest('.setting-row').classList.toggle('hidden', !on);
       $('pick-folder-btn').classList.toggle('hidden', !windows);
-      const pickable = windows || probe.desktop_picks_screen;
-      state.desktopPicksScreen = probe.desktop_picks_screen;
-      $('select-region-btn').classList.toggle('hidden', !pickable);
-      $('cfg-select-region-btn').classList.toggle('hidden', !pickable);
-      if (probe.desktop_picks_screen) {
-        $('select-region-btn').title = 'Choose what to share';
-        $('select-region-btn').querySelector('span').textContent = 'Choose';
-        $('cfg-select-region-btn').textContent = 'Choose';
-        $('cfg-target-desc').textContent = 'Your desktop asks which screen or window Qlen may record.';
-      } else if (!windows) {
-        $('cfg-target-desc').textContent = 'Display or application window.';
-      }
       showRow('cfg-comms-app', windows || probe.app_audio_supported);
       showRow('cfg-exclude-app', windows);
       showRow('cfg-autostart', probe.os !== 'macos');
@@ -1491,7 +1538,7 @@
   switchView(state.view);
   loadLibrary();
   // Opening the settings page has loaded them already.
-  if (state.view !== 'settings') loadSettingsAndProbe();
+  if (state.view !== 'settings') loadSettings();
   loadShortcutState();
   pollLiveStatus();
   // No polling while the window is minimized.

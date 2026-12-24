@@ -136,7 +136,12 @@ pub fn execute_share(req: &ShareRequest, job: &ExportJob) -> ExportResult<ShareO
         (Some(s), Some(e)) if e > s => {
             let trimmed = unique_sibling_path(parent, stem, "_trim", "mp4");
             temp_trim.0 = Some(trimmed.clone());
-            let (_, sc) = trim_clip(&req.input_path, &trimmed, s, e)?;
+            // A GIF needs only its first seconds, and one more shows that the selection was longer.
+            let e = match req.target {
+                ShareTarget::GifLoop => e.min(s + (GIF_MAX_SECS + 1) * 1_000),
+                _ => e,
+            };
+            let (_, sc) = trim_clip(&req.input_path, &trimmed, s, e, job)?;
             (trimmed, sc)
         }
         _ => (

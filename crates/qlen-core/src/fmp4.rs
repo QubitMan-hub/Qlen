@@ -1,18 +1,25 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+
+use bytes::Bytes;
 
 use crate::codec::{AudioCodec, AudioTrackConfig, VideoCodec, VideoTrackConfig};
 use crate::error::{CoreError, CoreResult};
 use crate::mp4::{
-    build_audio_sample_entry, build_video_sample_entry, fill_av1_config, split_annex_b_nals,
+    build_audio_sample_entry, build_video_sample_entry, fill_av1_config, video_sample_nals,
+    video_sample_ticks, write_samples, SampleData,
 };
-use crate::packet::{BitstreamFormat, EncodedPacket, MediaKind};
+use crate::packet::{EncodedPacket, MediaKind};
 
 const TIMESCALE: u32 = 90_000;
 const MAX_MOOV_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_MOOF_BYTES: u64 = 16 * 1024 * 1024;
+/// Entries in the index of a recording. In a longer one, each entry covers several fragments.
+const INDEX_ENTRIES: usize = 5_000;
+/// Room kept free for the index: an empty box that fills the rest, its fixed part, and the entries.
+const INDEX_ROOM: usize = 8 + 40 + 12 * INDEX_ENTRIES;
 
 /// Summary of an in-place fMP4 crash recovery repair.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,13 +32,19 @@ pub struct Fmp4RepairReport {
     pub duration_ms: u64,
 }
 
-type AudioFragment = (u32, u64, Vec<(Vec<u8>, u32)>);
+type AudioFragment = (u32, u64, Vec<(Bytes, u32)>);
 
 struct Fmp4AudioState {
     config: AudioTrackConfig,
     mp4_track_id: u32,
     base_decode_time_ticks: u64,
     pending: Vec<EncodedPacket>,
+}
+
+/// Size and length of one `moof` + `mdat` pair.
+struct Fragment {
+    bytes: u64,
+    ticks: u64,
 }
 
 /// Streaming crash-safe fragmented MP4 (`ftyp` + `moov[mvex]` + GOP `moof`/`mdat` segments) writer
@@ -52,6 +65,8 @@ pub struct Fmp4Writer {
     pending_gop: Vec<EncodedPacket>,
     total_samples: u32,
     default_sample_ticks: u32,
+    index_at: u64,
+    fragments: Vec<Fragment>,
 }
 
 impl Fmp4Writer {
@@ -109,6 +124,8 @@ impl Fmp4Writer {
             pending_gop: Vec::with_capacity(128),
             total_samples: 0,
             default_sample_ticks,
+            index_at: 0,
+            fragments: Vec::new(),
         })
     }
 
@@ -158,43 +175,29 @@ impl Fmp4Writer {
         }
 
         let packets = std::mem::take(&mut self.pending_gop);
-        let mut normalized_video: Vec<(Vec<u8>, u32, bool)> = Vec::with_capacity(packets.len());
+        let mut video: Vec<(SampleData, u32, bool)> = Vec::with_capacity(packets.len());
 
         for (idx, pkt) in packets.iter().enumerate() {
-            let payload = normalize_fmp4_video_sample(pkt, &mut self.video_cfg);
-            if payload.is_empty() {
+            let cfg = &mut self.video_cfg;
+            let data = video_sample_nals(pkt, cfg.codec, &mut cfg.sps, &mut cfg.pps, &mut cfg.vps);
+            if data.len() == 0 {
                 continue;
             }
             let next = packets.get(idx + 1).map(|p| p.dts_us).or(next_dts_us);
-            let dur_us = next
-                .and_then(|next| u64::try_from(next.saturating_sub(pkt.dts_us)).ok())
-                .filter(|&delta| delta > 0)
-                .unwrap_or(u64::from(pkt.duration_us));
-            let dur_ticks = if dur_us > 0 {
-                let raw = ((u128::from(dur_us) * u128::from(TIMESCALE) + 500_000u128)
-                    / 1_000_000u128)
-                    .max(1) as u32;
-                // Snap normal OS/MFT wakeup jitter (<= 1.5x frame period) to exact CFR ticks so
-                // players, FFmpeg, and editors see exact 60/1 fps with zero DTS rounding collisions.
-                let nom = self.default_sample_ticks.max(1);
-                if raw <= nom.saturating_add(nom / 2) {
-                    nom
-                } else {
-                    raw
-                }
-            } else {
-                self.default_sample_ticks
-            };
-            normalized_video.push((payload, dur_ticks, pkt.is_keyframe));
+            let dur_ticks = video_sample_ticks(pkt, next, self.default_sample_ticks);
+            video.push((data, dur_ticks, pkt.is_keyframe));
         }
 
-        if normalized_video.is_empty() {
+        if video.is_empty() {
             return Ok(());
         }
 
         let mut header = Vec::new();
+        let mut index_at = self.index_at;
         if !self.header_written {
-            fill_av1_config(&mut self.video_cfg, &normalized_video[0].0);
+            if let SampleData::Ready(first) = video[0].0 {
+                fill_av1_config(&mut self.video_cfg, first);
+            }
             let audio_cfgs: Vec<(u32, &AudioTrackConfig)> = self
                 .audio_tracks
                 .values()
@@ -202,11 +205,13 @@ impl Fmp4Writer {
                 .collect();
             header = build_fmp4_ftyp(self.video_cfg.codec);
             header.extend(build_fmp4_init_moov(&self.video_cfg, &audio_cfgs));
+            index_at = header.len() as u64;
+            header.extend(wrap_box(b"free", &[0; INDEX_ROOM - 8]));
         }
 
         let seq = self.sequence_number;
         let video_base_dts = self.base_decode_time_ticks;
-        let frag_ticks: u64 = normalized_video.iter().map(|(_, d, _)| u64::from(*d)).sum();
+        let frag_ticks: u64 = video.iter().map(|(_, d, _)| u64::from(*d)).sum();
 
         // Prepare audio track payloads for this fragment (commit base_decode_time_ticks only after I/O succeeds).
         let mut audio_frags: Vec<AudioFragment> = Vec::new();
@@ -238,7 +243,7 @@ impl Fmp4Writer {
                     }
                 };
                 track_frag_ticks = track_frag_ticks.saturating_add(u64::from(dur_ticks));
-                samples.push((pkt.data.to_vec(), dur_ticks));
+                samples.push((pkt.data, dur_ticks));
             }
             if !samples.is_empty() {
                 audio_tick_deltas.push((tid, track_frag_ticks));
@@ -246,9 +251,9 @@ impl Fmp4Writer {
             }
         }
 
-        let moof = build_moof_multitrack(seq, video_base_dts, &normalized_video, &audio_frags);
+        let moof = build_moof_multitrack(seq, video_base_dts, &video, &audio_frags);
 
-        let video_payload_len: usize = normalized_video.iter().map(|(d, _, _)| d.len()).sum();
+        let video_payload_len: usize = video.iter().map(|(d, _, _)| d.len()).sum();
         let audio_payload_len: usize = audio_frags
             .iter()
             .flat_map(|(_, _, samples)| samples.iter())
@@ -260,36 +265,38 @@ impl Fmp4Writer {
 
         // Snapshot file offset before writing so a disk-full (ENOSPC) partial write rolls back cleanly.
         let pre_frag_pos = self.file.stream_position()?;
-        let write_res: std::io::Result<()> = (|| {
-            self.file.write_all(&header)?;
-            self.file.write_all(&moof)?;
-            self.file.write_all(&mdat_size.to_be_bytes())?;
-            self.file.write_all(b"mdat")?;
-            for (data, _, _) in &normalized_video {
-                self.file.write_all(data)?;
-            }
+        let write_res: CoreResult<()> = (|| {
+            let mut file = BufWriter::with_capacity(256 * 1024, &mut self.file);
+            file.write_all(&header)?;
+            file.write_all(&moof)?;
+            file.write_all(&mdat_size.to_be_bytes())?;
+            file.write_all(b"mdat")?;
+            write_samples(video.iter().map(|(data, _, _)| data), &mut file)?;
             for (_, _, samples) in &audio_frags {
                 for (data, _) in samples {
-                    self.file.write_all(data)?;
+                    file.write_all(data)?;
                 }
             }
-            self.file.flush()?;
+            file.flush()?;
             Ok(())
         })();
 
         if let Err(err) = write_res {
             let _ = self.file.set_len(pre_frag_pos);
             let _ = self.file.seek(SeekFrom::Start(pre_frag_pos));
-            return Err(err.into());
+            return Err(err);
         }
 
         // Commit fragment counters only after the full fragment is safely on disk.
         self.header_written = true;
+        self.index_at = index_at;
+        self.fragments.push(Fragment {
+            bytes: moof.len() as u64 + u64::from(mdat_size),
+            ticks: frag_ticks,
+        });
         self.sequence_number = self.sequence_number.saturating_add(1);
         self.base_decode_time_ticks = self.base_decode_time_ticks.saturating_add(frag_ticks);
-        self.total_samples = self
-            .total_samples
-            .saturating_add(normalized_video.len() as u32);
+        self.total_samples = self.total_samples.saturating_add(video.len() as u32);
         for (tid, delta) in audio_tick_deltas {
             if let Some(track) = self.audio_tracks.get_mut(&tid) {
                 track.base_decode_time_ticks = track.base_decode_time_ticks.saturating_add(delta);
@@ -298,14 +305,55 @@ impl Fmp4Writer {
         Ok(())
     }
 
-    /// Flushes remaining packets, patches exact duration in `mvhd` and `mehd` in place, and syncs.
+    /// Flushes remaining packets, writes the index, patches exact duration in `mvhd` and `mehd` in
+    /// place, and syncs. The duration comes last: it is what marks a recording as finished.
     pub fn finalize(mut self) -> CoreResult<u64> {
         self.flush_pending_gop(None)?;
         let total_ticks = self.base_decode_time_ticks;
+        write_index(&mut self.file, self.index_at, &self.fragments)?;
         patch_fmp4_header_durations(&mut self.file, total_ticks)?;
         self.file.sync_all()?;
         Ok((total_ticks * 1_000) / u64::from(TIMESCALE))
     }
+}
+
+/// Puts a `sidx` box, which says where every fragment starts, at the end of the empty box at `at`.
+/// Without it a player visits each fragment before it shows a picture: 16 s for one hour.
+/// It must touch the first fragment, or FFmpeg and browsers do not trust it.
+fn write_index(file: &mut File, at: u64, fragments: &[Fragment]) -> CoreResult<()> {
+    let per_entry = fragments.len().div_ceil(INDEX_ENTRIES).max(1);
+    let mut entries = Vec::with_capacity(INDEX_ROOM);
+    for group in fragments.chunks(per_entry) {
+        let bytes = i32::try_from(group.iter().map(|f| f.bytes).sum::<u64>());
+        let ticks = u32::try_from(group.iter().map(|f| f.ticks).sum::<u64>());
+        let (Ok(bytes), Ok(ticks)) = (bytes, ticks) else {
+            return Ok(()); // Does not fit in an entry. The file plays without an index too.
+        };
+        entries.extend_from_slice(&bytes.to_be_bytes());
+        entries.extend_from_slice(&ticks.to_be_bytes());
+        entries.extend_from_slice(&0x9000_0000u32.to_be_bytes()); // starts with a keyframe
+    }
+    if entries.is_empty() {
+        return Ok(());
+    }
+
+    let rest = INDEX_ROOM - 40 - entries.len();
+    let mut p = Vec::with_capacity(INDEX_ROOM);
+    p.extend_from_slice(&1u32.to_be_bytes()); // video track
+    p.extend_from_slice(&TIMESCALE.to_be_bytes());
+    p.extend_from_slice(&0u64.to_be_bytes()); // time of the first picture
+    p.extend_from_slice(&0u64.to_be_bytes()); // the first fragment follows directly
+    p.extend_from_slice(&((entries.len() / 12) as u32).to_be_bytes());
+    p.extend_from_slice(&entries);
+
+    // The index counts once the empty box ends before it. A power cut at any point leaves a file
+    // that plays and can be repaired.
+    file.seek(SeekFrom::Start(at + rest as u64))?;
+    file.write_all(&wrap_full_box(b"sidx", 1, 0, &p))?;
+    file.sync_all()?;
+    file.seek(SeekFrom::Start(at))?;
+    file.write_all(&(rest as u32).to_be_bytes())?;
+    Ok(())
 }
 
 /// Scans an unfinalized or crash-interrupted fragmented `.mp4` (fMP4) **in place** without copying
@@ -316,7 +364,8 @@ impl Fmp4Writer {
 /// - Validates `ftyp` + `moov[mvex]` and every complete `moof` + `mdat` fragment pair (including
 ///   checking `mdat` payload length against declared `trun` sample byte sizes).
 /// - Caps `moov` / `moof` allocations so corrupted box sizes cannot OOM.
-/// - Truncates any half-written/corrupt trailing fragment cleanly and patches `mvhd` + `mehd`.
+/// - Truncates any half-written/corrupt trailing fragment cleanly, patches `mvhd` + `mehd`, and
+///   writes the index.
 pub fn repair_fmp4_in_place(path: &Path) -> CoreResult<Fmp4RepairReport> {
     // Open read-only first so finalized Fast-Start MP4s (and read-only/locked clips) are never
     // opened for write unless they are genuinely fragmented (`moov[mvex]`) and require repair.
@@ -332,7 +381,9 @@ pub fn repair_fmp4_in_place(path: &Path) -> CoreResult<Fmp4RepairReport> {
     let mut is_fragmented = false;
     let mut non_frag_duration_ms: u64 = 0;
     let mut last_valid_end: u64 = 0;
-    let mut pending_moof: Option<MoofSummary> = None;
+    let mut pending_moof: Option<(u64, MoofSummary)> = None;
+    let mut index_at: Option<u64> = None;
+    let mut fragments: Vec<Fragment> = Vec::new();
     let mut valid_fragments: u32 = 0;
     let mut total_video_ticks: u64 = 0;
     let mut moov = Vec::new();
@@ -409,7 +460,7 @@ pub fn repair_fmp4_in_place(path: &Path) -> CoreResult<Fmp4RepairReport> {
                 let mut moof_payload = vec![0u8; payload_len as usize];
                 file.seek(SeekFrom::Start(pos + header_len))?;
                 file.read_exact(&mut moof_payload)?;
-                pending_moof = Some(inspect_moof(&moof_payload));
+                pending_moof = Some((pos, inspect_moof(&moof_payload)));
             }
             b"mdat" => {
                 if !is_fragmented {
@@ -424,7 +475,7 @@ pub fn repair_fmp4_in_place(path: &Path) -> CoreResult<Fmp4RepairReport> {
                         duration_ms: non_frag_duration_ms,
                     });
                 }
-                if let Some(summary) = pending_moof.take() {
+                if let Some((moof_at, summary)) = pending_moof.take() {
                     let mdat_payload_bytes = box_size - header_len;
                     if mdat_payload_bytes < summary.total_sample_bytes {
                         // Declared samples do not fit inside mdat -> corrupt/truncated fragment.
@@ -434,14 +485,33 @@ pub fn repair_fmp4_in_place(path: &Path) -> CoreResult<Fmp4RepairReport> {
                         total_video_ticks.saturating_add(summary.video_duration_ticks);
                     valid_fragments = valid_fragments.saturating_add(1);
                     last_valid_end = pos + box_size;
+                    fragments.push(Fragment {
+                        bytes: last_valid_end - moof_at,
+                        ticks: summary.video_duration_ticks,
+                    });
                 } else {
                     // Orphan mdat without preceding moof in an fMP4 -> stop before it.
                     break;
                 }
             }
+            // The index is written after everything else is safe on the disk, and the duration after
+            // the index. Reading every fragment of every recording would slow down each start.
+            b"sidx" if fragments.is_empty() && non_frag_duration_ms > 0 => {
+                return Ok(Fmp4RepairReport {
+                    was_modified: false,
+                    original_size,
+                    repaired_size: original_size,
+                    truncated_bytes: 0,
+                    valid_fragments: 0,
+                    duration_ms: non_frag_duration_ms,
+                });
+            }
             b"free" | b"skip" | b"mfra" | b"sidx" => {
                 if pending_moof.is_none() {
                     last_valid_end = pos + box_size;
+                }
+                if &fourcc == b"free" && box_size == INDEX_ROOM as u64 && fragments.is_empty() {
+                    index_at = Some(pos);
                 }
             }
             _ => {
@@ -481,6 +551,9 @@ pub fn repair_fmp4_in_place(path: &Path) -> CoreResult<Fmp4RepairReport> {
     if was_modified {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         file.set_len(last_valid_end)?;
+        if let Some(at) = index_at {
+            write_index(&mut file, at, &fragments)?;
+        }
         patch_fmp4_header_durations(&mut file, total_video_ticks)?;
         file.sync_all()?;
     }
@@ -746,56 +819,6 @@ fn patch_moov_durations_in_buf(buf: &mut [u8], total_ticks: u64, changed: &mut b
     }
 }
 
-fn normalize_fmp4_video_sample(pkt: &EncodedPacket, cfg: &mut VideoTrackConfig) -> Vec<u8> {
-    match (cfg.codec, pkt.format) {
-        (VideoCodec::Av1, _) | (_, BitstreamFormat::Raw | BitstreamFormat::LengthPrefixed4) => {
-            pkt.data.to_vec()
-        }
-        (VideoCodec::H264, BitstreamFormat::AnnexB) => {
-            let mut out = Vec::with_capacity(pkt.data.len() + 16);
-            for nal in split_annex_b_nals(&pkt.data) {
-                if nal.is_empty() {
-                    continue;
-                }
-                let t = nal[0] & 0x1F;
-                if t == 7 && cfg.sps.is_empty() {
-                    cfg.sps.push(nal.to_vec());
-                } else if t == 8 && cfg.pps.is_empty() {
-                    cfg.pps.push(nal.to_vec());
-                }
-                if t == 9 {
-                    continue;
-                }
-                out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-                out.extend_from_slice(nal);
-            }
-            out
-        }
-        (VideoCodec::Hevc, BitstreamFormat::AnnexB) => {
-            let mut out = Vec::with_capacity(pkt.data.len() + 16);
-            for nal in split_annex_b_nals(&pkt.data) {
-                if nal.len() < 2 {
-                    continue;
-                }
-                let t = (nal[0] >> 1) & 0x3F;
-                if t == 32 && cfg.vps.is_empty() {
-                    cfg.vps.push(nal.to_vec());
-                } else if t == 33 && cfg.sps.is_empty() {
-                    cfg.sps.push(nal.to_vec());
-                } else if t == 34 && cfg.pps.is_empty() {
-                    cfg.pps.push(nal.to_vec());
-                }
-                if t == 35 {
-                    continue;
-                }
-                out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-                out.extend_from_slice(nal);
-            }
-            out
-        }
-    }
-}
-
 fn wrap_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     let total = (8 + payload.len()) as u32;
     let mut b = Vec::with_capacity(8 + payload.len());
@@ -1020,7 +1043,7 @@ fn build_fmp4_audio_trak(mp4_track_id: u32, acfg: &AudioTrackConfig) -> Vec<u8> 
 fn build_moof_multitrack(
     seq: u32,
     video_base_dts: u64,
-    video_samples: &[(Vec<u8>, u32, bool)],
+    video_samples: &[(SampleData, u32, bool)],
     audio_frags: &[AudioFragment],
 ) -> Vec<u8> {
     let mfhd = wrap_full_box(b"mfhd", 0, 0, &seq.to_be_bytes());
@@ -1047,7 +1070,7 @@ fn build_moof_multitrack(
     };
 
     let build_audio_traf =
-        |mp4_tid: u32, base_dts: u64, samples: &[(Vec<u8>, u32)], data_offset: i32| {
+        |mp4_tid: u32, base_dts: u64, samples: &[(Bytes, u32)], data_offset: i32| {
             let tfhd = wrap_full_box(b"tfhd", 0, 0x020000, &mp4_tid.to_be_bytes());
             let tfdt = wrap_full_box(b"tfdt", 1, 0, &base_dts.to_be_bytes());
             let trun_flags: u32 = 0x000001 | 0x000100 | 0x000200;
@@ -1093,6 +1116,7 @@ fn build_moof_multitrack(
 mod tests {
     use super::*;
     use crate::mp4::{inspect_mp4, write_fast_start_mp4_to_path};
+    use crate::packet::BitstreamFormat;
     use bytes::Bytes;
     use tempfile::tempdir;
 
@@ -1169,6 +1193,8 @@ mod tests {
         assert!(inspected.movie_duration_ms >= 2990);
         assert_eq!(inspected.track_count, 2);
 
+        assert_eq!(index_entries(&path), 3);
+
         // Now it is finished, and the next start does not even open it for writing.
         let mut perms = std::fs::metadata(&path).expect("meta").permissions();
         let writable = perms.clone();
@@ -1179,6 +1205,61 @@ mod tests {
         let again = again.expect("a finished file needs no repair");
         assert!(!again.was_modified);
         assert_eq!(again.duration_ms, report.duration_ms);
+    }
+
+    /// Follows the index of a recording through the whole file and returns its number of entries.
+    fn index_entries(path: &Path) -> usize {
+        let file = std::fs::read(path).expect("read");
+        let word = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().expect("4 bytes"));
+        let mut at = 0;
+        while &file[at + 4..at + 8] != b"sidx" {
+            at += word(at) as usize;
+        }
+        let entries = at + 40..at + word(at) as usize;
+        let (mut fragment, mut ticks) = (entries.end, 0);
+        for entry in entries.clone().step_by(12) {
+            assert_eq!(&file[fragment + 4..fragment + 8], b"moof");
+            fragment += word(entry) as usize;
+            ticks += u64::from(word(entry + 4));
+        }
+        assert_eq!(fragment, file.len());
+        let info = inspect_mp4(&file).expect("inspect");
+        assert_eq!(ticks * 1_000 / u64::from(TIMESCALE), info.movie_duration_ms);
+        let count = entries.len() / 12;
+        assert_eq!(word(at + 36) as usize, count);
+        count
+    }
+
+    #[test]
+    fn a_finished_recording_has_an_index_however_long_it_is() {
+        let dir = tempdir().expect("tempdir");
+        for (fragments, entries) in [
+            (1, 1),
+            (INDEX_ENTRIES, INDEX_ENTRIES),
+            (INDEX_ENTRIES + 1, INDEX_ENTRIES / 2 + 1),
+        ] {
+            let path = dir.path().join(format!("{fragments}.mp4"));
+            let mut vcfg = VideoTrackConfig::new_h264(64, 64, 60, 1);
+            vcfg.sps = vec![vec![0x67, 0x64, 0x00, 0x29, 0xAC]];
+            vcfg.pps = vec![vec![0x68, 0xEE, 0x3C, 0xB0]];
+            let mut writer = Fmp4Writer::create(&path, vcfg).expect("writer");
+            for i in 0..fragments as i64 {
+                writer
+                    .push_packet(EncodedPacket {
+                        track_id: 0,
+                        media: MediaKind::Video,
+                        pts_us: i * 1_000_000 / 60,
+                        dts_us: i * 1_000_000 / 60,
+                        duration_us: 16_666,
+                        is_keyframe: true,
+                        format: BitstreamFormat::AnnexB,
+                        data: Bytes::from_static(&[0, 0, 0, 1, 0x65, 0x88, 0x84]),
+                    })
+                    .expect("picture");
+            }
+            writer.finalize().expect("finalize");
+            assert_eq!(index_entries(&path), entries);
+        }
     }
 
     #[test]
@@ -1241,6 +1322,43 @@ mod tests {
         }
         let ms = writer.finalize().expect("finalize");
         assert!((1_499..=1_501).contains(&ms), "{ms} ms");
+    }
+
+    #[test]
+    fn uneven_frame_times_keep_their_length_in_both_writers() {
+        let dir = tempdir().expect("tempdir");
+        // Gaps of 10 and 24 ms at "60 fps", and a frame rate that does not divide the clock.
+        let uneven: Vec<i64> = (0..100).map(|i| i * 17_000 - i % 2 * 7_000).collect();
+        let odd_rate: Vec<i64> = (0..1_650).map(|i| i * 1_000_000 / 165).collect();
+        for (fps, times, want_ms) in [(60, uneven, 1_700), (165, odd_rate, 10_000)] {
+            let mut vcfg = VideoTrackConfig::new_h264(64, 64, fps, 1);
+            vcfg.sps = vec![vec![0x67, 0x64, 0x00, 0x29, 0xAC]];
+            vcfg.pps = vec![vec![0x68, 0xEE, 0x3C, 0xB0]];
+            let packets: Vec<EncodedPacket> = (0..times.len())
+                .map(|i| EncodedPacket {
+                    track_id: 0,
+                    media: MediaKind::Video,
+                    pts_us: times[i],
+                    dts_us: times[i],
+                    duration_us: 1_000_000 / fps,
+                    is_keyframe: i % 30 == 0,
+                    format: BitstreamFormat::AnnexB,
+                    data: Bytes::from(vec![0, 0, 0, 1, if i % 30 == 0 { 0x65 } else { 0x41 }, 8]),
+                })
+                .collect();
+            let clip = dir.path().join("clip.mp4");
+            let report = write_fast_start_mp4_to_path(&clip, &vcfg, &[], &packets).expect("clip");
+            let mut writer = Fmp4Writer::create(&dir.path().join("rec.mp4"), vcfg).expect("rec");
+            for packet in packets {
+                writer.push_packet(packet).expect("picture");
+            }
+            for ms in [report.duration_ms, writer.finalize().expect("finalize")] {
+                assert!(
+                    ms.abs_diff(want_ms) <= 8,
+                    "{fps} fps: {ms} ms, not {want_ms}"
+                );
+            }
+        }
     }
 
     #[test]

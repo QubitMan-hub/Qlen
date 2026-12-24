@@ -1,10 +1,7 @@
 pub mod displays;
 pub mod sck;
 
-pub use sck::{
-    has_screen_capture_permission, request_screen_capture_permission, MacGpuFrame,
-    MacSckAudioChunk, MacSckAudioTap,
-};
+pub use sck::{MacGpuFrame, MacSckAudioChunk, MacSckAudioTap};
 
 use crate::{
     CaptureBackend, CaptureResult, CaptureSessionConfig, CaptureStream, MonitorInfo, WindowInfo,
